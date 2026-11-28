@@ -121,6 +121,23 @@ checkout, not in the signed app bundle:
      [tap packaging script](scripts/update-tap.sh) and cask to match your
      repository, archive, and bundle names, or omit the tap step.
 
+**If you reuse Vidp's GitHub Release workflow:** Install your own GitHub App
+on the fork with write access to Contents and Pull requests. In the fork,
+set `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY` for that App. In
+[`release.yml`](.github/workflows/release.yml), change the token step's
+`owner` and `repositories` and the release-branch cleanup API calls to
+target your fork. The version bump assumes a `main` branch, an existing
+`release-bump` label, and GitHub auto-merge; set these up or adapt that step.
+
+- **With a tap:** Set the fork's `HOMEBREW_TAP_TOKEN` to credentials with
+  push access to your tap. Update the repository checked by **Verify the tap
+  token**, the tap checkout repository and path, and the `TAP_DIR` used by
+  the tap job. Set the app and tap repository references in
+  [`scripts/update-tap.sh`](scripts/update-tap.sh) to yours.
+- **Without a tap:** Remove both the `tap` job and the **Verify the tap
+  token** step in `publish`. Removing only the job will still stop the
+  workflow before the build if the tap token is missing or invalid.
+
 Run these commands on macOS after installing the build dependencies above:
 
 ```sh
@@ -187,8 +204,11 @@ Future platform shells are planned around the same engine boundary. See the
 
 ## License
 
-The original Vidp application source in this revision is available under the
-[GNU General Public License, version 3 or any later version](LICENSE)
+The original Vidp application source and its build and packaging scripts in
+this revision, including [`scripts/build.sh`](scripts/build.sh),
+[`scripts/make-icns.sh`](scripts/make-icns.sh), and
+[`scripts/mpv-pkg-config-path.sh`](scripts/mpv-pkg-config-path.sh), are available
+under the [GNU General Public License, version 3 or any later version](LICENSE)
 (GPL-3.0-or-later). Earlier release tags through v0.18.2 and their published
 artifacts are unchanged; refer to the notices shipped with each release.
 The official Vidp icon artwork (`resources/vidp.icns` and its source PNGs) is
@@ -232,7 +252,7 @@ From the terminal, `gh workflow run release.yml -f bump=minor` does the same.
 One-time setup: the workflow pushes to the tap using the repository secret
 `HOMEBREW_TAP_TOKEN` (Settings → Secrets and variables → Actions). It needs
 write access to `vidplabs/homebrew-vidp` — the default `GITHUB_TOKEN` cannot
-reach another repo, so without it the release publishes and only the tap
-update fails.
+reach another repo. The release workflow checks this token before building
+and stops if it is missing or cannot push to the tap.
 
 Users then update with `brew update && brew upgrade vidp`.
