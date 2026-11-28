@@ -18,19 +18,19 @@ jobs:
 
       # The release workflow runs build.sh; catch syntax errors before a tag.
       - name: Check build script syntax
-        run: bash -n scripts/build.sh
+        run: |
+          bash -n scripts/build.sh
+          bash -n scripts/mpv-pkg-config-path.sh
 
       # Keep the SwiftPM build (the VS Code launch path) in step with build.sh.
       - name: Build SwiftPM package
         run: |
           brew install mpv pkg-config
-          echo "--- DIAG"
-          pkg-config --cflags mpv; echo "cflags exit=$?"
-          pkg-config --libs mpv; echo "libs exit=$?"
-          pkg-config --modversion mpv; echo "modversion exit=$?"
-          pkg-config --debug --cflags mpv 2>&1 | grep -iE "not found|error|warn|mpv|private|filter" | head -40
-          ls /opt/homebrew/Cellar/mpv/0.42.0_1/include/mpv
-          echo "--- ENDDIAG"
+          # Homebrew keeps keg-only dependencies (libarchive) off the
+          # pkg-config path, which pkgconf 3.0.11+ needs to resolve mpv.pc.
+          echo "PKG_CONFIG_PATH=$(./scripts/mpv-pkg-config-path.sh)" >> "$GITHUB_ENV"
+          export PKG_CONFIG_PATH="$(./scripts/mpv-pkg-config-path.sh)"
+          pkg-config --cflags --libs mpv
           swift build -c debug
 
       - name: Test app accessibility contracts
