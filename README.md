@@ -154,6 +154,18 @@ the wait for the bump PR to merge before building. The app workflow uses
 release branch, change all of those references and run the workflow for
 that branch.
 
+**Tag the commit you actually built.** In the publish step, record
+`BUILD_SHA=$(git rev-parse HEAD)` after checking out the merged version bump
+and before building. For a new tag, pass `--target "$BUILD_SHA"` to
+[`gh release create`](https://cli.github.com/manual/gh_release_create).
+Without it, a missing tag is created from the repository's default branch,
+not necessarily the build checkout. If the tag already exists, fetch it
+from the fork and verify that it resolves to `BUILD_SHA` (for example,
+with `git rev-parse "refs/tags/v${VERSION}^{commit}"` after fetching).
+Use `--verify-tag` when publishing from that verified tag. Stop if it points
+elsewhere; `--target` does not move an existing tag. This keeps the release's
+source archive and the source links in the bundled notices tied to the binary.
+
 - **Dedicated tap:** Use [`scripts/update-tap.sh`](scripts/update-tap.sh)
   only with a tap dedicated to this app and no unrelated formulae or
   migration entries. The script deletes the entire `Formula/` directory,
