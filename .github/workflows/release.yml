@@ -29,13 +29,15 @@ permissions:
   pull-requests: read
 
 jobs:
-  publish:
+  prepare:
     # Build and bundle dependencies on the supported minimum OS so Homebrew
     # does not silently raise the release's minimum when macos-latest advances.
     runs-on: macos-26
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       sha: ${{ steps.build.outputs.sha }}
+      build_commit: ${{ steps.build.outputs.build_commit }}
+      archive: ${{ steps.build.outputs.archive }}
     steps:
       - name: Create release App token
         id: app-token
@@ -215,11 +217,10 @@ jobs:
           git fetch origin main
           git checkout -B main origin/main
 
-      - name: Build, verify and publish
+      - name: Build and verify release assets
         id: build
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
           BUNDLE=vidp.app
@@ -243,8 +244,74 @@ jobs:
 
           [ -s "$SOURCE_NOTES" ] || {
             echo "::error::Missing component source notes at $SOURCE_NOTES."; exit 1; }
-          ditto -c -k --keepParent "$BUNDLE" "$ARCHIVE"
-          shasum -a 256 "$ARCHIVE" > "$CHECKSUM"
+          ASSETS="$RUNNER_TEMP/vidp-release"
+          mkdir -p "$ASSETS"
+          ditto -c -k --keepParent "$BUNDLE" "$ASSETS/$ARCHIVE"
+          cp "$SOURCE_NOTES" "$ASSETS/COMPONENT-SOURCES.md"
+          # Use the asset basename in the checksum for GitHub and Homebrew.
+          (cd "$ASSETS" && shasum -a 256 "$ARCHIVE" > "$CHECKSUM")
+          echo "sha=$(awk '{print $1}' "$ASSETS/$CHECKSUM")" >> "$GITHUB_OUTPUT"
+          echo "build_commit=$BUILD_SHA" >> "$GITHUB_OUTPUT"
+          echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
+
+      - name: Retain verified release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: vidp-release-v${{ steps.resolve.outputs.version }}
+          path: ${{ runner.temp }}/vidp-release/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    # Re-run failed jobs can reuse a successful prepare job's exact bytes.
+    needs: prepare
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ needs.prepare.outputs.version }}
+      sha: ${{ needs.prepare.outputs.sha }}
+    steps:
+      - name: Create release App token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: vidplabs
+          repositories: vidp
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.build_commit }}
+          token: ${{ steps.app-token.outputs.token }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vidp-release-v${{ needs.prepare.outputs.version }}
+          path: ${{ runner.temp }}/vidp-release/
+
+      - name: Publish verified assets
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_SHA: ${{ needs.prepare.outputs.build_commit }}
+          ARCHIVE: ${{ needs.prepare.outputs.archive }}
+          EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION"
+          ASSETS="$RUNNER_TEMP/vidp-release"
+          [ "$(git rev-parse HEAD)" = "$BUILD_SHA" ] || {
+            echo "::error::Checkout does not match the verified build commit."; exit 1; }
+          [ -s "$ASSETS/$ARCHIVE" ] && [ -s "$ASSETS/$ARCHIVE.sha256" ] && \
+            [ -s "$ASSETS/COMPONENT-SOURCES.md" ] || {
+              echo "::error::Retained release assets are incomplete."; exit 1; }
+          ACTUAL_SHA=$(shasum -a 256 "$ASSETS/$ARCHIVE" | awk '{print $1}')
+          [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] && \
+            printf '%s  %s\n' "$EXPECTED_SHA" "$ARCHIVE" | cmp -s - "$ASSETS/$ARCHIVE.sha256" || {
+              echo "::error::Retained release assets failed checksum verification."; exit 1; }
 
           # Never move an existing tag, and check both kinds of Git tag.
           TAG_REF="refs/tags/$TAG"
@@ -263,12 +330,8 @@ jobs:
 
           # Put source directions on the release page as well as in the app.
           gh release create "$TAG" --title "$TAG" --verify-tag --generate-notes \
-            --notes-file "$SOURCE_NOTES" \
-            "$ARCHIVE" "$CHECKSUM"
-
-          # ditto embeds mtimes, so every rebuild is a different zip. This SHA is
-          # only valid for the asset uploaded just above.
-          echo "sha=$(awk '{print $1}' "$CHECKSUM")" >> "$GITHUB_OUTPUT"
+            --notes-file "$ASSETS/COMPONENT-SOURCES.md" \
+            "$ASSETS/$ARCHIVE" "$ASSETS/$ARCHIVE.sha256"
 
   tap:
     needs: publish

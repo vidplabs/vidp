@@ -126,7 +126,7 @@ checkout, not in the signed app bundle:
    - If you publish a ZIP, put the renamed `.app` at its root and name the
      ZIP after it (for example, `ForkPlayer.app.zip`). If you use
      [`release.yml`](.github/workflows/release.yml), set `BUNDLE=ForkPlayer.app`
-     in the publish step. The workflow uses that filename for the build,
+     in the prepare job's build step. The workflow uses that filename for the build,
      version check, archive, checksum, and bundled release notes.
    - For a manual or generated Homebrew cask, choose a token distinct
      from `vidp` (such as `fork-player`). Match the `cask "fork-player"`
@@ -199,7 +199,7 @@ source archive and the source links in the bundled notices tied to the binary.
   real run would stage. If you automate this, replace the stock tap job
   with a cask-only update and review the diff before enabling auto-merge.
 - **No automated tap update:** Remove both the `tap` job and the **Verify the
-  tap token** step in `publish`. This applies whether you manage a shared
+  tap token** step in `prepare`. This applies whether you manage a shared
   tap manually or publish without a tap. Removing only the job still stops
   the workflow before the build if the tap token is missing or invalid.
 
@@ -331,15 +331,20 @@ If source-index validation fails after the version-bump PR merges, correct
 and commit the index, then rerun **Release** with the same exact version in
 the `version` input. Do not choose another bump. If the version and icon
 already match, the workflow skips the bump PR and builds the corrected
-checkout. If publishing failed after the tag was pushed and no release
-exists, rerun with the same exact version. The workflow verifies the tag
-is on the release branch and its app version matches, then rebuilds that
-tag's commit without moving it or opening a bump PR. If an existing draft
-or published release needs recovery, handle it separately. Do not rerun
-to update an already published release's Homebrew tap; fix the tap PR.
-If the tagged checkout can no longer build with the runner's available
-dependencies, restore its matching build environment rather than moving
-the tag.
+checkout.
+
+If the build succeeded but publication failed before a release record was
+created, use **Re-run failed jobs** on the **original workflow run**, not
+**Re-run all jobs** or a new dispatch. The separate publish job downloads
+the retained ZIP, checksum, and source notes from that run and rechecks
+the ZIP and build commit without running Homebrew again. Assets are
+available for the repository's configured artifact retention period.
+
+If those assets expired, a new dispatch with the same exact version can
+rebuild the verified unpublished tag only if the original dependencies
+are available. Do not move the tag to work around dependency drift.
+If a draft or published release already exists, recover it separately.
+If only the published release's tap update failed, fix the tap PR instead.
 
 To cut a
 release, run the **Release** workflow from the Actions tab. Pick a Patch/Minor/
