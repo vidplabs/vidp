@@ -87,37 +87,56 @@ checkout, not in the signed app bundle:
 1. **Set your app identity.** In [`Info.plist`](Info.plist), replace
    `CFBundleDisplayName` and `CFBundleName` with your fork's name and
    `CFBundleIdentifier` (`com.vidp.vidp`) with a unique reverse-DNS identifier
-   you control. See [TRADEMARKS.md](TRADEMARKS.md) for the branding policy.
+   you control. In [`Sources/AppDelegate.swift`](Sources/AppDelegate.swift),
+   also change the window title, the About, Quit, and Remove menu labels, and
+   the app name in dialogs (including About, removal, and update messages).
+   See [TRADEMARKS.md](TRADEMARKS.md) for the branding policy.
 2. **Replace the icon.** Replace the `resources/AppIcon*.png` files with
    same-size PNGs you have permission to redistribute. Keep them in your fork:
    the release workflow regenerates the `.icns` from these PNGs.
-3. **Point recipients to your source.** Update
-   [`SOURCE-OFFER.md`](SOURCE-OFFER.md) with your fork's release name, the URL
-   of the exact source tag or commit matching the binary (including build
-   scripts), and your own maintainer contact or issue tracker for source
-   requests. Make the corresponding source for bundled GPL/LGPL components
-   available as required, and preserve the applicable license and attribution
-   notices. Do not direct recipients to the upstream Vidp maintainer for your
-   build.
-4. **Check the release and update destinations.** The in-app updater currently
-   checks official Vidp releases. Point it at your own releases or disable
-   it before distributing. If you reuse the release workflow, configure it
-   for your own repository and tap, or omit the tap step.
+3. **Point both bundled notices to your source.** In
+   [`SOURCE-OFFER.md`](SOURCE-OFFER.md), give the fork release name and your
+   own maintainer contact or issue tracker for source requests. In both
+   `SOURCE-OFFER.md` and [`LICENSES.md`](LICENSES.md), replace references to
+   the official Vidp repository and release tag for the app's source with the
+   URL of the exact fork tag or commit that built the binary, including its
+   build scripts. Make corresponding source for bundled GPL/LGPL components
+   available as required, and retain their upstream links, licenses, and
+   attribution notices.
+4. **Configure or disable updates.** If you don't ship your own updates,
+   disable both the automatic launch check and the Check for Updates menu
+   action. To keep updates enabled, change these together:
+   - In [`Sources/AppDelegate.swift`](Sources/AppDelegate.swift), point the
+     GitHub releases API at your fork. Change the expected `vidp.app.zip` and
+     `vidp.app.zip.sha256` asset names, the temporary archive filename, and
+     the extracted `vidp.app` bundle name to match your release.
+   - Use a fork-specific installed bundle path instead of `/Applications/vidp.app`
+     and a separate rollback path instead of `/Applications/.vidp.app.previous`.
+     Update path references in messages too. The updater uses the install
+     path to replace and relaunch the app. Keep the fork's
+     bundle ID consistent across versions so updater validation succeeds.
+   - In your packaging or [release workflow](.github/workflows/release.yml),
+     publish the matching archive and SHA-256 file and put the renamed
+     `.app` at the root of the archive. If you use Homebrew, update the
+     [tap packaging script](scripts/update-tap.sh) and cask to match your
+     repository, archive, and bundle names, or omit the tap step.
 
 Run these commands on macOS after installing the build dependencies above:
 
 ```sh
 ./scripts/make-icns.sh    # regenerates resources/vidp.icns
-./scripts/build.sh        # produces and signs ./vidp.app
+./scripts/build.sh        # produces and signs ./vidp.app by default
 cmp resources/vidp.icns vidp.app/Contents/Resources/vidp.icns
 cmp Info.plist vidp.app/Contents/Info.plist
 cmp SOURCE-OFFER.md vidp.app/Contents/Resources/SOURCE-OFFER.md
+cmp LICENSES.md vidp.app/Contents/Resources/LICENSES.md
 ```
 
-The `cmp` commands should produce no output. Before publishing, confirm the
-packaged app shows your fork's name and bundle ID, and that the source URL in
-the bundled notice works for recipients. The build script still outputs
-`vidp.app`; use your fork's name for the distributed bundle and archive.
+If you changed the build output name, substitute that path in the checks.
+The `cmp` commands should produce no output. Launch the fork to verify its
+window and menu labels, confirm the source links in both packaged notices
+work for recipients, and, if updates are enabled, test an upgrade from a
+previous fork build without replacing the official Vidp app.
 
 ## Requirements
 
