@@ -30,10 +30,16 @@ cask "vidp" do
   sha256 "$SHA256"
 
   url "https://github.com/$REPO/releases/download/v#{version}/vidp.app.zip"
-  name "vidp"
+  name "Vidp"
   desc "Minimal keyboard-driven video player built on libmpv"
-  homepage "https://github.com/$REPO"
+  homepage "https://vidplabs.github.io/"
 
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
+  depends_on arch: :arm64
   depends_on macos: :tahoe
 
   app "vidp.app"
