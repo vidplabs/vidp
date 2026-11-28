@@ -9,6 +9,10 @@ permissions:
   contents: read
 
 jobs:
+  dco:
+    if: github.event_name == 'pull_request'
+    uses: vidplabs/.github/.github/workflows/dco.yml@f2f3b77a62c29fe4c23a0a16081a48e44b3b79bb
+
   test:
     # The release workflow's own bump PR shows a red X: GitHub runs no jobs
     # for GITHUB_TOKEN events.
