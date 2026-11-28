@@ -78,6 +78,25 @@ brew install mpv pkg-config
 open vidp.app
 ```
 
+#### Packaging a fork
+
+The GPL grant for Vidp’s application source does not cover the official Vidp
+icon artwork. Before distributing a fork, replace the official icon with artwork
+you have permission to redistribute. See [TRADEMARKS.md](TRADEMARKS.md) for the
+branding policy.
+
+On macOS, replace the `resources/AppIcon*.png` files with your own PNGs at the
+same sizes, then run:
+
+```sh
+./scripts/make-icns.sh    # regenerates resources/vidp.icns
+./scripts/build.sh        # packages and signs vidp.app with the replacement icon
+cmp resources/vidp.icns vidp.app/Contents/Resources/vidp.icns
+```
+
+Keep the replacement PNGs in your fork: the release workflow regenerates the
+`.icns` from them, so replacing only the generated file is not enough.
+
 ## Requirements
 
 - macOS 26+ (Apple Silicon for prebuilt releases; Intel can build from source)
@@ -131,6 +150,9 @@ The original Vidp application source in this revision is available under the
 [GNU General Public License, version 3 or any later version](LICENSE)
 (GPL-3.0-or-later). Earlier release tags through v0.18.2 and their published
 artifacts are unchanged; refer to the notices shipped with each release.
+The official Vidp icon artwork (`resources/vidp.icns` and its source PNGs) is
+not included in this grant. See [Packaging a fork](#packaging-a-fork) for how
+to replace the icon before distributing a fork.
 
 Third-party components remain
 under their own licenses; see [LICENSES.md](LICENSES.md). The corresponding
