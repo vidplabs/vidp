@@ -163,17 +163,20 @@ the wait for the bump PR to merge before building. The app workflow uses
 release branch, change all of those references and run the workflow for
 that branch.
 
-**Tag the commit you actually built.** In the publish step, record
-`BUILD_SHA=$(git rev-parse HEAD)` after checking out the merged version bump
-and before building. For a new tag, pass `--target "$BUILD_SHA"` to
-[`gh release create`](https://cli.github.com/manual/gh_release_create).
-Without it, a missing tag is created from the repository's default branch,
-not necessarily the build checkout. If the tag already exists, fetch it
-from the fork and verify that it resolves to `BUILD_SHA` (for example,
-with `git rev-parse "refs/tags/v${VERSION}^{commit}"` after fetching).
-Use `--verify-tag` when publishing from that verified tag. Stop if it points
-elsewhere; `--target` does not move an existing tag. This keeps the release's
-source archive and the source links in the bundled notices tied to the binary.
+**How the automated workflow tags releases.** The `prepare` job records
+`BUILD_SHA` from the checked-out commit before building and passes it to
+`publish` as `build_commit`. The `publish` job checks out that SHA and
+pushes a missing `v<VERSION>` tag directly at it. It verifies that the
+remote tag, whether new or existing, resolves to the same SHA; it never
+moves an existing tag. Only then does it run `gh release create --verify-tag`.
+Keep that tag push and verification when adapting the workflow to a fork.
+
+**Manual publishing (outside the workflow).** For a new tag,
+[`gh release create --target "$BUILD_SHA"`](https://cli.github.com/manual/gh_release_create)
+can create the tag at the commit you built rather than the default branch.
+For an existing tag, verify that it resolves to the build commit and use
+`--verify-tag`; stop if it points elsewhere. These steps keep the source
+archive and bundled release notices tied to the binary.
 
 - **Dedicated tap:** Use [`scripts/update-tap.sh`](scripts/update-tap.sh)
   only with a tap dedicated to this app and no unrelated formulae or
