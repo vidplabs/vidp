@@ -29,13 +29,15 @@ permissions:
   pull-requests: read
 
 jobs:
-  publish:
+  prepare:
     # Build and bundle dependencies on the supported minimum OS so Homebrew
     # does not silently raise the release's minimum when macos-latest advances.
     runs-on: macos-26
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       sha: ${{ steps.build.outputs.sha }}
+      build_commit: ${{ steps.build.outputs.build_commit }}
+      archive: ${{ steps.build.outputs.archive }}
     steps:
       - name: Create release App token
         id: app-token
@@ -99,9 +101,10 @@ jobs:
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "Releasing v$V (current $CURRENT)"
 
-      - name: Bump version
+      - name: Bump version or resume tagged release
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
+          EXACT: ${{ inputs.version }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
@@ -112,20 +115,67 @@ jobs:
           # can't revert anything main gained since.
           git fetch origin main && git checkout -B main origin/main
 
+          TAG="v$VERSION"
+          TAG_REF="refs/tags/$TAG"
+          REMOTE_TAG=$(git ls-remote origin "$TAG_REF" "$TAG_REF^{}")
+          if [ -n "$REMOTE_TAG" ]; then
+            [ "$EXACT" = "$VERSION" ] || {
+              echo "::error::Tag $TAG already exists. Use the exact version input to resume."; exit 1; }
+
+            # Do not rebuild through this path if a published or draft release
+            # already exists. The API read must succeed before treating it as absent.
+            RELEASE_ID=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq ".[] | select(.tag_name == \"$TAG\") | .id")
+            [ -z "$RELEASE_ID" ] || {
+              echo "::error::A release already exists for $TAG. Recover it or its tap separately."; exit 1; }
+
+            EXPECTED_SHA=$(printf '%s\n' "$REMOTE_TAG" | awk -v ref="$TAG_REF" '
+              $2 == ref { direct = $1 }
+              $2 == ref "^{}" { peeled = $1 }
+              END { print (peeled ? peeled : direct) }
+            ')
+            # actions/checkout is shallow; obtain history before checking ancestry.
+            if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+              git fetch --unshallow origin main
+            fi
+            git fetch --no-tags origin "$TAG_REF"
+            TAG_SHA=$(git rev-parse 'FETCH_HEAD^{commit}')
+            [ "$TAG_SHA" = "$EXPECTED_SHA" ] && git merge-base --is-ancestor "$TAG_SHA" origin/main || {
+              echo "::error::Tag $TAG changed or is not on the release branch."; exit 1; }
+            git checkout --detach "$TAG_SHA"
+            SHORT=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)
+            BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)
+            [ "$SHORT" = "$VERSION" ] && [ "$BUILD" = "$VERSION" ] || {
+              echo "::error::App version at $TAG does not match $VERSION."; exit 1; }
+            SOURCE_INDEX="release-sources/v$VERSION.tsv"
+            [ -s "$SOURCE_INDEX" ] && git ls-files --error-unmatch "$SOURCE_INDEX" >/dev/null || {
+              echo "::error::Commit a component source index at $SOURCE_INDEX before releasing."; exit 1; }
+            echo "Resuming unpublished $TAG from $TAG_SHA."
+            exit 0
+          fi
+
+          # Require a release-specific source index before changing the version.
+          SOURCE_INDEX="release-sources/v$VERSION.tsv"
+          [ -s "$SOURCE_INDEX" ] && git ls-files --error-unmatch "$SOURCE_INDEX" >/dev/null || {
+            echo "::error::Commit a component source index at $SOURCE_INDEX before releasing."; exit 1; }
+
           # Regenerated in the same commit as Info.plist, so the icon in the
           # bundle always matches the sources it was built from. It is
           # byte-identical across versions, so a no-op bump stages nothing.
-          BR="release/v$VERSION"
-          git checkout -b "$BR"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" Info.plist
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" Info.plist
           ./scripts/make-icns.sh
           git add Info.plist resources/vidp.icns
 
-          # A no-op bump leaves both files unchanged, and git commit would fail.
-          git diff --quiet --cached && {
-            echo "::error::main is already at $VERSION -- nothing to bump"; exit 1; }
+          # The bump may have merged in an earlier attempt that failed before
+          # publishing (for example, a stale component source index).
+          if git diff --quiet --cached; then
+            echo "Version $VERSION and icon already match; continuing to build."
+            exit 0
+          fi
 
+          BR="release/v$VERSION"
+          git checkout -b "$BR"
           git commit -m "Bump version to $VERSION"
           # Clear any branch a failed run left behind: the new commit has a
           # different SHA, so a plain push would be rejected as non-fast-forward.
@@ -167,34 +217,121 @@ jobs:
           git fetch origin main
           git checkout -B main origin/main
 
-      - name: Build, verify and publish
+      - name: Build and verify release assets
         id: build
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
-          ARCHIVE=vidp.app.zip
-          CHECKSUM=$ARCHIVE.sha256
-          ./scripts/build.sh
+          BUNDLE=vidp.app
+          ARCHIVE="$BUNDLE.zip"
+          CHECKSUM="$ARCHIVE.sha256"
+          SOURCE_NOTES="$BUNDLE/Contents/Resources/COMPONENT-SOURCES.md"
+          TAG="v$VERSION"
+          BUILD_SHA=$(git rev-parse HEAD)
+          git diff --exit-code HEAD --
+          VIDP_APP_BUNDLE="$BUNDLE" VIDP_RELEASE_TAG="$TAG" \
+            VIDP_RELEASE_REPO_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            ./scripts/build.sh
+          git diff --exit-code HEAD --
 
           # A bundle that disagrees with its tag shows a permanent fake update.
           BUILT=$(/usr/libexec/PlistBuddy \
-            -c "Print :CFBundleShortVersionString" vidp.app/Contents/Info.plist)
+            -c "Print :CFBundleShortVersionString" "$BUNDLE/Contents/Info.plist")
           if [ "$BUILT" != "$VERSION" ]; then
             echo "::error::built bundle reports $BUILT but the release is v$VERSION"; exit 1
           fi
 
-          ditto -c -k --keepParent vidp.app "$ARCHIVE"
-          shasum -a 256 "$ARCHIVE" > "$CHECKSUM"
+          [ -s "$SOURCE_NOTES" ] || {
+            echo "::error::Missing component source notes at $SOURCE_NOTES."; exit 1; }
+          ASSETS="$RUNNER_TEMP/vidp-release"
+          mkdir -p "$ASSETS"
+          ditto -c -k --keepParent "$BUNDLE" "$ASSETS/$ARCHIVE"
+          cp "$SOURCE_NOTES" "$ASSETS/COMPONENT-SOURCES.md"
+          # Use the asset basename in the checksum for GitHub and Homebrew.
+          (cd "$ASSETS" && shasum -a 256 "$ARCHIVE" > "$CHECKSUM")
+          echo "sha=$(awk '{print $1}' "$ASSETS/$CHECKSUM")" >> "$GITHUB_OUTPUT"
+          echo "build_commit=$BUILD_SHA" >> "$GITHUB_OUTPUT"
+          echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
 
-          # This also tags HEAD, so a build failure above leaves nothing behind.
-          gh release create "v$VERSION" --title "v$VERSION" --generate-notes \
-            "$ARCHIVE" "$CHECKSUM"
+      - name: Retain verified release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: vidp-release-v${{ steps.resolve.outputs.version }}
+          path: ${{ runner.temp }}/vidp-release/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
 
-          # ditto embeds mtimes, so every rebuild is a different zip. This SHA is
-          # only valid for the asset uploaded just above.
-          echo "sha=$(awk '{print $1}' "$CHECKSUM")" >> "$GITHUB_OUTPUT"
+  publish:
+    # Re-run failed jobs can reuse a successful prepare job's exact bytes.
+    needs: prepare
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ needs.prepare.outputs.version }}
+      sha: ${{ needs.prepare.outputs.sha }}
+    steps:
+      - name: Create release App token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: vidplabs
+          repositories: vidp
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.build_commit }}
+          token: ${{ steps.app-token.outputs.token }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vidp-release-v${{ needs.prepare.outputs.version }}
+          path: ${{ runner.temp }}/vidp-release/
+
+      - name: Publish verified assets
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_SHA: ${{ needs.prepare.outputs.build_commit }}
+          ARCHIVE: ${{ needs.prepare.outputs.archive }}
+          EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION"
+          ASSETS="$RUNNER_TEMP/vidp-release"
+          [ "$(git rev-parse HEAD)" = "$BUILD_SHA" ] || {
+            echo "::error::Checkout does not match the verified build commit."; exit 1; }
+          [ -s "$ASSETS/$ARCHIVE" ] && [ -s "$ASSETS/$ARCHIVE.sha256" ] && \
+            [ -s "$ASSETS/COMPONENT-SOURCES.md" ] || {
+              echo "::error::Retained release assets are incomplete."; exit 1; }
+          ACTUAL_SHA=$(shasum -a 256 "$ASSETS/$ARCHIVE" | awk '{print $1}')
+          [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] && \
+            printf '%s  %s\n' "$EXPECTED_SHA" "$ARCHIVE" | cmp -s - "$ASSETS/$ARCHIVE.sha256" || {
+              echo "::error::Retained release assets failed checksum verification."; exit 1; }
+
+          # Never move an existing tag, and check both kinds of Git tag.
+          TAG_REF="refs/tags/$TAG"
+          REMOTE_TAG=$(git ls-remote origin "$TAG_REF" "$TAG_REF^{}")
+          if [ -z "$REMOTE_TAG" ]; then
+            git push origin "$BUILD_SHA:$TAG_REF"
+            REMOTE_TAG=$(git ls-remote origin "$TAG_REF" "$TAG_REF^{}")
+          fi
+          TAG_SHA=$(printf '%s\n' "$REMOTE_TAG" | awk -v ref="$TAG_REF" '
+            $2 == ref { direct = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print (peeled ? peeled : direct) }
+          ')
+          [ "$TAG_SHA" = "$BUILD_SHA" ] || {
+            echo "::error::Release tag $TAG does not point to build commit $BUILD_SHA."; exit 1; }
+
+          # Put source directions on the release page as well as in the app.
+          gh release create "$TAG" --title "$TAG" --verify-tag --generate-notes \
+            --notes-file "$ASSETS/COMPONENT-SOURCES.md" \
+            "$ASSETS/$ARCHIVE" "$ASSETS/$ARCHIVE.sha256"
 
   tap:
     needs: publish

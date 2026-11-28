@@ -39,14 +39,14 @@ Do not use the Vidp name, logo, icons, or official artwork to:
 - name or brand a modified or competing video-player product; or
 - publish an altered app using Vidp's official identity.
 
-A modified or rebranded build must use a distinct name, icon, and visual
-identity. It must also clearly identify itself as unofficial.
+You may modify and redistribute the GPL-covered code, including under a different
+name and with different branding. Do not present a fork as an official Vidp release.
 
 The `VidpEngine` name may be used to identify that an application consumes the
 engine, but that use does not grant permission to present the application as
 the official Vidp app.
 
-For GPL combined works, this policy does not change the permissions in
-[LICENSE section 4](LICENSE); it governs only the Vidp brand assets.
+This policy governs branding and does not narrow the permissions granted for
+code under the [GPL](LICENSE).
 
 For permission questions, open an issue in the [Vidp repository](https://github.com/vidplabs/vidp/issues).

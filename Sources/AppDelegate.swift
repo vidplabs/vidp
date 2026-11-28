@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import AppKit
 import CryptoKit
 import MediaPlayer

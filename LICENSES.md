@@ -1,4 +1,9 @@
-# Third-party licences
+# Vidp and third-party licences
+
+Original Vidp application source in this revision is available under
+[GPL-3.0-or-later](LICENSE). This change does not replace the notices in the
+release tags or published artifacts through v0.18.2. Third-party components
+retain their own licences.
 
 `vidp.app` ships prebuilt copies of libmpv, FFmpeg and their dependencies in
 `Contents/Frameworks/`, so the app installs and runs without a separate
