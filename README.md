@@ -145,8 +145,14 @@ on the fork with write access to Contents and Pull requests. In the fork,
 set `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY` for that App. In
 [`release.yml`](.github/workflows/release.yml), change the token step's
 `owner` and `repositories` and the release-branch cleanup API calls to
-target your fork. The version bump assumes a `main` branch, an existing
-`release-bump` label, and GitHub auto-merge; set these up or adapt that step.
+target your fork. In the **app repository**, create the `release-bump`
+label and enable auto-merge and merge commits. The version-bump step calls
+`gh pr merge --auto --merge`; if your fork is squash-only or rebase-only,
+change the strategy flag to `--squash` or `--rebase`, respectively, and keep
+the wait for the bump PR to merge before building. The app workflow uses
+`main` when fetching, checking out, and opening that PR. If you use another
+release branch, change all of those references and run the workflow for
+that branch.
 
 - **Dedicated tap:** Use [`scripts/update-tap.sh`](scripts/update-tap.sh)
   only with a tap dedicated to this app and no unrelated formulae or
@@ -159,10 +165,13 @@ target your fork. The version bump assumes a `main` branch, an existing
   Otherwise, adapt the merge and wait logic for your tap's review process,
   or update the cask manually. A failed tap merge can leave Homebrew on the
   previous version even after the GitHub release is published. Update the
-  preflight repository,
-  tap checkout repository and path, and `TAP_DIR` in the workflow. Adapt
-  the script's app and tap repository references, generated cask, and any
-  legacy migration to your fork.
+  preflight repository, tap checkout repository and path, and `TAP_DIR`
+  in the workflow. The tap job checks out `main` (`ref: main`) and
+  `scripts/update-tap.sh` opens the cask PR against `main` (`--base main`).
+  If your tap uses a different release branch, update both references to
+  the same branch and start any manual tap checkout from that branch.
+  Adapt the script's app and tap repository references, generated cask,
+  and any legacy migration to your fork.
 - **Shared tap:** Do not run the stock updater against it. Update only your
   fork's cask via a reviewed PR that preserves unrelated formulae, casks,
   and migration mappings. The script's `--dry-run` can print the generated
