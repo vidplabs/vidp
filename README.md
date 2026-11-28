@@ -117,9 +117,8 @@ checkout, not in the signed app bundle:
      bundle ID consistent across versions so updater validation succeeds.
    - In your packaging or [release workflow](.github/workflows/release.yml),
      publish the matching archive and SHA-256 file and put the renamed
-     `.app` at the root of the archive. If you use Homebrew, update the
-     [tap packaging script](scripts/update-tap.sh) and cask to match your
-     repository, archive, and bundle names, or omit the tap step.
+     `.app` at the root of the archive. If you also publish via Homebrew,
+     follow the tap guidance below.
 
 **If you reuse Vidp's GitHub Release workflow:** Install your own GitHub App
 on the fork with write access to Contents and Pull requests. In the fork,
@@ -129,14 +128,25 @@ set `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY` for that App. In
 target your fork. The version bump assumes a `main` branch, an existing
 `release-bump` label, and GitHub auto-merge; set these up or adapt that step.
 
-- **With a tap:** Set the fork's `HOMEBREW_TAP_TOKEN` to credentials with
-  push access to your tap. Update the repository checked by **Verify the tap
-  token**, the tap checkout repository and path, and the `TAP_DIR` used by
-  the tap job. Set the app and tap repository references in
-  [`scripts/update-tap.sh`](scripts/update-tap.sh) to yours.
-- **Without a tap:** Remove both the `tap` job and the **Verify the tap
-  token** step in `publish`. Removing only the job will still stop the
-  workflow before the build if the tap token is missing or invalid.
+- **Dedicated tap:** Use [`scripts/update-tap.sh`](scripts/update-tap.sh)
+  only with a tap dedicated to this app and no unrelated formulae or
+  migration entries. The script deletes the entire `Formula/` directory,
+  overwrites `tap_migrations.json`, stages all changes, and queues the PR
+  for auto-merge. Set `HOMEBREW_TAP_TOKEN` to credentials that can push to
+  the dedicated tap and create its PRs. Update the preflight repository,
+  tap checkout repository and path, and `TAP_DIR` in the workflow. Adapt
+  the script's app and tap repository references, generated cask, and any
+  legacy migration to your fork.
+- **Shared tap:** Do not run the stock updater against it. Update only your
+  fork's cask via a reviewed PR that preserves unrelated formulae, casks,
+  and migration mappings. The script's `--dry-run` can print the generated
+  cask without touching the tap, but it does not preview the changes a
+  real run would stage. If you automate this, replace the stock tap job
+  with a cask-only update and review the diff before enabling auto-merge.
+- **No automated tap update:** Remove both the `tap` job and the **Verify the
+  tap token** step in `publish`. This applies whether you manage a shared
+  tap manually or publish without a tap. Removing only the job still stops
+  the workflow before the build if the tap token is missing or invalid.
 
 Run these commands on macOS after installing the build dependencies above:
 
