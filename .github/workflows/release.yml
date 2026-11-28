@@ -120,17 +120,20 @@ jobs:
           # Regenerated in the same commit as Info.plist, so the icon in the
           # bundle always matches the sources it was built from. It is
           # byte-identical across versions, so a no-op bump stages nothing.
-          BR="release/v$VERSION"
-          git checkout -b "$BR"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" Info.plist
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" Info.plist
           ./scripts/make-icns.sh
           git add Info.plist resources/vidp.icns
 
-          # A no-op bump leaves both files unchanged, and git commit would fail.
-          git diff --quiet --cached && {
-            echo "::error::main is already at $VERSION -- nothing to bump"; exit 1; }
+          # The bump may have merged in an earlier attempt that failed before
+          # publishing (for example, a stale component source index).
+          if git diff --quiet --cached; then
+            echo "Version $VERSION and icon already match; continuing to build."
+            exit 0
+          fi
 
+          BR="release/v$VERSION"
+          git checkout -b "$BR"
           git commit -m "Bump version to $VERSION"
           # Clear any branch a failed run left behind: the new commit has a
           # different SHA, so a plain push would be rejected as non-fast-forward.
@@ -179,24 +182,28 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
-          ARCHIVE=vidp.app.zip
-          CHECKSUM=$ARCHIVE.sha256
+          BUNDLE=vidp.app
+          ARCHIVE="$BUNDLE.zip"
+          CHECKSUM="$ARCHIVE.sha256"
+          SOURCE_NOTES="$BUNDLE/Contents/Resources/COMPONENT-SOURCES.md"
           TAG="v$VERSION"
           BUILD_SHA=$(git rev-parse HEAD)
           git diff --exit-code HEAD --
-          VIDP_RELEASE_TAG="$TAG" \
+          VIDP_APP_BUNDLE="$BUNDLE" VIDP_RELEASE_TAG="$TAG" \
             VIDP_RELEASE_REPO_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             ./scripts/build.sh
           git diff --exit-code HEAD --
 
           # A bundle that disagrees with its tag shows a permanent fake update.
           BUILT=$(/usr/libexec/PlistBuddy \
-            -c "Print :CFBundleShortVersionString" vidp.app/Contents/Info.plist)
+            -c "Print :CFBundleShortVersionString" "$BUNDLE/Contents/Info.plist")
           if [ "$BUILT" != "$VERSION" ]; then
             echo "::error::built bundle reports $BUILT but the release is v$VERSION"; exit 1
           fi
 
-          ditto -c -k --keepParent vidp.app "$ARCHIVE"
+          [ -s "$SOURCE_NOTES" ] || {
+            echo "::error::Missing component source notes at $SOURCE_NOTES."; exit 1; }
+          ditto -c -k --keepParent "$BUNDLE" "$ARCHIVE"
           shasum -a 256 "$ARCHIVE" > "$CHECKSUM"
 
           # Never move an existing tag, and check both kinds of Git tag.
@@ -216,7 +223,7 @@ jobs:
 
           # Put source directions on the release page as well as in the app.
           gh release create "$TAG" --title "$TAG" --verify-tag --generate-notes \
-            --notes-file vidp.app/Contents/Resources/COMPONENT-SOURCES.md \
+            --notes-file "$SOURCE_NOTES" \
             "$ARCHIVE" "$CHECKSUM"
 
           # ditto embeds mtimes, so every rebuild is a different zip. This SHA is

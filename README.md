@@ -118,16 +118,16 @@ checkout, not in the signed app bundle:
    exact component source downloads or links on the release page as well
    as in the bundle. Keep applicable licenses and attribution notices.
 4. **Use a distinct `.app` filename, even with updates disabled.** In
-   [`scripts/build.sh`](scripts/build.sh), change the `APP=vidp.app` assignment
-   to your fork's bundle filename (for example, `APP=ForkPlayer.app`). This
+   [`scripts/build.sh`](scripts/build.sh), change the default bundle filename
+   or set `VIDP_APP_BUNDLE=ForkPlayer.app` when invoking it. This
    keeps the fork from installing over `/Applications/vidp.app`. The outer
    bundle filename is separate from the executable and icon filenames
    inside it; leave those as-is unless you also update their references.
    - If you publish a ZIP, put the renamed `.app` at its root and name the
      ZIP after it (for example, `ForkPlayer.app.zip`). If you use
-     [`release.yml`](.github/workflows/release.yml), update the bundle path in
-     both the version check and the archive command, and set `ARCHIVE` to
-     that ZIP name. The workflow derives the checksum filename from it.
+     [`release.yml`](.github/workflows/release.yml), set `BUNDLE=ForkPlayer.app`
+     in the publish step. The workflow uses that filename for the build,
+     version check, archive, checksum, and bundled release notes.
    - For a manual or generated Homebrew cask, choose a token distinct
      from `vidp` (such as `fork-player`). Match the `cask "fork-player"`
      declaration and `Casks/fork-player.rb` filename, including the output
@@ -210,8 +210,8 @@ that commit and tag that exact commit. The icon comparison below checks
 that the committed icon was packaged; it does not replace the commit step.
 
 ```sh
-./scripts/build.sh        # produces and signs the renamed fork bundle
-APP=ForkPlayer.app        # use the filename you set in build.sh
+APP=ForkPlayer.app        # use your fork's bundle filename
+VIDP_APP_BUNDLE="$APP" ./scripts/build.sh
 cmp resources/vidp.icns "$APP/Contents/Resources/vidp.icns"
 cmp Info.plist "$APP/Contents/Info.plist"
 cmp SOURCE-OFFER.md "$APP/Contents/Resources/SOURCE-OFFER.md"
@@ -326,6 +326,14 @@ is missing, incomplete, or inconsistent with the actual bundle. It appends
 release-specific directions to both bundled notices and publishes the
 index links alongside the ZIP in the GitHub release notes. The release tag
 must point to the exact build commit.
+
+If source-index validation fails after the version-bump PR merges, correct
+and commit the index, then rerun **Release** with the same exact version in
+the `version` input. Do not choose another bump. If the version and icon
+already match, the workflow skips the bump PR and builds the corrected
+checkout. If the tag already exists, it must point to that checkout; the
+workflow will not move it. Do not rerun to update an already published
+release's Homebrew tap; fix the tap PR separately.
 
 To cut a
 release, run the **Release** workflow from the Actions tab. Pick a Patch/Minor/

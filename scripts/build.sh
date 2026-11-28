@@ -12,7 +12,10 @@ if [ ! -f "$MPV_PREFIX/lib/libmpv.dylib" ]; then
     exit 1
 fi
 
-APP=vidp.app
+APP=${VIDP_APP_BUNDLE:-vidp.app}
+APP_NAME_PATTERN='^[[:alnum:]][[:alnum:] ._-]*\.app$'
+[[ "$APP" =~ $APP_NAME_PATTERN ]] || {
+    echo "error: bundle must be a simple .app filename" >&2; exit 1; }
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
