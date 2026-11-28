@@ -22,6 +22,14 @@ sed 's/1\.10/1.1/' "$tmp/valid" > "$tmp/index"
 reject 'a numerically equal but textually different version'
 sed 's/https:/http:/' "$tmp/valid" > "$tmp/index"
 reject 'a non-HTTPS URL'
+sed 's/example\.org/example.org:8443/' "$tmp/valid" > "$tmp/index"
+validate > "$tmp/notes"
+grep -Fxq -- '- mpv 1.10: <https://example.org:8443/src/mpv.tar.gz>' "$tmp/notes"
+for authority in 'example.org:bad' 'example.org:' 'example.org:65536' 'example.org:0' \
+    '-example.org' 'example..org' 'user@example.org' 'example.org?bad'; do
+    sed "s/example\\.org/$authority/" "$tmp/valid" > "$tmp/index"
+    reject "the malformed authority $authority"
+done
 head -n 1 "$tmp/valid" > "$tmp/index"
 reject 'an incomplete source index'
 { cat "$tmp/valid"; head -n 1 "$tmp/valid"; } > "$tmp/index"

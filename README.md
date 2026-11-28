@@ -151,9 +151,10 @@ checkout, not in the signed app bundle:
 **If you reuse Vidp's GitHub Release workflow:** Install your own GitHub App
 on the fork with write access to Contents and Pull requests. In the fork,
 set `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY` for that App. In
-[`release.yml`](.github/workflows/release.yml), change the token step's
-`owner` and `repositories` and the release-branch cleanup API calls to
-target your fork. In the **app repository**, create the `release-bump`
+[`release.yml`](.github/workflows/release.yml), update `owner` and
+`repositories` in **both** **Create release App token** steps (in the
+`prepare` and `publish` jobs). Also point the release-branch cleanup API
+calls at your fork. In the **app repository**, create the `release-bump`
 label and enable auto-merge and merge commits. The version-bump step calls
 `gh pr merge --auto --merge`; if your fork is squash-only or rebase-only,
 change the strategy flag to `--squash` or `--rebase`, respectively, and keep
@@ -317,7 +318,8 @@ Before running the workflow, commit `release-sources/v<VERSION>.tsv` on
 the release branch. Use one tab-separated row per bundled Homebrew
 package: package name, exact bundled keg version (including any revision
 suffix), and a public HTTPS link to its corresponding source archive or
-version-specific source index. Include applicable patches and build material,
+version-specific source index. Use a DNS hostname and a path, with an
+optional numeric port (1–65535) and no embedded credentials. Include applicable patches and build material,
 not just a project homepage. Verify recipients can download the source
 without credentials. Compare the rows against
 `Contents/Resources/licenses/VERSIONS.txt` from a trial build on the same
