@@ -95,8 +95,10 @@ checkout, not in the signed app bundle:
    same-size PNGs you have permission to redistribute. Keep them in your fork:
    the release workflow regenerates the `.icns` from these PNGs.
 3. **Point both bundled notices to your source.** In
-   [`SOURCE-OFFER.md`](SOURCE-OFFER.md), give the fork release name and your
-   own maintainer contact or issue tracker for source requests. In both
+   [`SOURCE-OFFER.md`](SOURCE-OFFER.md), replace the upstream maintainer's
+   name in the opening paragraph with the person or organization responsible
+   for fulfilling your fork's source offer. Use your fork's release name and
+   give that party's contact details or issue tracker for requests. In both
    `SOURCE-OFFER.md` and [`LICENSES.md`](LICENSES.md), replace references to
    the official Vidp repository and release tag for the app's source with the
    URL of the exact fork tag or commit that built the binary, including its
@@ -161,8 +163,9 @@ cmp LICENSES.md vidp.app/Contents/Resources/LICENSES.md
 
 If you changed the build output name, substitute that path in the checks.
 The `cmp` commands should produce no output. Launch the fork to verify its
-window and menu labels, confirm the source links in both packaged notices
-work for recipients, and, if updates are enabled, test an upgrade from a
+window and menu labels. Confirm the packaged source offer names the party
+responsible for providing your fork's source and that both notices' source
+links work for recipients. If updates are enabled, test an upgrade from a
 previous fork build without replacing the official Vidp app.
 
 ## Requirements
