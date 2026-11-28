@@ -91,6 +91,13 @@ checkout, not in the signed app bundle:
    also change the window title, the About, Quit, and Remove menu labels, and
    the app name in dialogs (including About, removal, and update messages).
    See [TRADEMARKS.md](TRADEMARKS.md) for the branding policy.
+   Check both donation controls: the app menu in `AppDelegate.swift` and
+   the heart button in [`Sources/HUDOverlay.swift`](Sources/HUDOverlay.swift).
+   Both use `AppDelegate.supportURL`. To keep them, set the intended
+   destination and identify the recipient in the menu title, overlay tooltip,
+   and accessibility label. If retaining the upstream link, say explicitly
+   that donations go to the upstream Vidp maintainer, not the fork. To
+   remove donations, remove both controls and their action wiring.
 2. **Replace the icon.** Replace the `resources/AppIcon*.png` files with
    same-size PNGs you have permission to redistribute. Keep them in your fork:
    the release workflow regenerates the `.icns` from these PNGs.
@@ -146,7 +153,13 @@ target your fork. The version bump assumes a `main` branch, an existing
   migration entries. The script deletes the entire `Formula/` directory,
   overwrites `tap_migrations.json`, stages all changes, and queues the PR
   for auto-merge. Set `HOMEBREW_TAP_TOKEN` to credentials that can push to
-  the dedicated tap and create its PRs. Update the preflight repository,
+  the dedicated tap and create its PRs. In the **tap repository**, enable
+  **Allow auto-merge** under **Settings → General → Pull Requests**, and
+  allow merge commits (the script uses `gh pr merge --auto --merge`).
+  Otherwise, adapt the merge and wait logic for your tap's review process,
+  or update the cask manually. A failed tap merge can leave Homebrew on the
+  previous version even after the GitHub release is published. Update the
+  preflight repository,
   tap checkout repository and path, and `TAP_DIR` in the workflow. Adapt
   the script's app and tap repository references, generated cask, and any
   legacy migration to your fork.
@@ -175,8 +188,9 @@ cmp LICENSES.md "$APP/Contents/Resources/LICENSES.md"
 
 The `cmp` commands should produce no output. Verify that the fork installs
 under its own filename alongside the official app, then launch it to check
-its window and menu labels. Confirm the packaged source offer names the party
-responsible for providing your fork's source and that both notices' source
+its window and menu labels. If the donation controls remain, verify both
+identify and open the intended recipient. Confirm the packaged source offer
+names the party responsible for providing your fork's source and that both notices' source
 links work for recipients. If updates are enabled, test an upgrade from a
 previous fork build without replacing the official Vidp app.
 
