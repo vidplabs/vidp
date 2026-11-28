@@ -105,7 +105,21 @@ checkout, not in the signed app bundle:
    build scripts. Make corresponding source for bundled GPL/LGPL components
    available as required, and retain their upstream links, licenses, and
    attribution notices.
-4. **Configure or disable updates.** If you don't ship your own updates,
+4. **Use a distinct `.app` filename, even with updates disabled.** In
+   [`scripts/build.sh`](scripts/build.sh), change the `APP=vidp.app` assignment
+   to your fork's bundle filename (for example, `APP=ForkPlayer.app`). This
+   keeps the fork from installing over `/Applications/vidp.app`. The outer
+   bundle filename is separate from the executable and icon filenames
+   inside it; leave those as-is unless you also update their references.
+   - If you publish a ZIP, put the renamed `.app` at its root and name the
+     ZIP after it (for example, `ForkPlayer.app.zip`). If you use
+     [`release.yml`](.github/workflows/release.yml), update the bundle path in
+     both the version check and the archive command, and set `ARCHIVE` to
+     that ZIP name. The workflow derives the checksum filename from it.
+   - If you publish a Homebrew cask, match its download URL, checksum, and
+     `app` entry to the fork's release and bundle. Update any postflight
+     path that names the installed bundle. Follow the tap guidance below.
+5. **Configure or disable updates.** If you don't ship your own updates,
    disable both the automatic launch check and the Check for Updates menu
    action. To keep updates enabled, change these together:
    - In [`Sources/AppDelegate.swift`](Sources/AppDelegate.swift), point the
@@ -117,10 +131,7 @@ checkout, not in the signed app bundle:
      Update path references in messages too. The updater uses the install
      path to replace and relaunch the app. Keep the fork's
      bundle ID consistent across versions so updater validation succeeds.
-   - In your packaging or [release workflow](.github/workflows/release.yml),
-     publish the matching archive and SHA-256 file and put the renamed
-     `.app` at the root of the archive. If you also publish via Homebrew,
-     follow the tap guidance below.
+     Publish the matching archive and SHA-256 file using the names set above.
 
 **If you reuse Vidp's GitHub Release workflow:** Install your own GitHub App
 on the fork with write access to Contents and Pull requests. In the fork,
@@ -154,16 +165,17 @@ Run these commands on macOS after installing the build dependencies above:
 
 ```sh
 ./scripts/make-icns.sh    # regenerates resources/vidp.icns
-./scripts/build.sh        # produces and signs ./vidp.app by default
-cmp resources/vidp.icns vidp.app/Contents/Resources/vidp.icns
-cmp Info.plist vidp.app/Contents/Info.plist
-cmp SOURCE-OFFER.md vidp.app/Contents/Resources/SOURCE-OFFER.md
-cmp LICENSES.md vidp.app/Contents/Resources/LICENSES.md
+./scripts/build.sh        # produces and signs the renamed fork bundle
+APP=ForkPlayer.app        # use the filename you set in build.sh
+cmp resources/vidp.icns "$APP/Contents/Resources/vidp.icns"
+cmp Info.plist "$APP/Contents/Info.plist"
+cmp SOURCE-OFFER.md "$APP/Contents/Resources/SOURCE-OFFER.md"
+cmp LICENSES.md "$APP/Contents/Resources/LICENSES.md"
 ```
 
-If you changed the build output name, substitute that path in the checks.
-The `cmp` commands should produce no output. Launch the fork to verify its
-window and menu labels. Confirm the packaged source offer names the party
+The `cmp` commands should produce no output. Verify that the fork installs
+under its own filename alongside the official app, then launch it to check
+its window and menu labels. Confirm the packaged source offer names the party
 responsible for providing your fork's source and that both notices' source
 links work for recipients. If updates are enabled, test an upgrade from a
 previous fork build without replacing the official Vidp app.
