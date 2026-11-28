@@ -120,7 +120,12 @@ brew list --versions > "$PKGS.versions" 2>/dev/null || true
         # Fall back to the newest installed keg if the package root is not a
         # versioned Cellar path or a Homebrew opt symlink.
         [ -n "$version" ] || version=$(awk -v p="$pkg" '$1 == p {print $NF}' "$PKGS.versions")
-        if [ -n "$version" ]; then printf '%s %s\n' "$pkg" "$version"; fi
+        if [ -n "$version" ]; then
+            printf '%s %s\n' "$pkg" "$version"
+        elif [ -n "${VIDP_RELEASE_TAG:-}" ]; then
+            echo "error: could not resolve the bundled version for $pkg" >&2
+            exit 1
+        fi
     done | sort -u
 } > "$APP/Contents/Resources/licenses/VERSIONS.txt"
 
@@ -139,6 +144,53 @@ if otool -L "$APP/Contents/MacOS/vidp" "$FRAMEWORKS"/*.dylib | grep -q "/opt/hom
     echo "error: unbundled Homebrew paths remain in the dylib closure" >&2
     otool -L "$APP/Contents/MacOS/vidp" "$FRAMEWORKS"/*.dylib | grep "/opt/homebrew/" >&2
     exit 1
+fi
+
+# Add release-specific source directions to both notices before signing.
+# Local builds without release metadata keep the tracked notices unchanged.
+if [ -n "${VIDP_RELEASE_TAG:-}${VIDP_RELEASE_REPO_URL:-}" ]; then
+    : "${VIDP_RELEASE_TAG:?missing release tag}" "${VIDP_RELEASE_REPO_URL:?missing release repository URL}"
+    [[ "$VIDP_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$VIDP_RELEASE_REPO_URL" =~ ^https://[A-Za-z0-9./_-]+$ ]] || {
+        echo "error: invalid release tag or repository URL" >&2; exit 1; }
+    SOURCE_INDEX="release-sources/$VIDP_RELEASE_TAG.tsv"
+    COMPONENTS="$APP/Contents/Resources/licenses/VERSIONS.txt"
+    SOURCE_NOTES="$APP/Contents/Resources/COMPONENT-SOURCES.md"
+    BUILD_SHA=$(git rev-parse HEAD)
+
+    # Match each bundled package and exact keg version, in both directions.
+    {
+        printf '## Corresponding source\n\n'
+        printf -- '- App source and build scripts: <%s/tree/%s>\n' "$VIDP_RELEASE_REPO_URL" "$BUILD_SHA"
+        printf -- '- Release page: <%s/releases/tag/%s>\n\n' "$VIDP_RELEASE_REPO_URL" "$VIDP_RELEASE_TAG"
+        printf 'Bundled component sources (including applicable build patches):\n\n'
+        awk '
+            FILENAME == ARGV[1] {
+                if ($0 ~ /^#/ || !NF) next
+                if (NF != 2 || ($1 in versions)) exit 1
+                versions[$1] = $2
+                count++
+                next
+            }
+            {
+                if (NF != 3 || !($1 in versions) || $2 != versions[$1] || seen[$1]++ ||
+                    $3 !~ /^https:\/\/[^/[:space:]<>]+\// || $3 ~ /[<>]/) exit 1
+                printf "- %s %s: <%s>\n", $1, $2, $3
+                matched++
+            }
+            END { if (!count || count != matched) exit 1 }
+        ' "$COMPONENTS" "$SOURCE_INDEX"
+    } > "$SOURCE_NOTES" || {
+        echo "error: $SOURCE_INDEX must cover each bundled package and exact version once, with an HTTPS source URL" >&2
+        exit 1
+    }
+
+    for notice in SOURCE-OFFER.md LICENSES.md; do
+        dest="$APP/Contents/Resources/$notice"
+        printf '\n' >> "$dest"
+        cat "$SOURCE_NOTES" >> "$dest"
+        grep -Fq "$VIDP_RELEASE_REPO_URL/tree/$BUILD_SHA" "$dest"
+        grep -Fq "$VIDP_RELEASE_REPO_URL/releases/tag/$VIDP_RELEASE_TAG" "$dest"
+    done
 fi
 
 # Ad-hoc signing is mandatory on Apple Silicon, and nested code must be signed

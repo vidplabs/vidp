@@ -109,9 +109,14 @@ checkout, not in the signed app bundle:
    `SOURCE-OFFER.md` and [`LICENSES.md`](LICENSES.md), replace references to
    the official Vidp repository and release tag for the app's source with the
    URL of the exact fork tag or commit that built the binary, including its
-   build scripts. Make corresponding source for bundled GPL/LGPL components
-   available as required, and retain their upstream links, licenses, and
-   attribution notices.
+   build scripts. With the automated release workflow, keep both tracked
+   notices as templates: remove stale version-specific links, keep your
+   contact and attribution details, and let the build append the current
+   commit and release links to both before signing. Supply a fresh component
+   source index for every automated release (see [Releases](#releases)).
+   For a manual release, update both notices before building and put the
+   exact component source downloads or links on the release page as well
+   as in the bundle. Keep applicable licenses and attribution notices.
 4. **Use a distinct `.app` filename, even with updates disabled.** In
    [`scripts/build.sh`](scripts/build.sh), change the `APP=vidp.app` assignment
    to your fork's bundle filename (for example, `APP=ForkPlayer.app`). This
@@ -123,8 +128,11 @@ checkout, not in the signed app bundle:
      [`release.yml`](.github/workflows/release.yml), update the bundle path in
      both the version check and the archive command, and set `ARCHIVE` to
      that ZIP name. The workflow derives the checksum filename from it.
-   - If you publish a Homebrew cask, match its download URL, checksum, and
-     `app` entry to the fork's release and bundle. Update any postflight
+   - For a manual or generated Homebrew cask, choose a token distinct
+     from `vidp` (such as `fork-player`). Match the `cask "fork-player"`
+     declaration and `Casks/fork-player.rb` filename, including the output
+     path in the generator if you use it. Match its download URL, checksum,
+     and `app` entry to the fork's release and bundle. Update any postflight
      path that names the installed bundle. Follow the tap guidance below.
 5. **Configure or disable updates.** If you don't ship your own updates,
    disable both the automatic launch check and the Check for Updates menu
@@ -195,10 +203,13 @@ source archive and the source links in the bundled notices tied to the binary.
   tap manually or publish without a tap. Removing only the job still stops
   the workflow before the build if the tap token is missing or invalid.
 
-Run these commands on macOS after installing the build dependencies above:
+For a manual release, on macOS regenerate `resources/vidp.icns` with
+`./scripts/make-icns.sh`. Commit the replacement PNGs, generated icon, and
+other release changes before building. Then build from a clean checkout of
+that commit and tag that exact commit. The icon comparison below checks
+that the committed icon was packaged; it does not replace the commit step.
 
 ```sh
-./scripts/make-icns.sh    # regenerates resources/vidp.icns
 ./scripts/build.sh        # produces and signs the renamed fork bundle
 APP=ForkPlayer.app        # use the filename you set in build.sh
 cmp resources/vidp.icns "$APP/Contents/Resources/vidp.icns"
@@ -301,7 +312,22 @@ puts the distributed app under GPL-3.0-or-later terms.
 
 ## Releases
 
-Changes ship to Homebrew users as versioned releases, not per-commit. To cut a
+Changes ship to Homebrew users as versioned releases, not per-commit.
+Before running the workflow, commit `release-sources/v<VERSION>.tsv` on
+the release branch. Use one tab-separated row per bundled Homebrew
+package: package name, exact bundled keg version (including any revision
+suffix), and a public HTTPS link to its corresponding source archive or
+version-specific source index. Include applicable patches and build material,
+not just a project homepage. Verify recipients can download the source
+without credentials. Compare the rows against
+`Contents/Resources/licenses/VERSIONS.txt` from a trial build on the same
+release environment. The release build fails before signing if this index
+is missing, incomplete, or inconsistent with the actual bundle. It appends
+release-specific directions to both bundled notices and publishes the
+index links alongside the ZIP in the GitHub release notes. The release tag
+must point to the exact build commit.
+
+To cut a
 release, run the **Release** workflow from the Actions tab. Pick a Patch/Minor/
 Major bump, or type an exact version to override the bump. The run reads the
 current version from `Info.plist` and handles the full flow: version bump via

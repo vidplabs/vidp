@@ -112,6 +112,11 @@ jobs:
           # can't revert anything main gained since.
           git fetch origin main && git checkout -B main origin/main
 
+          # Require a release-specific source index before changing the version.
+          SOURCE_INDEX="release-sources/v$VERSION.tsv"
+          [ -s "$SOURCE_INDEX" ] && git ls-files --error-unmatch "$SOURCE_INDEX" >/dev/null || {
+            echo "::error::Commit a component source index at $SOURCE_INDEX before releasing."; exit 1; }
+
           # Regenerated in the same commit as Info.plist, so the icon in the
           # bundle always matches the sources it was built from. It is
           # byte-identical across versions, so a no-op bump stages nothing.
@@ -176,7 +181,13 @@ jobs:
           set -euo pipefail
           ARCHIVE=vidp.app.zip
           CHECKSUM=$ARCHIVE.sha256
-          ./scripts/build.sh
+          TAG="v$VERSION"
+          BUILD_SHA=$(git rev-parse HEAD)
+          git diff --exit-code HEAD --
+          VIDP_RELEASE_TAG="$TAG" \
+            VIDP_RELEASE_REPO_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            ./scripts/build.sh
+          git diff --exit-code HEAD --
 
           # A bundle that disagrees with its tag shows a permanent fake update.
           BUILT=$(/usr/libexec/PlistBuddy \
@@ -188,8 +199,24 @@ jobs:
           ditto -c -k --keepParent vidp.app "$ARCHIVE"
           shasum -a 256 "$ARCHIVE" > "$CHECKSUM"
 
-          # This also tags HEAD, so a build failure above leaves nothing behind.
-          gh release create "v$VERSION" --title "v$VERSION" --generate-notes \
+          # Never move an existing tag, and check both kinds of Git tag.
+          TAG_REF="refs/tags/$TAG"
+          REMOTE_TAG=$(git ls-remote origin "$TAG_REF" "$TAG_REF^{}")
+          if [ -z "$REMOTE_TAG" ]; then
+            git push origin "$BUILD_SHA:$TAG_REF"
+            REMOTE_TAG=$(git ls-remote origin "$TAG_REF" "$TAG_REF^{}")
+          fi
+          TAG_SHA=$(printf '%s\n' "$REMOTE_TAG" | awk -v ref="$TAG_REF" '
+            $2 == ref { direct = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print (peeled ? peeled : direct) }
+          ')
+          [ "$TAG_SHA" = "$BUILD_SHA" ] || {
+            echo "::error::Release tag $TAG does not point to build commit $BUILD_SHA."; exit 1; }
+
+          # Put source directions on the release page as well as in the app.
+          gh release create "$TAG" --title "$TAG" --verify-tag --generate-notes \
+            --notes-file vidp.app/Contents/Resources/COMPONENT-SOURCES.md \
             "$ARCHIVE" "$CHECKSUM"
 
           # ditto embeds mtimes, so every rebuild is a different zip. This SHA is
