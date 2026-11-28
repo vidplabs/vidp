@@ -5,6 +5,8 @@ cd "$(dirname "$0")/.."
 
 MPV_PREFIX="${MPV_PREFIX:-$(brew --prefix mpv 2>/dev/null || echo /opt/homebrew/opt/mpv)}"
 export PKG_CONFIG_PATH="$MPV_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+# mpv.pc needs its keg-only dependencies (libarchive) on the path too.
+export PKG_CONFIG_PATH="$(scripts/mpv-pkg-config-path.sh)"
 if [ ! -f "$MPV_PREFIX/lib/libmpv.dylib" ]; then
     echo "error: libmpv not found. Run: brew install mpv" >&2
     exit 1
