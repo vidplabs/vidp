@@ -166,22 +166,7 @@ if [ -n "${VIDP_RELEASE_TAG:-}${VIDP_RELEASE_REPO_URL:-}" ]; then
         printf -- '- App source and build scripts: <%s/tree/%s>\n' "$VIDP_RELEASE_REPO_URL" "$BUILD_SHA"
         printf -- '- Release page: <%s/releases/tag/%s>\n\n' "$VIDP_RELEASE_REPO_URL" "$VIDP_RELEASE_TAG"
         printf 'Bundled component sources (including applicable build patches):\n\n'
-        awk '
-            FILENAME == ARGV[1] {
-                if ($0 ~ /^#/ || !NF) next
-                if (NF != 2 || ($1 in versions)) exit 1
-                versions[$1] = $2
-                count++
-                next
-            }
-            {
-                if (NF != 3 || !($1 in versions) || $2 != versions[$1] || seen[$1]++ ||
-                    $3 !~ /^https:\/\/[^/[:space:]<>]+\// || $3 ~ /[<>]/) exit 1
-                printf "- %s %s: <%s>\n", $1, $2, $3
-                matched++
-            }
-            END { if (!count || count != matched) exit 1 }
-        ' "$COMPONENTS" "$SOURCE_INDEX"
+        /usr/bin/awk -f scripts/validate-release-sources.awk "$COMPONENTS" "$SOURCE_INDEX"
     } > "$SOURCE_NOTES" || {
         echo "error: $SOURCE_INDEX must cover each bundled package and exact version once, with an HTTPS source URL" >&2
         exit 1
