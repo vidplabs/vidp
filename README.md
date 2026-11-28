@@ -80,22 +80,44 @@ open vidp.app
 
 #### Packaging a fork
 
-The GPL grant for Vidp’s application source does not cover the official Vidp
-icon artwork. Before distributing a fork, replace the official icon with artwork
-you have permission to redistribute. See [TRADEMARKS.md](TRADEMARKS.md) for the
-branding policy.
+The GPL grant for Vidp's application source does not cover the official Vidp
+icon artwork. Before sharing a packaged fork, make these changes in the fork
+checkout, not in the signed app bundle:
 
-On macOS, replace the `resources/AppIcon*.png` files with your own PNGs at the
-same sizes, then run:
+1. **Set your app identity.** In [`Info.plist`](Info.plist), replace
+   `CFBundleDisplayName` and `CFBundleName` with your fork's name and
+   `CFBundleIdentifier` (`com.vidp.vidp`) with a unique reverse-DNS identifier
+   you control. See [TRADEMARKS.md](TRADEMARKS.md) for the branding policy.
+2. **Replace the icon.** Replace the `resources/AppIcon*.png` files with
+   same-size PNGs you have permission to redistribute. Keep them in your fork:
+   the release workflow regenerates the `.icns` from these PNGs.
+3. **Point recipients to your source.** Update
+   [`SOURCE-OFFER.md`](SOURCE-OFFER.md) with your fork's release name, the URL
+   of the exact source tag or commit matching the binary (including build
+   scripts), and your own maintainer contact or issue tracker for source
+   requests. Make the corresponding source for bundled GPL/LGPL components
+   available as required, and preserve the applicable license and attribution
+   notices. Do not direct recipients to the upstream Vidp maintainer for your
+   build.
+4. **Check the release and update destinations.** The in-app updater currently
+   checks official Vidp releases. Point it at your own releases or disable
+   it before distributing. If you reuse the release workflow, configure it
+   for your own repository and tap, or omit the tap step.
+
+Run these commands on macOS after installing the build dependencies above:
 
 ```sh
 ./scripts/make-icns.sh    # regenerates resources/vidp.icns
-./scripts/build.sh        # packages and signs vidp.app with the replacement icon
+./scripts/build.sh        # produces and signs ./vidp.app
 cmp resources/vidp.icns vidp.app/Contents/Resources/vidp.icns
+cmp Info.plist vidp.app/Contents/Info.plist
+cmp SOURCE-OFFER.md vidp.app/Contents/Resources/SOURCE-OFFER.md
 ```
 
-Keep the replacement PNGs in your fork: the release workflow regenerates the
-`.icns` from them, so replacing only the generated file is not enough.
+The `cmp` commands should produce no output. Before publishing, confirm the
+packaged app shows your fork's name and bundle ID, and that the source URL in
+the bundled notice works for recipients. The build script still outputs
+`vidp.app`; use your fork's name for the distributed bundle and archive.
 
 ## Requirements
 
