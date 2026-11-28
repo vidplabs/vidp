@@ -331,9 +331,15 @@ If source-index validation fails after the version-bump PR merges, correct
 and commit the index, then rerun **Release** with the same exact version in
 the `version` input. Do not choose another bump. If the version and icon
 already match, the workflow skips the bump PR and builds the corrected
-checkout. If the tag already exists, it must point to that checkout; the
-workflow will not move it. Do not rerun to update an already published
-release's Homebrew tap; fix the tap PR separately.
+checkout. If publishing failed after the tag was pushed and no release
+exists, rerun with the same exact version. The workflow verifies the tag
+is on the release branch and its app version matches, then rebuilds that
+tag's commit without moving it or opening a bump PR. If an existing draft
+or published release needs recovery, handle it separately. Do not rerun
+to update an already published release's Homebrew tap; fix the tap PR.
+If the tagged checkout can no longer build with the runner's available
+dependencies, restore its matching build environment rather than moving
+the tag.
 
 To cut a
 release, run the **Release** workflow from the Actions tab. Pick a Patch/Minor/

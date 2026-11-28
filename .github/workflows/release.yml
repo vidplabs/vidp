@@ -99,9 +99,10 @@ jobs:
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "Releasing v$V (current $CURRENT)"
 
-      - name: Bump version
+      - name: Bump version or resume tagged release
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
+          EXACT: ${{ inputs.version }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
@@ -111,6 +112,45 @@ jobs:
           # The dispatch ref may be a tag; branch from main so the merge
           # can't revert anything main gained since.
           git fetch origin main && git checkout -B main origin/main
+
+          TAG="v$VERSION"
+          TAG_REF="refs/tags/$TAG"
+          REMOTE_TAG=$(git ls-remote origin "$TAG_REF" "$TAG_REF^{}")
+          if [ -n "$REMOTE_TAG" ]; then
+            [ "$EXACT" = "$VERSION" ] || {
+              echo "::error::Tag $TAG already exists. Use the exact version input to resume."; exit 1; }
+
+            # Do not rebuild through this path if a published or draft release
+            # already exists. The API read must succeed before treating it as absent.
+            RELEASE_ID=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq ".[] | select(.tag_name == \"$TAG\") | .id")
+            [ -z "$RELEASE_ID" ] || {
+              echo "::error::A release already exists for $TAG. Recover it or its tap separately."; exit 1; }
+
+            EXPECTED_SHA=$(printf '%s\n' "$REMOTE_TAG" | awk -v ref="$TAG_REF" '
+              $2 == ref { direct = $1 }
+              $2 == ref "^{}" { peeled = $1 }
+              END { print (peeled ? peeled : direct) }
+            ')
+            # actions/checkout is shallow; obtain history before checking ancestry.
+            if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+              git fetch --unshallow origin main
+            fi
+            git fetch --no-tags origin "$TAG_REF"
+            TAG_SHA=$(git rev-parse 'FETCH_HEAD^{commit}')
+            [ "$TAG_SHA" = "$EXPECTED_SHA" ] && git merge-base --is-ancestor "$TAG_SHA" origin/main || {
+              echo "::error::Tag $TAG changed or is not on the release branch."; exit 1; }
+            git checkout --detach "$TAG_SHA"
+            SHORT=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)
+            BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)
+            [ "$SHORT" = "$VERSION" ] && [ "$BUILD" = "$VERSION" ] || {
+              echo "::error::App version at $TAG does not match $VERSION."; exit 1; }
+            SOURCE_INDEX="release-sources/v$VERSION.tsv"
+            [ -s "$SOURCE_INDEX" ] && git ls-files --error-unmatch "$SOURCE_INDEX" >/dev/null || {
+              echo "::error::Commit a component source index at $SOURCE_INDEX before releasing."; exit 1; }
+            echo "Resuming unpublished $TAG from $TAG_SHA."
+            exit 0
+          fi
 
           # Require a release-specific source index before changing the version.
           SOURCE_INDEX="release-sources/v$VERSION.tsv"
