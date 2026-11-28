@@ -24,6 +24,11 @@ jobs:
       - name: Build SwiftPM package
         run: |
           brew install mpv pkg-config
+          echo "--- DIAG"; which pkg-config; pkg-config --version
+          ls -la /opt/homebrew/opt/mpv/lib/pkgconfig /opt/homebrew/lib/pkgconfig | grep -i mpv
+          cat /opt/homebrew/opt/mpv/lib/pkgconfig/mpv.pc
+          pkg-config --debug --cflags mpv 2>&1 | tail -30
+          echo "--- ENDDIAG"
           swift build -c debug
 
       - name: Test app accessibility contracts
