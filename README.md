@@ -127,16 +127,11 @@ Future platform shells are planned around the same engine boundary. See the
 
 ## License
 
-The original Vidp source and content are licensed under the [Vidp
-Source-Available License](LICENSE) © 2026 Md Mostafijur Rahman. You may
-download, build, use, and redistribute unmodified copies of Vidp, but you may
-not publish modified, rebranded, or competing versions under the source-
-available terms.
+The original Vidp application source in this revision is available under the
+[GNU General Public License, version 3 or any later version](LICENSE)
+(GPL-3.0-or-later). Earlier release tags through v0.18.2 and their published
+artifacts are unchanged; refer to the notices shipped with each release.
 
-This is a source-available license, not an OSI-approved open-source license.
-Release builds containing GPL-licensed components receive the additional GPL
-permissions required for that combined work; because the bundled FFmpeg is
-GPL-3.0-or-later, that combined work is distributed under GPL-3.0-or-later.
 Third-party components remain
 under their own licenses; see [LICENSES.md](LICENSES.md). The corresponding
 Vidp source and build scripts are available from the matching Git tag in this

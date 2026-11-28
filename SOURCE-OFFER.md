@@ -1,9 +1,8 @@
 # Vidp Corresponding-Source Offer
 
-Md Mostafijur Rahman, as the copyright holder of the Vidp project, offers to
-provide the complete corresponding source code for the GPL-licensed and
-LGPL-licensed components included in any Vidp release that contains this
-notice.
+Md Mostafijur Rahman offers to provide the complete corresponding source for
+the distributed build, including the applicable GPL- and LGPL-covered
+components, for Vidp releases that include this notice.
 
 This offer remains valid for at least three years after the date the applicable
 release was last distributed. The source will be provided to any

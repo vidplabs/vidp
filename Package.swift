@@ -1,4 +1,7 @@
 // swift-tools-version: 5.9
+// SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import PackageDescription
 
 let package = Package(
