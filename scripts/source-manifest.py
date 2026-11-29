@@ -114,7 +114,7 @@ def main():
                                  "".join(f"{name} {version}\n" for name, version in kegs.items()),
                                  encoding="utf-8")
         if args.release_resources:
-            generate(kegs, formulas, cellar, args.release_resources, Path("Package.resolved"),
+            generate(kegs, formulas, receipts, cellar, args.release_resources, Path("Package.resolved"),
                      os.environ["VIDP_RELEASE_REPO_URL"], os.environ["VIDP_RELEASE_TAG"],
                      os.environ["VIDP_BUILD_SHA"])
         print("# Bundled Homebrew kegs; metadata from each installed recipe and receipt.")

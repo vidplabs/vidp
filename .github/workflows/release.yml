@@ -12,6 +12,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/release.yml'
+      - 'Package.swift'
+      - 'Package.resolved'
       - 'scripts/build.sh'
       - 'scripts/component_sources.py'
       - 'scripts/read-keg-recipe.rb'

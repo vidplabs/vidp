@@ -29,13 +29,15 @@ class ComponentSourceTests(unittest.TestCase):
         self.package.write_text(json.dumps({"pins": [{"identity": "vingine",
             "location": "https://github.com/vidplabs/vingine.git",
             "state": {"revision": PIN, "version": "0.2.3"}}]}))
+        self.receipt = {}
         self.formula = {"source": {"url": SOURCE, "checksum": "a" * 64},
                         "recipe_sha256": RECIPE_SHA,
                         "patches": [{"data": True}, {"url": PATCH, "sha256": "b" * 64}],
                         "resources": [], "submodules": False}
 
     def generate(self):
-        sources.generate({"mpv": "1.2.3"}, {"mpv": self.formula}, self.root,
+        sources.generate({"mpv": "1.2.3"}, {"mpv": self.formula},
+                         {"mpv": self.receipt}, self.root,
                          self.output, self.package, "https://github.com/vidplabs/vidp",
                          "v0.18.3", "3" * 40)
 
@@ -65,6 +67,48 @@ class ComponentSourceTests(unittest.TestCase):
                 self.generate()
             downloader.assert_not_called()
         self.assertFalse((self.output / "COMPONENT-SOURCES.md").exists())
+
+    def test_audited_bottle_ignores_only_bottle_metadata(self):
+        file = "Patches/mpv/fix.diff"
+        key = ("mpv", RECIPE_SHA, file)
+        receipt = {"poured_from_bottle": True, "source": {
+            "tap": "homebrew/core", "tap_git_head": PIN,
+        }}
+        patch_ref = (PATCH, "b" * 64)
+        recipe = (RECIPE + b'  bottle do\n    rebuild 3\n    sha256 cellar: :any, arm64_sonoma: "'
+                  + b'1' * 64 + b'"\n  end\n')
+        with patch.dict(sources.LOCAL_PATCHES, {key: patch_ref}), patch.object(sources, "download") as download:
+            self.assertEqual(sources.local_patch_source("mpv", file, recipe, receipt), patch_ref)
+            with self.assertRaisesRegex(ValueError, "cannot verify local patch"):
+                sources.local_patch_source("mpv", file, recipe + b"# changed recipe\n", receipt)
+            download.assert_not_called()
+
+    def test_source_build_uses_matching_recipe_at_receipt_revision(self):
+        file = "Patches/mpv/fix.diff"
+        self.formula["patches"] = [{"file": file}]
+        self.receipt = {"poured_from_bottle": False, "source": {
+            "tap": "homebrew/core", "tap_git_head": PIN,
+        }}
+        base = f"{sources.CORE_RAW}/{PIN}"
+        patch_data = b"--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n"
+
+        def download(url, destination):
+            self.assertIn(url, (f"{base}/Formula/m/mpv.rb", f"{base}/{file}"))
+            destination.write_bytes(RECIPE if url.endswith(".rb") else patch_data)
+
+        with patch.object(sources, "download", side_effect=download), patch.object(sources, "verify_inputs",
+            side_effect=lambda inputs, directory: {u: ("a" * 64, directory) for u in inputs}):
+            self.generate()
+        with ZipFile(self.output / "SOURCE-RECIPES.zip") as kit:
+            self.assertEqual(kit.read(f"recipes/mpv/{file}"), patch_data)
+        with patch.object(sources, "download", side_effect=lambda _, dest: dest.write_bytes(b"wrong recipe")):
+            with self.assertRaisesRegex(ValueError, "does not match recorded tap revision"):
+                sources.local_patch_source("mpv", file, RECIPE, self.receipt)
+
+    def test_invalid_pinned_patch_is_rejected(self):
+        with patch.object(sources, "download", side_effect=lambda _, dest: dest.write_bytes(b"<html>")):
+            with self.assertRaisesRegex(ValueError, "not a unified build patch"):
+                sources.verify_pinned_patch(PATCH, self.output / "patch")
 
     def test_invalid_source_fails(self):
         for spec in [

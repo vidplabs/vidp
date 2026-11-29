@@ -13,8 +13,17 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 HEX_SHA = re.compile(r"[0-9a-f]{64}")
 GIT_SHA = re.compile(r"[0-9a-f]{40}")
-# Bottles do not always retain a tap commit. Never substitute a moving patch.
-# This is the audited local patch for the recipe actually installed by Homebrew.
+# Homebrew rewrites tap_git_head on bottle pour. For those kegs use an
+# audited recipe and patch, ignoring only generated bottle metadata.
+CORE_RAW = "https://raw.githubusercontent.com/Homebrew/homebrew-core"
+BOTTLE_BLOCK = re.compile(
+    rb"^  bottle do\n"
+    rb'(?:    root_url "https://[^"\\\n]+"\n|    rebuild [0-9]+\n'
+    rb'|    sha256 (?:cellar: (?::[a-z0-9_]+|"[^"\\\n]+"), )?'
+    rb'[a-z0-9_]+: "[0-9a-f]{64}",?\n'
+    rb'|     +[a-z0-9_]+: "[0-9a-f]{64}",?\n)+'
+    rb"  end\n(?:\n|(?=  |end)|$)", re.MULTILINE,
+)
 LOCAL_PATCHES = {
     ("glib", "7352a67a6a1a15554d996d38886812e858bebbbcbf3985901724cab444ee3b3b",
      "Patches/glib/hardcoded-paths.diff"): (
@@ -68,7 +77,7 @@ def digest(path):
     return h.hexdigest()
 
 
-def fetch_verified(url, expected, path):
+def download(url, path):
     https_url(url)
     subprocess.run(
         ["curl", "--fail", "--silent", "--show-error", "--location",
@@ -76,6 +85,10 @@ def fetch_verified(url, expected, path):
          "--max-time", "540", "--retry", "1", "--retry-max-time", "600",
          "--output", str(path), "--", url], check=True,
     )
+
+
+def fetch_verified(url, expected, path):
+    download(url, path)
     actual = digest(path)
     if expected:
         need(actual == expected, f"source SHA-256 mismatch: {url}")
@@ -95,7 +108,41 @@ def verify_inputs(inputs, directory):
         return dict(task.result() for task in futures)
 
 
-def generate(kegs, formulas, cellar, output, package_resolved, repo, tag, commit):
+def recipe_without_bottle(contents):
+    # Inline DATA patches are source, not bottle metadata.
+    code, separator, data = contents.partition(b"\n__END__\n")
+    return BOTTLE_BLOCK.sub(b"", code, count=1) + separator + data
+
+
+def local_patch_source(name, filename, recipe, receipt):
+    source = receipt.get("source", {})
+    revision = source.get("tap_git_head")
+    normalized = recipe_without_bottle(recipe)
+    if (source.get("tap") == "homebrew/core" and receipt.get("poured_from_bottle") is False
+            and isinstance(revision, str) and GIT_SHA.fullmatch(revision)):
+        root = f"{CORE_RAW}/{revision}"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "recipe.rb"
+            download(f"{root}/Formula/{name[0]}/{name}.rb", path)
+            need(recipe_without_bottle(path.read_bytes()) == normalized,
+                 f"{name}: installed recipe does not match recorded tap revision {revision}")
+        return f"{root}/{filename}", None
+    key = (name, hashlib.sha256(normalized).hexdigest(), filename)
+    need(key in LOCAL_PATCHES, f"{name}: cannot verify local patch {filename}; audit the new recipe")
+    return LOCAL_PATCHES[key]
+
+
+def verify_pinned_patch(url, path):
+    download(url, path)
+    contents = path.read_bytes()
+    # Only fixed Homebrew commit URLs constructed by local_patch_source use
+    # this path. Reject HTML, pointers and empty responses.
+    need(re.search(rb"^--- .+\n\+\+\+ .+\n@@ ", contents, re.MULTILINE),
+         f"not a unified build patch: {url}")
+    return hashlib.sha256(contents).hexdigest()
+
+
+def generate(kegs, formulas, receipts, cellar, output, package_resolved, repo, tag, commit):
     https_url(repo)
     need(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) and GIT_SHA.fullmatch(commit),
          "invalid release tag or build commit")
@@ -103,6 +150,7 @@ def generate(kegs, formulas, cellar, output, package_resolved, repo, tag, commit
     recipes = {}
     local_patches = {}
     per_formula = {}
+    pinned_patches = set()
 
     def record(url, checksum):
         need(downloads.get(url, checksum) == checksum, f"conflicting checksums for {url}")
@@ -128,9 +176,11 @@ def generate(kegs, formulas, cellar, output, package_resolved, repo, tag, commit
                 need(not path.is_absolute() and ".." not in path.parts
                      and re.fullmatch(r"Patches/[A-Za-z0-9_.\-/]+", filename),
                      f"{name}: invalid local patch path")
-                key = (name, spec["recipe_sha256"], filename)
-                need(key in LOCAL_PATCHES, f"{name}: cannot verify local patch {filename}; audit the new recipe")
-                link = record(*LOCAL_PATCHES[key])
+                link, checksum = local_patch_source(name, filename, recipe.read_bytes(), receipts[name])
+                if checksum:
+                    record(link, checksum)
+                else:
+                    pinned_patches.add(link)
                 local_patches[f"recipes/{name}/{filename}"] = link
                 items.append(("Build patch", link))
             else:
@@ -152,7 +202,11 @@ def generate(kegs, formulas, cellar, output, package_resolved, repo, tag, commit
              f"- [Release page]({release})",
              "", "### Bundled library sources", ""]
     with tempfile.TemporaryDirectory() as temporary:
-        checked = verify_inputs(downloads, Path(temporary))
+        directory = Path(temporary)
+        checked = verify_inputs(downloads, directory)
+        for index, url in enumerate(sorted(pinned_patches - checked.keys())):
+            path = directory / f"patch-{index}"
+            checked[url] = (verify_pinned_patch(url, path), path)
         with ZipFile(output / "SOURCE-RECIPES.zip", "w", compression=ZIP_DEFLATED) as kit:
             for name, path in recipes.items():
                 kit.write(path, name)
