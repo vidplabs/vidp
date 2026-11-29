@@ -202,7 +202,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let cliFile = CommandLine.arguments.dropFirst().first(where: { !$0.hasPrefix("-") })
         // pendingFilePath (Open With) wins over the CLI arg; without mpv there is
         // no size/file/error event to ever show the window, so load() no-ops.
-        let launchFile = pendingFilePath ?? cliFile
+        let launchFile = UpdatePlaybackHandoff().takeLaunchFile(
+            explicit: pendingFilePath ?? cliFile,
+            currentBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        )
         if let launchFile, mpvReady {
             pendingFilePath = nil
             playerView.hideOverlay()
@@ -768,6 +771,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
         savePosition()
+        UpdatePlaybackHandoff().record(
+            path: currentFilePath,
+            currentBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        )
     }
 
     func playerView(_ playerView: PlayerView, didReceiveFile path: String) {
