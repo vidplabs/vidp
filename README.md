@@ -155,7 +155,8 @@ checkout, not in the signed app bundle:
      and remove the Sparkle update settings from `Info.plist`. Use manual
      releases or adapt the release workflow not to require an appcast.
 
-**Stage, smoke test, then promote.** In **Actions → Release**, run the
+**Stage, smoke test, then promote.** See the [release runbook](docs/RELEASING.md)
+for the full checklist and recovery steps. In **Actions → Release**, run the
 workflow on `main` with `operation=stage`. Choose a bump or enter an exact
 version. The workflow uploads the archive, signed appcast, and source assets
 before making the prerelease visible. GitHub Latest, the in-app feed, and
