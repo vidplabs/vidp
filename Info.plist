@@ -53,9 +53,8 @@
 	<string>NSApplication</string>
 	<key>SUFeedURL</key>
 	<string>https://github.com/vidplabs/vidp/releases/latest/download/appcast.xml</string>
-	<!-- Throwaway public key for integration builds; replace before shipping (VD-019). -->
 	<key>SUPublicEDKey</key>
-	<string>C2ETMcWCf3m2WgA6VxVr1ITC4ib0uyVWQwDLYSGEFvk=</string>
+	<string>6zWde/bVeVVD0ziDgqDu3UBg+yFjj1Yr6jhGYPKrl84=</string>
 	<key>SUVerifyUpdateBeforeExtraction</key>
 	<true/>
 	<key>SUEnableAutomaticChecks</key>
