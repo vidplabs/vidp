@@ -16,6 +16,7 @@ on:
       - 'Package.swift'
       - 'Package.resolved'
       - 'scripts/build.sh'
+      - 'scripts/check-sparkle-release-bundle.sh'
       - 'scripts/component_sources.py'
       - 'scripts/mpv-pkg-config-path.sh'
       - 'scripts/read-keg-recipe.rb'
@@ -65,6 +66,11 @@ jobs:
           test -s "$RES/COMPONENT-SOURCES.md"
           unzip -tq "$RES/SOURCE-RECIPES.zip"
           codesign --verify --deep --strict vidp.app
+      - name: Check the real Sparkle bundle on release-bump PRs
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/v')
+        run: |
+          bash scripts/check-sparkle-release-bundle.sh vidp.app \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml"
       - name: Exercise Sparkle signing and validation with a disposable key
         run: |
           set -euo pipefail
@@ -73,7 +79,42 @@ jobs:
           swiftc scripts/verify-sparkle-appcast.swift -o "$WORK/verify"
           bash scripts/test-sparkle-appcast.sh vidp.app "$WORK/tools/bin/generate_appcast" "$WORK/verify"
 
+  release-readiness:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      checked_main: ${{ steps.check.outputs.checked_main }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build and check the actual Sparkle bundle before any version bump
+        id: check
+        env:
+          EXACT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          # An existing tag is handled by prepare's exact-tag recovery checks.
+          # It must never be used to stand in for fresh-build readiness.
+          if [[ "$EXACT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+             git show-ref --verify --quiet "refs/tags/v$EXACT"; then
+            echo "Deferring to verified exact-tag recovery; no version bump is permitted."
+            exit 0
+          fi
+          brew install mpv
+          ./scripts/build.sh
+          codesign --verify --deep --strict vidp.app
+          bash scripts/check-sparkle-release-bundle.sh vidp.app \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml"
+          echo "checked_main=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   prepare:
+    needs: release-readiness
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run
     # Build and bundle dependencies on the supported minimum OS so Homebrew
     # does not silently raise the release's minimum when macos-latest advances.
@@ -145,14 +186,14 @@ jobs:
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
           EXACT: ${{ inputs.version }}
+          CHECKED_MAIN: ${{ needs.release-readiness.outputs.checked_main }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # The dispatch ref may be a tag; branch from main so the merge
-          # can't revert anything main gained since.
+          # Fresh releases may only bump the revision whose bundle was checked.
           git fetch origin main && git checkout -B main origin/main
 
           TAG="v$VERSION"
@@ -204,6 +245,11 @@ jobs:
             fi
             echo "Resuming unpublished $TAG from $TAG_SHA."
             exit 0
+          fi
+
+          if [ -z "$CHECKED_MAIN" ] || [ "$(git rev-parse HEAD)" != "$CHECKED_MAIN" ]; then
+            echo "::error::The current main revision did not pass Sparkle readiness. Restart the workflow from main."
+            exit 1
           fi
 
           # Regenerated in the same commit as Info.plist, so the icon in the
