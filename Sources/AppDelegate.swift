@@ -2,15 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import AppKit
-import CryptoKit
 import MediaPlayer
+import Sparkle
 import UniformTypeIdentifiers
 import CMPV
 #if canImport(CPIP)
 import CPIP
 #endif
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, PlayerDelegate, PIPViewControllerDelegate, NSMenuItemValidation {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, PlayerDelegate, PIPViewControllerDelegate, NSMenuItemValidation, SPUUpdaterDelegate {
     private static let homepageContentSize = NSSize(width: 1000, height: 650)
     private static let settingsSidebarWidth: CGFloat = 300
 
@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var positionTimer: Timer?
     private var pendingFilePath: String?
     private var sleepActivity: NSObjectProtocol?
+    private var updaterController: SPUStandardUpdaterController?
     private let vidExts: Set<String> = ["mp4", "mkv", "webm", "mov", "m4v", "avi"]
     private var isPiPActive = false
     private var pipController: PIPViewController?
@@ -201,7 +202,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let cliFile = CommandLine.arguments.dropFirst().first(where: { !$0.hasPrefix("-") })
         // pendingFilePath (Open With) wins over the CLI arg; without mpv there is
         // no size/file/error event to ever show the window, so load() no-ops.
-        let launchFile = pendingFilePath ?? cliFile
+        let launchFile = UpdatePlaybackHandoff().takeLaunchFile(
+            explicit: pendingFilePath ?? cliFile,
+            currentBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        )
         if let launchFile, mpvReady {
             pendingFilePath = nil
             playerView.hideOverlay()
@@ -210,8 +214,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             revealHomepage()
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            self?.performVersionCheck(showUpToDate: false)
+        if Bundle.main.bundleIdentifier != nil {
+            updaterController = SPUStandardUpdaterController(
+                startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil
+            )
         }
     }
 
@@ -385,36 +391,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         return alert
     }
 
-    /// Set while runModalPaused holds playback, so a hold outliving its panel
-    /// (an update download) can be handed back.
-    private var pausedByModalPanel = false
-
-    /// Alerts are app-modal but leave the video running behind them, so pause for
-    /// the panel's lifetime and resume only if it was playing. `shouldResume` is
-    /// read after close, letting a panel that leads into a relaunch keep the pause.
+    /// App-modal alerts pause the video, then resume only if it was playing.
     @discardableResult
-    private func runModalPaused<T>(shouldResume: () -> Bool = { true }, _ body: () -> T) -> T {
-        // Read mpv live: the delegate's cached isPaused lags by a main-loop hop.
+    private func runModalPaused<T>(_ body: () -> T) -> T {
         let wasPlaying = playerView?.boolProperty("pause") == false
-        if wasPlaying {
-            playerView?.cyclePause()
-            pausedByModalPanel = true
-        }
-        defer {
-            if wasPlaying, shouldResume() {
-                playerView?.unpause()
-                pausedByModalPanel = false
-            }
-        }
+        if wasPlaying { playerView?.cyclePause() }
+        defer { if wasPlaying { playerView?.unpause() } }
         return body()
-    }
-
-    /// Hand playback back after a panel pause outlived its panel; safe when
-    /// nothing is held.
-    private func resumeAfterModalPanel() {
-        guard pausedByModalPanel else { return }
-        playerView?.unpause()
-        pausedByModalPanel = false
     }
 
     // Finder "Open With" sends files here (odoc Apple Event).
@@ -617,6 +600,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             // These Launch Services and app-bundle operations require a real
             // Vidp.app; a SwiftPM executable has no registered bundle identity.
             return Bundle.main.bundleIdentifier != nil
+        case #selector(checkForUpdates):
+            return updaterController?.updater.canCheckForUpdates == true
         case #selector(openDocument):
             guard let window, window.attachedSheet == nil, NSApp.modalWindow == nil else { return false }
             return true
@@ -777,257 +762,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     @objc private func checkForUpdates() {
-        performVersionCheck(showUpToDate: true)
+        updaterController?.checkForUpdates(nil)
     }
 
     @objc private func openSupportLink() {
         NSWorkspace.shared.open(Self.supportURL)
     }
 
-    private func performVersionCheck(showUpToDate: Bool) {
-        guard let currentVersion = appVersion else { return }
-        let urlString = "https://api.github.com/repos/vidplabs/vidp/releases/latest"
-        guard let url = URL(string: urlString) else { return }
-
-        let task = URLSession.shared.dataTask(with: url) { data, _, error in
-            guard let data, error == nil,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let tagName = json["tag_name"] as? String else {
-                if showUpToDate {
-                    DispatchQueue.main.async {
-                        let alert = self.makeAlert()
-                        alert.messageText = "Couldn't Check for Updates"
-                        alert.informativeText = "Couldn't reach the update server. You're still on Vidp v\(currentVersion)."
-                        alert.alertStyle = .informational
-                        alert.addButton(withTitle: "OK")
-                        self.runModalPaused { alert.runModal() }
-                    }
-                }
-                return
-            }
-
-            let latestVersion = tagName.hasPrefix("v") ? String(tagName.dropFirst()) : tagName
-            guard latestVersion != currentVersion else {
-                if showUpToDate {
-                    DispatchQueue.main.async {
-                        let alert = self.makeAlert()
-                        alert.messageText = "You're up to date"
-                        alert.informativeText = "Vidp v\(currentVersion) is the latest version."
-                        alert.alertStyle = .informational
-                        alert.addButton(withTitle: "OK")
-                        self.runModalPaused { alert.runModal() }
-                    }
-                }
-                return
-            }
-
-            DispatchQueue.main.async {
-                let alert = self.makeAlert()
-                alert.messageText = "Update Available"
-                let isPackagedApp = Bundle.main.bundleIdentifier != nil
-                let playingNote = isPackagedApp && (self.hudOverlay?.isFileLoaded ?? false)
-                    ? " Your video will be closed and reopened where you left off."
-                    : ""
-                alert.informativeText = "A new version of Vidp is available: v\(latestVersion) (you have v\(currentVersion)).\(playingNote)"
-                alert.alertStyle = .informational
-                alert.addButton(withTitle: isPackagedApp ? "Download" : "View Release")
-                alert.addButton(withTitle: "Later")
-                self.runModalPaused {
-                    if alert.runModal() == .alertFirstButtonReturn {
-                        if isPackagedApp {
-                            self.downloadAndInstallUpdate(from: json, version: latestVersion)
-                        } else if let urlString = json["html_url"] as? String,
-                                  let url = URL(string: urlString) {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
-                }
-            }
-        }
-        task.resume()
-    }
-
-    private func downloadAndInstallUpdate(from release: [String: Any], version: String) {
-        guard let assets = release["assets"] as? [[String: Any]],
-              let asset = assets.first(where: { $0["name"] as? String == "vidp.app.zip" }),
-              let checksumAsset = assets.first(where: { $0["name"] as? String == "vidp.app.zip.sha256" }),
-              let urlString = asset["browser_download_url"] as? String,
-              let checksumURLString = checksumAsset["browser_download_url"] as? String,
-              let url = URL(string: urlString) else {
-            showUpdateError("This release does not contain a downloadable app archive.")
-            return
-        }
-        guard let checksumURL = URL(string: checksumURLString) else {
-            showUpdateError("This release does not contain a valid app checksum.")
-            return
-        }
-
-        let temporaryDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("vidp-update-\(UUID().uuidString)", isDirectory: true)
-        let archiveURL = temporaryDirectory.appendingPathComponent("vidp.app.zip")
-        let extractedURL = temporaryDirectory.appendingPathComponent("vidp.app", isDirectory: true)
-
-        do {
-            try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
-        } catch {
-            showUpdateError("Could not prepare the update: \(error.localizedDescription)")
-            return
-        }
-
-        URLSession.shared.dataTask(with: checksumURL) { [weak self] checksumData, _, checksumError in
-            guard let self else { return }
-            guard let checksumData, checksumError == nil,
-                  let checksumText = String(data: checksumData, encoding: .utf8),
-                  let expectedChecksum = checksumText.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\r" || $0 == "\t" }).first,
-                  expectedChecksum.count == 64 else {
-                self.finishUpdateFailure(temporaryDirectory, message: "The app checksum could not be downloaded.")
-                return
-            }
-
-            let task = URLSession.shared.downloadTask(with: url) { downloadedURL, _, error in
-                guard let downloadedURL, error == nil else {
-                    self.finishUpdateFailure(temporaryDirectory, message: error?.localizedDescription ?? "The download failed.")
-                    return
-                }
-
-                do {
-                    try FileManager.default.moveItem(at: downloadedURL, to: archiveURL)
-                    try self.verifyChecksum(of: archiveURL, expected: String(expectedChecksum))
-                    try self.extractUpdate(archiveURL: archiveURL, extractedURL: extractedURL)
-                    try self.validateUpdate(at: extractedURL, version: version)
-                    try self.installUpdate(from: extractedURL, temporaryDirectory: temporaryDirectory, version: version)
-                } catch {
-                    self.finishUpdateFailure(temporaryDirectory, message: error.localizedDescription)
-                }
-            }
-            task.resume()
-        }
-        .resume()
-    }
-
-    private func verifyChecksum(of archiveURL: URL, expected: String) throws {
-        let data = try Data(contentsOf: archiveURL)
-        let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        guard actual.caseInsensitiveCompare(expected) == .orderedSame else {
-            throw NSError(domain: "vidp.update", code: 4,
-                          userInfo: [NSLocalizedDescriptionKey: "The downloaded app checksum does not match."])
-        }
-    }
-
-    private func extractUpdate(archiveURL: URL, extractedURL: URL) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        process.arguments = ["-x", "-k", archiveURL.path, extractedURL.deletingLastPathComponent().path]
-        let pipe = Pipe()
-        process.standardError = pipe
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            throw NSError(domain: "vidp.update", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: output.isEmpty ? "The app archive could not be extracted." : output])
-        }
-    }
-
-    private func validateUpdate(at appURL: URL, version: String) throws {
-        guard let bundle = Bundle(url: appURL),
-              bundle.bundleIdentifier == Bundle.main.bundleIdentifier,
-              let executableURL = bundle.executableURL,
-              FileManager.default.isExecutableFile(atPath: executableURL.path),
-              let installedVersion = bundle.infoDictionary?["CFBundleShortVersionString"] as? String,
-              installedVersion == version else {
-            throw NSError(domain: "vidp.update", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "The downloaded app archive is invalid."])
-        }
-    }
-
-    private func installUpdate(from appURL: URL, temporaryDirectory: URL, version: String) throws {
-        let fileManager = FileManager.default
-        let backupURL = URL(fileURLWithPath: "/Applications/.vidp.app.previous", isDirectory: true)
-
-        if fileManager.fileExists(atPath: applicationPath.path) {
-            guard let existingBundle = Bundle(url: applicationPath),
-                  existingBundle.bundleIdentifier == Bundle.main.bundleIdentifier else {
-                throw NSError(domain: "vidp.update", code: 3,
-                              userInfo: [NSLocalizedDescriptionKey: "/Applications/vidp.app belongs to another app."])
-            }
-            try fileManager.moveItem(at: applicationPath, to: backupURL)
-        }
-
-        do {
-            try fileManager.moveItem(at: appURL, to: applicationPath)
-        } catch {
-            if fileManager.fileExists(atPath: backupURL.path) {
-                try? fileManager.moveItem(at: backupURL, to: applicationPath)
-            }
-            throw error
-        }
-
-        try? fileManager.removeItem(at: backupURL)
-        try? fileManager.removeItem(at: temporaryDirectory)
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.showUpdateReady(version: version)
-        }
-    }
-
-    private func showUpdateReady(version: String) {
-        let alert = makeAlert()
-        alert.messageText = "Update Ready to Restart"
-        alert.informativeText = "Vidp v\(version) has been installed. Restart now to use the update, or choose Later to keep using this session."
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "Restart")
-        alert.addButton(withTitle: "Later")
-
-        var response: NSApplication.ModalResponse = .alertSecondButtonReturn
-        runModalPaused(shouldResume: { response == .alertSecondButtonReturn }) {
-            response = alert.runModal()
-        }
-
-        if response == .alertFirstButtonReturn {
-            // Flush position now; the periodic save may not have run yet.
-            savePosition()
-            let reopenPath = currentFilePath
-            let relaunch = Process()
-            relaunch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            // Reopen the current video; its saved position resumes playback.
-            relaunch.arguments = reopenPath.map { ["-n", applicationPath.path, "--args", $0] }
-                ?? ["-n", applicationPath.path]
-            do {
-                try relaunch.run()
-            } catch {
-                showUpdateError("The update was installed but the app could not be reopened: \(error.localizedDescription)")
-                return
-            }
-            NSApp.terminate(nil)
-        } else {
-            resumeAfterModalPanel()
-        }
-    }
-
-    private func finishUpdateFailure(_ temporaryDirectory: URL, message: String) {
-        try? FileManager.default.removeItem(at: temporaryDirectory)
-        DispatchQueue.main.async { [weak self] in
-            self?.showUpdateError(message)
-        }
-    }
-
-    private func showUpdateError(_ message: String) {
-        let alert = makeAlert()
-        alert.messageText = "Update Failed"
-        alert.informativeText = message
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "OK")
-        runModalPaused { alert.runModal() }
-        // Failures never reach the relaunch that normally ends a Download hold.
-        resumeAfterModalPanel()
+    func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
+        savePosition()
+        UpdatePlaybackHandoff().record(
+            path: currentFilePath,
+            currentBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        )
     }
 
     func playerView(_ playerView: PlayerView, didReceiveFile path: String) {
         open(path: path)
     }
 
-    private func open(path: String) {
+    private func open(path suppliedPath: String) {
+        // Use the same absolute path for mpv, position lookup and update relaunch.
+        let path = UpdatePlaybackHandoff.absolutePath(for: suppliedPath)
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else {
             NSLog("vidp: no such file: \(path)")

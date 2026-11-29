@@ -126,7 +126,7 @@ checkout, not in the signed app bundle:
    - If you publish a ZIP, put the renamed `.app` at its root and name the
      ZIP after it (for example, `ForkPlayer.app.zip`). If you use
      [`release.yml`](.github/workflows/release.yml), set `BUNDLE=ForkPlayer.app`
-     in the prepare job's build step. The workflow uses that filename for the build,
+     in the release build step. The workflow uses that filename for the build,
      version check, archive, checksum, and bundled release notes.
    - For a manual or generated Homebrew cask, choose a token distinct
      from `vidp` (such as `fork-player`). Match the `cask "fork-player"`
@@ -134,19 +134,26 @@ checkout, not in the signed app bundle:
      path in the generator if you use it. Match its download URL, checksum,
      and `app` entry to the fork's release and bundle. Update any postflight
      path that names the installed bundle. Follow the tap guidance below.
-5. **Configure or disable updates.** If you don't ship your own updates,
-   disable both the automatic launch check and the Check for Updates menu
-   action. To keep updates enabled, change these together:
-   - In [`Sources/AppDelegate.swift`](Sources/AppDelegate.swift), point the
-     GitHub releases API at your fork. Change the expected `vidp.app.zip` and
-     `vidp.app.zip.sha256` asset names, the temporary archive filename, and
-     the extracted `vidp.app` bundle name to match your release.
-   - Use a fork-specific installed bundle path instead of `/Applications/vidp.app`
-     and a separate rollback path instead of `/Applications/.vidp.app.previous`.
-     Update path references in messages too. The updater uses the install
-     path to replace and relaunch the app. Keep the fork's
-     bundle ID consistent across versions so updater validation succeeds.
-     Publish the matching archive and SHA-256 file using the names set above.
+5. **Configure or disable Sparkle updates.** Do not ship a fork pointing at
+   Vidp's appcast or using Vidp's public key.
+   - **Enable updates:** Follow [Sparkle's key setup](https://sparkle-project.org/documentation/#3-segue-for-security-concerns)
+     to generate your own Ed25519 signing key. Set `SUPublicEDKey` in
+     [`Info.plist`](Info.plist) to the fork's public key and `SUFeedURL` to
+     its HTTPS appcast URL. Keep the private key backed up securely and out of
+     source control. Keep `SUVerifyUpdateBeforeExtraction` enabled and use the
+     same fork bundle ID across versions.
+   - Package the fork's app, sign the archive with your key using
+     [Sparkle's publishing tools](https://sparkle-project.org/documentation/publishing/),
+     and publish the archive and `appcast.xml` at the matching HTTPS URLs.
+     Verify an update from a previous fork build before distributing. A ZIP
+     checksum alone is not a Sparkle signature. If you reuse Vidp's signing
+     workflow, configure the fork's protected `release` environment and
+     `SPARKLE_ED_PRIVATE_KEY` secret, and adjust the feed and bundle/archive
+     paths in the release and signing steps to match the fork.
+   - **Disable updates:** Remove the Sparkle controller startup and Check for
+     Updates menu action in [`Sources/AppDelegate.swift`](Sources/AppDelegate.swift),
+     and remove the Sparkle update settings from `Info.plist`. Use manual
+     releases or adapt the release workflow not to require an appcast.
 
 **If you reuse Vidp's GitHub Release workflow:** Install your own GitHub App
 on the fork with write access to Contents and Pull requests. In the fork,
@@ -248,7 +255,7 @@ libmpv into the app itself, so end users need none of this.
 - Now-playing integration with macOS MediaPlayer
 - Supports common video formats: mp4, m4v, mov, mkv, webm, avi
 - Reads media from files or the Finder ("Open With")
-- Check for updates via GitHub API (automatic on launch + manual menu item)
+- Check for updates with Sparkle (automatic checks + manual menu item)
 - Uninstall support with full cleanup or app-only removal
 
 ## Repository boundary

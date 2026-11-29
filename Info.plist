@@ -51,6 +51,14 @@
 	<string>Copyright © 2026 Md Mostafijur Rahman</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>SUFeedURL</key>
+	<string>https://github.com/vidplabs/vidp/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>6zWde/bVeVVD0ziDgqDu3UBg+yFjj1Yr6jhGYPKrl84=</string>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
 	<key>UTImportedTypeDeclarations</key>
 	<array>
 		<dict>

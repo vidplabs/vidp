@@ -62,6 +62,19 @@ git -C "$VINGINE_CHECKOUT" rev-parse HEAD > "$VINGINE_NOTICES/REVISION"
 FRAMEWORKS="$APP/Contents/Frameworks"
 mkdir -p "$FRAMEWORKS"
 
+# SwiftPM links Sparkle but does not embed it when building this executable.
+SPARKLE_ARTIFACT=.build/artifacts/sparkle/Sparkle
+SPARKLE="$FRAMEWORKS/Sparkle.framework"
+SPARKLE_SOURCE="$SPARKLE_ARTIFACT/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
+if [ ! -f "$SPARKLE_SOURCE/Sparkle" ] || [ ! -s "$SPARKLE_ARTIFACT/LICENSE" ]; then
+    echo "error: SwiftPM Sparkle framework or licence not found" >&2
+    exit 1
+fi
+# Keep the framework's versioned symlinks and nested code intact.
+ditto "$SPARKLE_SOURCE" "$SPARKLE"
+mkdir -p "$APP/Contents/Resources/licenses/sparkle"
+cp "$SPARKLE_ARTIFACT/LICENSE" "$APP/Contents/Resources/licenses/sparkle/LICENSE"
+
 # Collect each bundled library's licence files from its Homebrew package root
 # and record the resolved versions, so the notices and source offer travel
 # with the app.
@@ -105,7 +118,7 @@ while [ -s "$QUEUE" ]; do
     : > "$QUEUE.next"
     while read -r cur; do
         otool -L "$cur" 2>/dev/null | tail -n +2 | awk '{print $1}' | while read -r dep; do
-            case "$dep" in /System/* | /usr/lib/*) continue ;; esac
+            case "$dep" in /System/* | /usr/lib/* | @rpath/Sparkle.framework/*) continue ;; esac
             case "$dep" in @rpath/*) dep="$(dirname "$cur")/${dep#@rpath/}" ;; esac
             [ -e "$dep" ] || { echo "warning: missing $dep, skipping" >&2; continue; }
             # Keep the symlink's own name (libavcodec.63.dylib) rather than the
@@ -160,11 +173,34 @@ fi
 # string in LC_LOAD_DYLIB, not the symlink target, or the rewrite silently no-ops.
 for f in "$FRAMEWORKS"/*.dylib "$APP/Contents/MacOS/vidp"; do
     while read -r dep; do
-        case "$dep" in /System/* | /usr/lib/*) continue ;; esac
+        case "$dep" in /System/* | /usr/lib/* | @rpath/Sparkle.framework/*) continue ;; esac
         install_name_tool -change "$dep" "@rpath/$(basename "$dep")" "$f" 2>/dev/null || true
     done < <(otool -L "$f" | tail -n +2 | awk '{print $1}')
     case "$f" in *.dylib) install_name_tool -id "@rpath/$(basename "$f")" "$f" ;; esac
 done
+
+# The packaged executable must resolve Sparkle and the rewritten dylibs
+# in Contents/Frameworks, not through SwiftPM's build or Homebrew directories.
+BIN="$APP/Contents/MacOS/vidp"
+APP_RPATH='@executable_path/../Frameworks'
+RPATHS=$(otool -l "$BIN" | awk '/cmd LC_RPATH$/ {
+    getline; getline
+    sub(/^[[:space:]]*path /, ""); sub(/ \(offset [0-9]+\)$/, ""); print
+}')
+while IFS= read -r rpath; do
+    case "$rpath" in /*) install_name_tool -delete_rpath "$rpath" "$BIN" ;; esac
+done <<< "$RPATHS"
+if ! grep -Fxq "$APP_RPATH" <<< "$RPATHS"; then
+    install_name_tool -add_rpath "$APP_RPATH" "$BIN"
+fi
+SPARKLE_LINK=$(otool -L "$BIN" | awk '$1 ~ /^@rpath\/Sparkle\.framework\// { print $1 }')
+[ -n "$SPARKLE_LINK" ] && [ -f "$FRAMEWORKS/${SPARKLE_LINK#@rpath/}" ] || {
+    echo "error: Vidp does not link to its embedded Sparkle framework" >&2; exit 1; }
+otool -L "$BIN" "$FRAMEWORKS"/*.dylib | awk '$1 ~ /^@rpath\// { print $1 }' | sort -u |
+    while IFS= read -r dep; do
+        [ -f "$FRAMEWORKS/${dep#@rpath/}" ] || {
+            echo "error: unresolved bundled dependency $dep" >&2; exit 1; }
+    done
 
 # Fail loudly rather than shipping a binary that only runs on the build machine.
 if otool -L "$APP/Contents/MacOS/vidp" "$FRAMEWORKS"/*.dylib | grep -q "/opt/homebrew/"; then
@@ -195,7 +231,16 @@ fi
 for f in "$FRAMEWORKS"/*.dylib; do
     codesign --force --sign - "$f"
 done
+SPARKLE_VERSION="$SPARKLE/Versions/Current"
+# Keep both upstream XPC services until update installation is smoke-tested.
+codesign --force --sign - --options runtime "$SPARKLE_VERSION/XPCServices/Installer.xpc"
+codesign --force --sign - --options runtime --preserve-metadata=entitlements \
+    "$SPARKLE_VERSION/XPCServices/Downloader.xpc"
+codesign --force --sign - --options runtime "$SPARKLE_VERSION/Autoupdate"
+codesign --force --sign - --options runtime "$SPARKLE_VERSION/Updater.app"
+codesign --force --sign - --options runtime "$SPARKLE"
 codesign --force --sign - "$APP"
+codesign --verify --deep --strict "$APP"
 
 # Register with Launch Services so Finder offers vidp in "Open With".
 # Best-effort: sandboxed builds (e.g. Homebrew) deny it; macOS registers
