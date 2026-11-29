@@ -75,8 +75,15 @@ class ComponentSourceTests(unittest.TestCase):
             "tap": "homebrew/core", "tap_git_head": PIN,
         }}
         patch_ref = (PATCH, "b" * 64)
-        recipe = (RECIPE + b'  bottle do\n    rebuild 3\n    sha256 cellar: :any, arm64_sonoma: "'
-                  + b'1' * 64 + b'"\n  end\n')
+        # Homebrew aligns checksums in the pinned glib recipe.
+        recipe = (
+            RECIPE + b"  bottle do\n    rebuild 3\n"
+            + b'    sha256 arm64_golden_gate: "' + b"1" * 64 + b'"\n'
+            + b'    sha256 arm64_tahoe:       "' + b"2" * 64 + b'"\n'
+            + b'    sha256 cellar: :any, arm64_sonoma: "' + b"3" * 64 + b'",\n'
+            + b'                        x86_64_linux:  "' + b"4" * 64 + b'"\n'
+            + b"  end\n"
+        )
         with patch.dict(sources.LOCAL_PATCHES, {key: patch_ref}), patch.object(sources, "download") as download:
             self.assertEqual(sources.local_patch_source("mpv", file, recipe, receipt), patch_ref)
             with self.assertRaisesRegex(ValueError, "cannot verify local patch"):

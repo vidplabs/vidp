@@ -16,6 +16,7 @@ on:
       - 'Package.resolved'
       - 'scripts/build.sh'
       - 'scripts/component_sources.py'
+      - 'scripts/mpv-pkg-config-path.sh'
       - 'scripts/read-keg-recipe.rb'
       - 'scripts/source-manifest.py'
   workflow_dispatch:

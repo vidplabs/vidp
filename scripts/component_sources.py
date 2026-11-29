@@ -20,8 +20,8 @@ BOTTLE_BLOCK = re.compile(
     rb"^  bottle do\n"
     rb'(?:    root_url "https://[^"\\\n]+"\n|    rebuild [0-9]+\n'
     rb'|    sha256 (?:cellar: (?::[a-z0-9_]+|"[^"\\\n]+"), )?'
-    rb'[a-z0-9_]+: "[0-9a-f]{64}",?\n'
-    rb'|     +[a-z0-9_]+: "[0-9a-f]{64}",?\n)+'
+    rb'[a-z0-9_]+:[ \t]+"[0-9a-f]{64}",?\n'
+    rb'|     +[a-z0-9_]+:[ \t]+"[0-9a-f]{64}",?\n)+'
     rb"  end\n(?:\n|(?=  |end)|$)", re.MULTILINE,
 )
 LOCAL_PATCHES = {
