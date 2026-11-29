@@ -142,22 +142,6 @@ jobs:
         with:
           token: ${{ steps.app-token.outputs.token }}
 
-      # GITHUB_TOKEN cannot reach another repo, so the tap needs its own token.
-      # An expired or revoked token is still a non-empty string, so test it.
-      - name: Verify the tap token
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::error::Missing secret HOMEBREW_TAP_TOKEN"
-            exit 1
-          fi
-          # Read the value, not just the exit code: a token with read but not
-          # push prints false and still exits 0, which would fail mid-publish.
-          [ "$(gh api repos/vidplabs/homebrew-vidp --jq '.permissions.push')" = true ] \
-            || { echo "::error::HOMEBREW_TAP_TOKEN cannot push to the tap repo"; exit 1; }
-
       - name: Resolve version
         id: resolve
         env:
@@ -181,7 +165,7 @@ jobs:
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "Releasing v$V (current $CURRENT)"
 
-      - name: Bump version or resume tagged release
+      - name: Verify an existing tag or fresh-release readiness
         id: resume
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
@@ -190,9 +174,6 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
           # Fresh releases may only bump the revision whose bundle was checked.
           git fetch origin main && git checkout -B main origin/main
 
@@ -243,6 +224,7 @@ jobs:
             if [ -z "$(git ls-files -- scripts/source-manifest.py)" ]; then
               echo "legacy_manifest=true" >> "$GITHUB_OUTPUT"
             fi
+            echo "resume_tag=true" >> "$GITHUB_OUTPUT"
             echo "Resuming unpublished $TAG from $TAG_SHA."
             exit 0
           fi
@@ -251,6 +233,33 @@ jobs:
             echo "::error::The current main revision did not pass Sparkle readiness. Restart the workflow from main."
             exit 1
           fi
+
+      # GITHUB_TOKEN cannot reach another repo, so the tap needs its own token.
+      # An expired or revoked token is still a non-empty string, so test it.
+      - name: Verify the tap token
+        if: steps.resume.outputs.legacy_updater != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Missing secret HOMEBREW_TAP_TOKEN"
+            exit 1
+          fi
+          # Read the value, not just the exit code: a token with read but not
+          # push prints false and still exits 0, which would fail mid-publish.
+          [ "$(gh api repos/vidplabs/homebrew-vidp --jq '.permissions.push')" = true ] \
+            || { echo "::error::HOMEBREW_TAP_TOKEN cannot push to the tap repo"; exit 1; }
+
+      - name: Bump version for a fresh release
+        if: steps.resume.outputs.resume_tag != 'true'
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           # Regenerated in the same commit as Info.plist, so the icon in the
           # bundle always matches the sources it was built from. It is
@@ -393,6 +402,10 @@ jobs:
           if /usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$PLIST" >/dev/null 2>&1 ||
              /usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$PLIST" >/dev/null 2>&1 ||
              [ -d "$BUNDLE/Contents/Frameworks/Sparkle.framework" ]; then
+            if [ "$LEGACY_UPDATER" = true ]; then
+              echo "::error::Unexpected Sparkle configuration in a verified pre-Sparkle tag."
+              exit 1
+            fi
             [ "$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$PLIST")" = \
               "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml" ]
             [ -n "$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$PLIST")" ]
