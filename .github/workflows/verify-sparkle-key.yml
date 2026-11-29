@@ -1,0 +1,66 @@
+# Manually verify the stored signing key without producing a release.
+name: Verify Sparkle signing key
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    environment: release
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - name: Prepare pinned Sparkle tools and public-key verifier
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/sparkle-key-check"
+          mkdir -p "$work/tools"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 20 --max-time 120 \
+            --output "$work/sparkle.tar.xz" \
+            https://github.com/sparkle-project/Sparkle/releases/download/2.10.1/Sparkle-2.10.1.tar.xz
+          printf '%s  %s\n' \
+            '1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27' \
+            "$work/sparkle.tar.xz" | shasum -a 256 --check
+          tar -xf "$work/sparkle.tar.xz" -C "$work/tools"
+          cat > "$work/verify.swift" <<'SWIFT'
+          import CryptoKit
+          import Foundation
+
+          let expectedKey = "6zWde/bVeVVD0ziDgqDu3UBg+yFjj1Yr6jhGYPKrl84="
+          guard CommandLine.arguments.count == 2,
+                let publicBytes = Data(base64Encoded: expectedKey),
+                let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: publicBytes),
+                let message = try? Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])),
+                let encodedSignature = readLine(),
+                let signature = Data(base64Encoded: encodedSignature),
+                publicKey.isValidSignature(signature, for: message) else {
+              exit(EXIT_FAILURE)
+          }
+          SWIFT
+          swiftc "$work/verify.swift" -o "$work/verify"
+
+      - name: Verify the protected signing key
+        shell: bash
+        env:
+          SPARKLE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/sparkle-key-check"
+          [ -n "$SPARKLE_KEY" ] || { echo "::error::The signing secret is missing."; exit 1; }
+          printf '%s\n' 'Vidp Sparkle release key verification, not an update.' > "$work/challenge.txt"
+          if ! signature=$(printf '%s\n' "$SPARKLE_KEY" | \
+            "$work/tools/bin/sign_update" --ed-key-file - -p "$work/challenge.txt" 2>/dev/null); then
+            echo "::error::Sparkle could not sign the test challenge."
+            exit 1
+          fi
+          unset SPARKLE_KEY
+          if ! printf '%s\n' "$signature" | "$work/verify" "$work/challenge.txt"; then
+            echo "::error::The GitHub signing key does not match Vidp’s public key."
+            exit 1
+          fi
+          echo "The protected signing key matches Vidp’s public key."
