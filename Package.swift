@@ -15,7 +15,8 @@ let package = Package(
         .package(
             url: "https://github.com/vidplabs/vingine.git",
             exact: "0.2.3"
-        )
+        ),
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1")
     ],
     targets: [
         .systemLibrary(
@@ -32,6 +33,7 @@ let package = Package(
                 "CMPV",
                 "CPIP",
                 .product(name: "VidpEngine", package: "vingine"),
+                .product(name: "Sparkle", package: "Sparkle"),
             ],
             path: "Sources",
             exclude: ["CMPV", "CPIP"],
