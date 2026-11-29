@@ -12,6 +12,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/release.yml'
+      - 'Info.plist'
       - 'Package.swift'
       - 'Package.resolved'
       - 'scripts/build.sh'
@@ -19,6 +20,9 @@ on:
       - 'scripts/mpv-pkg-config-path.sh'
       - 'scripts/read-keg-recipe.rb'
       - 'scripts/source-manifest.py'
+      - 'scripts/install-sparkle-release-tools.sh'
+      - 'scripts/test-sparkle-appcast.sh'
+      - 'scripts/verify-sparkle-appcast.swift'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -61,18 +65,23 @@ jobs:
           test -s "$RES/COMPONENT-SOURCES.md"
           unzip -tq "$RES/SOURCE-RECIPES.zip"
           codesign --verify --deep --strict vidp.app
+      - name: Exercise Sparkle signing and validation with a disposable key
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/sparkle-fixture"
+          bash scripts/install-sparkle-release-tools.sh "$WORK"
+          swiftc scripts/verify-sparkle-appcast.swift -o "$WORK/verify"
+          bash scripts/test-sparkle-appcast.sh vidp.app "$WORK/tools/bin/generate_appcast" "$WORK/verify"
 
   prepare:
-    if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run
     # Build and bundle dependencies on the supported minimum OS so Homebrew
     # does not silently raise the release's minimum when macos-latest advances.
     runs-on: macos-26
     timeout-minutes: 60
     outputs:
       version: ${{ steps.resolve.outputs.version }}
-      sha: ${{ steps.build.outputs.sha }}
-      build_commit: ${{ steps.build.outputs.build_commit }}
-      archive: ${{ steps.build.outputs.archive }}
+      build_commit: ${{ steps.checkout.outputs.build_commit }}
       legacy_manifest: ${{ steps.resume.outputs.legacy_manifest }}
       legacy_source_index: ${{ steps.resume.outputs.legacy_source_index }}
     steps:
@@ -106,14 +115,6 @@ jobs:
           # push prints false and still exits 0, which would fail mid-publish.
           [ "$(gh api repos/vidplabs/homebrew-vidp --jq '.permissions.push')" = true ] \
             || { echo "::error::HOMEBREW_TAP_TOKEN cannot push to the tap repo"; exit 1; }
-
-      # Unlike QuickTodo's SwiftPM build, build.sh links libmpv: the bundle is
-      # only self-contained because it copies the dylib closure out of the
-      # Cellar, so the runner needs mpv installed before it can build.
-      - name: Install build dependencies
-        run: |
-          set -euo pipefail
-          brew install mpv
 
       - name: Resolve version
         id: resolve
@@ -257,12 +258,40 @@ jobs:
           git fetch origin main
           git checkout -B main origin/main
 
+      - name: Record the exact source commit
+        id: checkout
+        run: echo "build_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.build.outputs.sha }}
+      archive: ${{ steps.build.outputs.archive }}
+      sparkle: ${{ steps.build.outputs.sparkle }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.build_commit }}
+          persist-credentials: false
+      # Unlike QuickTodo's SwiftPM build, build.sh links libmpv: the bundle is
+      # only self-contained because it copies the dylib closure out of the
+      # Cellar, so the runner needs mpv installed before it can build.
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          brew install mpv
+
       - name: Build and verify release assets
         id: build
         env:
-          VERSION: ${{ steps.resolve.outputs.version }}
-          LEGACY_MANIFEST: ${{ steps.resume.outputs.legacy_manifest }}
-          LEGACY_SOURCE_INDEX: ${{ steps.resume.outputs.legacy_source_index }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_SHA: ${{ needs.prepare.outputs.build_commit }}
+          LEGACY_MANIFEST: ${{ needs.prepare.outputs.legacy_manifest }}
+          LEGACY_SOURCE_INDEX: ${{ needs.prepare.outputs.legacy_source_index }}
         run: |
           set -euo pipefail
           BUNDLE=vidp.app
@@ -270,7 +299,7 @@ jobs:
           CHECKSUM="$ARCHIVE.sha256"
           SOURCE_NOTES="$BUNDLE/Contents/Resources/COMPONENT-SOURCES.md"
           TAG="v$VERSION"
-          BUILD_SHA=$(git rev-parse HEAD)
+          [ "$(git rev-parse HEAD)" = "$BUILD_SHA" ]
           git diff --exit-code HEAD --
           VIDP_APP_BUNDLE="$BUNDLE" VIDP_RELEASE_TAG="$TAG" \
             VIDP_RELEASE_REPO_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
@@ -305,26 +334,112 @@ jobs:
           # Use the asset basename in the checksum for GitHub and Homebrew.
           (cd "$ASSETS" && shasum -a 256 "$ARCHIVE" > "$CHECKSUM")
           echo "sha=$(awk '{print $1}' "$ASSETS/$CHECKSUM")" >> "$GITHUB_OUTPUT"
-          echo "build_commit=$BUILD_SHA" >> "$GITHUB_OUTPUT"
+          codesign --verify --deep --strict "$BUNDLE"
+          PLIST="$BUNDLE/Contents/Info.plist"
+          SPARKLE=false
+          if /usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$PLIST" >/dev/null 2>&1 ||
+             /usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$PLIST" >/dev/null 2>&1 ||
+             [ -d "$BUNDLE/Contents/Frameworks/Sparkle.framework" ]; then
+            [ "$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$PLIST")" = \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml" ]
+            [ -n "$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$PLIST")" ]
+            [ -d "$BUNDLE/Contents/Frameworks/Sparkle.framework" ]
+            SPARKLE=true
+          fi
+          echo "sparkle=$SPARKLE" >> "$GITHUB_OUTPUT"
           echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
 
       - name: Retain verified release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: vidp-release-v${{ steps.resolve.outputs.version }}
+          name: vidp-release-v${{ needs.prepare.outputs.version }}
           path: ${{ runner.temp }}/vidp-release/
           if-no-files-found: error
           compression-level: 0
           overwrite: true
 
+  sign-appcast:
+    # New releases must sign the verified ZIP before a tag or release is written.
+    # A historical tag with the legacy updater has no Sparkle configuration.
+    needs: [prepare, build]
+    if: needs.build.outputs.sparkle == 'true'
+    environment: release
+    runs-on: macos-26
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vidp-release-v${{ needs.prepare.outputs.version }}
+          path: ${{ runner.temp }}/vidp-release/
+
+      - name: Prepare pinned Sparkle tools and the verified archive
+        env:
+          ARCHIVE: ${{ needs.build.outputs.archive }}
+          EXPECTED_SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/sparkle-sign"
+          mkdir -p "$WORK/input"
+          [ "$ARCHIVE" = vidp.app.zip ]
+          ZIP="$RUNNER_TEMP/vidp-release/$ARCHIVE"
+          [ "$(shasum -a 256 "$ZIP" | awk '{print $1}')" = "$EXPECTED_SHA" ]
+          cp "$ZIP" "$WORK/input/$ARCHIVE"
+          unzip -p "$ZIP" 'vidp.app/Contents/Info.plist' > "$WORK/Info.plist"
+          bash scripts/install-sparkle-release-tools.sh "$WORK"
+          swiftc scripts/verify-sparkle-appcast.swift -o "$WORK/verify"
+
+      - name: Sign the verified archive with the protected key
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SPARKLE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/sparkle-sign"
+          [ -n "$SPARKLE_KEY" ] || { echo "::error::Missing protected Sparkle signing key."; exit 1; }
+          PREFIX="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/v$VERSION/"
+          if ! printf '%s\n' "$SPARKLE_KEY" | env -u SPARKLE_KEY "$WORK/tools/bin/generate_appcast" \
+              --ed-key-file - --maximum-deltas 0 --download-url-prefix "$PREFIX" "$WORK/input" >/dev/null 2>&1; then
+            echo "::error::Sparkle could not generate the appcast."
+            exit 1
+          fi
+
+      - name: Verify the appcast and its archive signature
+        id: verify
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/sparkle-sign"
+          ROOT="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases"
+          "$WORK/verify" "$WORK/input/appcast.xml" "$WORK/input/vidp.app.zip" \
+            "$ROOT/download/v$VERSION/vidp.app.zip" "$VERSION" "$WORK/Info.plist" \
+            "$ROOT/latest/download/appcast.xml"
+          echo "sha=$(shasum -a 256 "$WORK/input/appcast.xml" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vidp-appcast-v${{ needs.prepare.outputs.version }}
+          path: ${{ runner.temp }}/sparkle-sign/input/appcast.xml
+          if-no-files-found: error
+          overwrite: true
+
   publish:
-    # Re-run failed jobs can reuse a successful prepare job's exact bytes.
-    needs: prepare
+    # Re-run failed jobs can reuse a successful build job's exact bytes.
+    needs: [prepare, build, sign-appcast]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success' && (needs.sign-appcast.result == 'success' || (needs.build.outputs.sparkle == 'false' && needs.sign-appcast.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
       version: ${{ needs.prepare.outputs.version }}
-      sha: ${{ needs.prepare.outputs.sha }}
+      sha: ${{ needs.build.outputs.sha }}
     steps:
       - name: Create release App token
         id: app-token
@@ -347,14 +462,22 @@ jobs:
           name: vidp-release-v${{ needs.prepare.outputs.version }}
           path: ${{ runner.temp }}/vidp-release/
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.build.outputs.sparkle == 'true'
+        with:
+          name: vidp-appcast-v${{ needs.prepare.outputs.version }}
+          path: ${{ runner.temp }}/vidp-appcast/
+
       - name: Publish verified assets
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           BUILD_SHA: ${{ needs.prepare.outputs.build_commit }}
-          ARCHIVE: ${{ needs.prepare.outputs.archive }}
-          EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
+          ARCHIVE: ${{ needs.build.outputs.archive }}
+          EXPECTED_SHA: ${{ needs.build.outputs.sha }}
           LEGACY_MANIFEST: ${{ needs.prepare.outputs.legacy_manifest }}
           LEGACY_SOURCE_INDEX: ${{ needs.prepare.outputs.legacy_source_index }}
+          SPARKLE: ${{ needs.build.outputs.sparkle }}
+          APPCAST_SHA: ${{ needs.sign-appcast.outputs.sha }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
@@ -371,6 +494,12 @@ jobs:
               echo "::error::Retained release assets failed checksum verification."; exit 1; }
 
           RELEASE_ASSETS=("$ASSETS/$ARCHIVE" "$ASSETS/$ARCHIVE.sha256")
+          if [ "$SPARKLE" = true ]; then
+            APPCAST="$RUNNER_TEMP/vidp-appcast/appcast.xml"
+            [ -s "$APPCAST" ] && [ "$(shasum -a 256 "$APPCAST" | awk '{print $1}')" = "$APPCAST_SHA" ] || {
+              echo "::error::Verified Sparkle appcast is missing or does not match."; exit 1; }
+            RELEASE_ASSETS+=("$APPCAST")
+          fi
           MANIFEST_ENTRY="${ARCHIVE%.zip}/Contents/Resources/SOURCES.txt"
           if [ -s "$ASSETS/SOURCES.txt" ]; then
             unzip -p "$ASSETS/$ARCHIVE" "$MANIFEST_ENTRY" | cmp -s - "$ASSETS/SOURCES.txt" || {
