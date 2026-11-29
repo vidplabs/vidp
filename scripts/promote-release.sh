@@ -99,13 +99,20 @@ PUBLIC_KEY=$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' Info.plist)
 # string order. Do not let a backfill replace a newer feed or tap.
 STABLE=$(gh api --paginate "$API?per_page=100" \
     --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')
-CURRENT=$(awk -F '"' '$1 ~ /^[[:space:]]*version[[:space:]]*$/ { print $2 }' "$TAP_CASK")
-CURRENT_SHA=$(awk -F '"' '$1 ~ /^[[:space:]]*sha256[[:space:]]*$/ { print $2 }' "$TAP_CASK")
-DECISION=$(python3 - "$TAG" "$CURRENT" "$TESTED_SHA" "$CURRENT_SHA" "$STABLE" <<'PY'
+CASK_EXISTS=false
+CURRENT=
+CURRENT_SHA=
+if [ -e "$TAP_CASK" ] || [ -L "$TAP_CASK" ]; then
+    [ -f "$TAP_CASK" ] || fail "Homebrew's cask path is not a regular file."
+    CASK_EXISTS=true
+    CURRENT=$(awk -F '"' '$1 ~ /^[[:space:]]*version[[:space:]]*$/ { print $2 }' "$TAP_CASK")
+    CURRENT_SHA=$(awk -F '"' '$1 ~ /^[[:space:]]*sha256[[:space:]]*$/ { print $2 }' "$TAP_CASK")
+fi
+DECISION=$(python3 - "$TAG" "$CURRENT" "$TESTED_SHA" "$CURRENT_SHA" "$STABLE" "$CASK_EXISTS" <<'PY'
 import re
 import sys
 
-tag, current, digest, current_digest, stable = sys.argv[1:]
+tag, current, digest, current_digest, stable, cask_exists = sys.argv[1:]
 
 def version(text):
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", text):
@@ -117,6 +124,9 @@ published = stable.splitlines()
 if any(not item.startswith("v") or version(item[1:]) >= candidate
        for item in published if item != tag):
     sys.exit("Cannot promote over a same-version or newer stable release.")
+if cask_exists == "false":
+    print("advance")
+    sys.exit(0)
 tap = version(current)
 if tap > candidate:
     sys.exit("Cannot promote over a newer Homebrew version.")
@@ -126,7 +136,8 @@ print("advance" if tap < candidate else "skip" if current_digest.lower() == dige
 PY
 )
 
-TAP_BASE=$(git -C "$(dirname "$TAP_CASK")/.." rev-parse HEAD)
+# A formula-only tap might not even have a Casks directory yet.
+TAP_BASE=$(git -C "$(dirname "$(dirname "$TAP_CASK")")" rev-parse HEAD)
 if [ "$DECISION" != skip ]; then
     [ -n "$TAP_TOKEN" ] && [ "$(GH_TOKEN=$TAP_TOKEN gh api repos/vidplabs/homebrew-vidp --jq '.permissions.push')" = true ] ||
         fail "Homebrew write access is required before promotion."

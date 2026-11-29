@@ -81,7 +81,7 @@ class PromotionTest(unittest.TestCase):
 case "$1" in
     ls-remote) printf '%s\\t%s\\n' '{COMMIT}' "$3" ;;
     merge-base) test "$3" = '{COMMIT}' ;;
-    -C) printf '%s\\n' '{COMMIT}' ;;
+    -C) [ -d "$2" ] && printf '%s\\n' '{COMMIT}' ;;
     *) exit 88 ;;
 esac
 """)
@@ -199,6 +199,29 @@ grep -q fixture-signed "$1"
 
     def test_tap_write_access_is_checked_before_edit(self):
         self.assert_blocked(self.promote(TAP_TOKEN="read-only"), "Homebrew write access")
+
+    def test_formula_only_tap_can_initialize_cask(self):
+        self.cask.unlink()
+        self.cask.parent.rmdir()
+        result = self.promote()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.log.read_text()
+        self.assertIn(".permissions.push", log.split("PATCH")[0])
+        self.assertIn("/latest", log.split("PATCH")[1])
+        self.assertIn("tap=advance", self.output.read_text())
+
+    def test_missing_cask_still_requires_tap_write_access(self):
+        self.cask.unlink()
+        self.assert_blocked(self.promote(TAP_TOKEN="read-only"), "Homebrew write access")
+
+    def test_missing_cask_does_not_bypass_stable_version_order(self):
+        self.cask.unlink()
+        self.state["stable"].append("v1.11.0")
+        self.assert_blocked(self.promote(), "newer stable")
+
+    def test_empty_cask_is_not_treated_as_missing(self):
+        self.cask.write_text("")
+        self.assert_blocked(self.promote(), "Cannot compare release version")
 
     def test_draft_is_not_promoted(self):
         self.state["release"]["draft"] = True
