@@ -50,10 +50,15 @@ SHA-256, run URL, previous good release, and last known good tap commit.
 Never overwrite a published ZIP, move a tag, or treat a GitHub rollback as
 an automatic downgrade on machines that have already installed the update.
 
+For any withdrawn build, put **Withdrawn: do not install** at the top of
+its GitHub release notes and link to the known-good version or recovery
+instructions. A prerelease is still public: a direct ZIP link can bypass
+the notice, so remove or replace links to the bad build that we control.
+
 | Incident | What to do |
 | --- | --- |
-| Bad prerelease | Do not promote it. Mark the release notes clearly as withdrawn so direct downloaders know not to install it. Fix the issue and stage a new version. Leave stable Latest and Homebrew alone. |
-| Bad promoted release | Roll forward with a higher, tested version. To stop new installs in the meantime, mark the bad tag as a prerelease and explicitly set the known-good stable release as Latest. Verify the result through the public Latest API and appcast rather than relying on GitHub's automatic selection. If the fallback is pre-Sparkle, its missing appcast temporarily stops Sparkle checks; it can't repair existing bridge installs. Revert the tap separately if affected. |
+| Bad prerelease | Do not promote it. Add the withdrawal notice above. Fix the issue and stage a new version. Leave stable Latest and Homebrew alone. |
+| Bad promoted release | Roll forward with a higher, tested version. Add the withdrawal notice, mark the bad release as a prerelease, and explicitly set the known-good stable release as Latest. This redirects GitHub Latest, the 0.18.x update check and the Sparkle feed, but does not disable direct downloads of the bad build. Verify the public Latest API and appcast rather than relying on automatic selection. If the fallback is pre-Sparkle, its missing appcast temporarily stops Sparkle checks; it can't repair existing bridge installs. If the cask points to the bad build, revert the tap separately and verify its version and checksum. |
 | Bad legacy → Sparkle bridge hop | There is no supported on-device downgrade through Sparkle. Give affected users a direct, verified ZIP for manual reinstall. For Homebrew installs, restore the known-good cask first if needed. This is why the bridge must be tested while staged. |
 | Wrong Homebrew version or checksum | Revert the tap PR to the known-good version **and** SHA-256, verify its download, then run `brew update`. Users who need that exact tap version can run `brew reinstall --cask vidp`; this replaces the installed app, so verify it is the intended version first. |
 | Wrong appcast or enclosure | Stop rollout. Compare the live appcast, versioned appcast, archive digest and signature against the reviewed release. Restore a known-good Latest if necessary and stage a fixed higher release. Do not bypass signature validation, replace assets in place, or point the cask at an unverified ZIP. |
