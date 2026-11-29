@@ -500,6 +500,7 @@ jobs:
     outputs:
       version: ${{ needs.prepare.outputs.version }}
       sha: ${{ needs.build.outputs.sha }}
+      sparkle: ${{ needs.build.outputs.sparkle }}
     steps:
       - name: Create release App token
         id: app-token
@@ -555,6 +556,7 @@ jobs:
               echo "::error::Retained release assets failed checksum verification."; exit 1; }
 
           RELEASE_ASSETS=("$ASSETS/$ARCHIVE" "$ASSETS/$ARCHIVE.sha256")
+          RELEASE_FLAGS=()
           if [ "$SPARKLE" = true ]; then
             APPCAST="$RUNNER_TEMP/vidp-appcast/appcast.xml"
             [ -s "$APPCAST" ] && [ "$(shasum -a 256 "$APPCAST" | awk '{print $1}')" = "$APPCAST_SHA" ] || {
@@ -563,6 +565,9 @@ jobs:
           elif [ "$SPARKLE" != false ] || [ "$LEGACY_UPDATER" != true ]; then
             echo "::error::Missing signed appcast outside verified historical-tag recovery."
             exit 1
+          else
+            # Latest must keep serving an appcast to installed Sparkle clients.
+            RELEASE_FLAGS+=(--latest=false)
           fi
           MANIFEST_ENTRY="${ARCHIVE%.zip}/Contents/Resources/SOURCES.txt"
           if [ -s "$ASSETS/SOURCES.txt" ]; then
@@ -635,10 +640,13 @@ jobs:
           } >> "$RELEASE_NOTES"
           gh release create "$TAG" --title "$TAG" --verify-tag \
             --notes-file "$RELEASE_NOTES" \
+            "${RELEASE_FLAGS[@]}" \
             "${RELEASE_ASSETS[@]}"
 
   tap:
     needs: publish
+    # Recovering an unsigned historical release must not roll the tap back.
+    if: needs.publish.outputs.sparkle == 'true'
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
