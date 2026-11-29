@@ -836,7 +836,8 @@ jobs:
              [ "$(gh api repos/vidplabs/homebrew-vidp --jq '.permissions.push')" = true ]; then
             echo "allowed=true" >> "$GITHUB_OUTPUT"
           elif [ "$DECISION" = refresh ]; then
-            echo "::warning::Release published, but Homebrew's checksum needs a manual repair because tap write access is unavailable."
+            echo "::error::Release published, but the Homebrew checksum is stale and tap write access is unavailable. Restore tap write access and rerun the failed tap job only."
+            exit 1
           else
             echo "::error::Release published, but Homebrew cannot advance without tap write access."
             exit 1
