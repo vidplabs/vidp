@@ -45,6 +45,16 @@ cp SOURCE-OFFER.md "$APP/Contents/Resources/SOURCE-OFFER.md"
 cp licenses/GPL-3.0-or-later.txt "$APP/Contents/Resources/licenses/GPL-3.0-or-later.txt"
 cp licenses/LGPL-2.1-or-later.txt "$APP/Contents/Resources/licenses/LGPL-2.1-or-later.txt"
 
+# SwiftPM supplies the statically linked engine. Ship its licence and any upstream notice.
+VINGINE_CHECKOUT=.build/checkouts/vingine
+VINGINE_NOTICES="$APP/Contents/Resources/licenses/vingine"
+mkdir -p "$VINGINE_NOTICES"
+cp "$VINGINE_CHECKOUT/LICENSE" "$VINGINE_NOTICES/LICENSE"
+if [ -f "$VINGINE_CHECKOUT/NOTICE" ]; then
+    cp "$VINGINE_CHECKOUT/NOTICE" "$VINGINE_NOTICES/NOTICE"
+fi
+git -C "$VINGINE_CHECKOUT" rev-parse HEAD > "$VINGINE_NOTICES/REVISION"
+
 # Bundle the libmpv closure so the app is self-contained. The cask ships a
 # prebuilt binary, and a binary still linked to /opt/homebrew/... only launches
 # on the machine that built it — so without this, `brew install vidp` would
@@ -56,6 +66,7 @@ mkdir -p "$FRAMEWORKS"
 # and record the resolved versions, so the notices and source offer travel
 # with the app.
 PKGS=$(mktemp)
+BUNDLED_DYLIBS=$(mktemp)
 copy_licenses() {
     local dep=$1 root pkg
     root=$(dirname "$(dirname "$dep")")
@@ -88,7 +99,7 @@ copy_licenses() {
 # directory is what resolves it. Queueing the bundle copy instead resolved
 # @rpath against Contents/Frameworks and silently dropped the dylib.
 QUEUE=$(mktemp)
-trap 'rm -f "$QUEUE" "$QUEUE.next" "$PKGS" "$PKGS.versions"' EXIT
+trap 'rm -f "$QUEUE" "$QUEUE.next" "$PKGS" "$PKGS.versions" "$BUNDLED_DYLIBS"' EXIT
 printf '%s\n' "$APP/Contents/MacOS/vidp" > "$QUEUE"
 while [ -s "$QUEUE" ]; do
     : > "$QUEUE.next"
@@ -103,6 +114,7 @@ while [ -s "$QUEUE" ]; do
             name=$(basename "$dep")
             [ -f "$FRAMEWORKS/$name" ] && continue
             cp -L "$dep" "$FRAMEWORKS/$name"
+            printf '%s\n' "$dep" >> "$BUNDLED_DYLIBS"
             copy_licenses "$dep"
             printf '%s\n' "$dep" >> "$QUEUE.next"
         done
@@ -112,25 +124,29 @@ done
 
 # Record the resolved package versions so SOURCE-OFFER.md can identify the
 # exact corresponding source for a release.
-brew list --versions > "$PKGS.versions" 2>/dev/null || true
-{
-    printf '%s\n' "# Bundled library versions (resolved by Homebrew at build time)"
-    sort -u "$PKGS" | while read -r root; do
-        case "$root" in
-            */Cellar/*) pkg=$(basename "$(dirname "$root")"); version=$(basename "$root") ;;
-            *) pkg=$(basename "$root"); version=$(basename "$(readlink "$root" 2>/dev/null || true)") ;;
-        esac
-        # Fall back to the newest installed keg if the package root is not a
-        # versioned Cellar path or a Homebrew opt symlink.
-        [ -n "$version" ] || version=$(awk -v p="$pkg" '$1 == p {print $NF}' "$PKGS.versions")
-        if [ -n "$version" ]; then
-            printf '%s %s\n' "$pkg" "$version"
-        elif [ -n "${VIDP_RELEASE_TAG:-}" ]; then
-            echo "error: could not resolve the bundled version for $pkg" >&2
-            exit 1
-        fi
-    done | sort -u
-} > "$APP/Contents/Resources/licenses/VERSIONS.txt"
+if [ -n "${VIDP_RELEASE_TAG:-}" ] || [ "${VIDP_WRITE_SOURCE_MANIFEST:-0}" = 1 ]; then
+    # CI and releases share the same closed-world inventory: no guessed versions.
+    python3 scripts/source-manifest.py "$BUNDLED_DYLIBS" \
+        "$APP/Contents/Resources/licenses/VERSIONS.txt" > "$APP/Contents/Resources/SOURCES.txt"
+else
+    brew list --versions > "$PKGS.versions" 2>/dev/null || true
+    {
+        printf '%s\n' "# Bundled library versions (resolved by Homebrew at build time)"
+        sort -u "$PKGS" | while read -r root; do
+            case "$root" in
+                */Cellar/*) pkg=$(basename "$(dirname "$root")"); version=$(basename "$root") ;;
+                *) pkg=$(basename "$root"); version=$(basename "$(readlink "$root" 2>/dev/null || true)") ;;
+            esac
+            # Fall back to the newest installed keg if the package root is not a
+            # versioned Cellar path or a Homebrew opt symlink.
+            [ -n "$version" ] || version=$(awk -v p="$pkg" '$1 == p {print $NF}' "$PKGS.versions")
+            if [ -n "$version" ]; then
+                printf '%s %s\n' "$pkg" "$version"
+            fi
+        done | sort -u
+    } > "$APP/Contents/Resources/licenses/VERSIONS.txt"
+
+fi
 
 # Repoint every recorded reference at the bundled copy. Match on the literal
 # string in LC_LOAD_DYLIB, not the symlink target, or the rewrite silently no-ops.

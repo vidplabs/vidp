@@ -25,6 +25,10 @@ repository. Source for third-party components is available from the upstream
 links below and under the written [source offer](SOURCE-OFFER.md) for the GPL-
 and LGPL-licensed components.
 
+Vingine is statically linked under Apache-2.0: <https://github.com/vidplabs/vingine>. The bundle carries the exact checkout revision, its licence and its NOTICE if supplied upstream in `Contents/Resources/licenses/vingine/`.
+
+Release bundles include [SOURCES.txt](SOURCES.txt) with source and licence metadata from the installed Homebrew recipes and receipts. Release-specific corresponding-source links and patches remain in `COMPONENT-SOURCES.md` and on the release page.
+
 ## Copyleft
 
 These are **copyleft** licences. Bundling them makes the distributed `vidp.app`
@@ -36,7 +40,7 @@ and every bundled library's source is obtainable from its upstream project.
 |---|---|---|
 | rubberband | **GPL-2.0-or-later** | <https://github.com/breakfastquay/rubberband> |
 | libplacebo | LGPL-2.1-or-later | <https://code.videolan.org/videolan/libplacebo> |
-| libmpv | LGPL-2.1-or-later (client API) | <https://mpv.io> |
+| libmpv (Homebrew build) | GPL-2.0-or-later AND LGPL-2.1-or-later | <https://mpv.io> |
 | ffmpeg (libav\*, libsw\*) | **GPL-3.0-or-later** (Homebrew build) | <https://ffmpeg.org> |
 | libbluray | LGPL-2.1-or-later | <https://code.videolan.org/videolan/libbluray> |
 | glib-2.0 | LGPL-2.1-or-later | <https://gitlab.gnome.org/GNOME/glib> |
