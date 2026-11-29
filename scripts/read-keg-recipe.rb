@@ -7,7 +7,7 @@ recipes = JSON.parse($stdin.read)
 puts JSON.generate(recipes.to_h do |name, recipe|
   path = Pathname(recipe)
   contents = path.binread
-  formula = Formulary.from_contents(name, path, contents.force_encoding("UTF-8"))
+  formula = Formulary.from_contents(name, path, contents.force_encoding("UTF-8"), from_metadata: true)
   [
     name,
     {

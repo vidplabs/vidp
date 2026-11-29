@@ -39,6 +39,7 @@ jobs:
       sha: ${{ steps.build.outputs.sha }}
       build_commit: ${{ steps.build.outputs.build_commit }}
       archive: ${{ steps.build.outputs.archive }}
+      legacy_manifest: ${{ steps.resume.outputs.legacy_manifest }}
     steps:
       - name: Create release App token
         id: app-token
@@ -103,6 +104,7 @@ jobs:
           echo "Releasing v$V (current $CURRENT)"
 
       - name: Bump version or resume tagged release
+        id: resume
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
           EXACT: ${{ inputs.version }}
@@ -151,6 +153,10 @@ jobs:
             SOURCE_INDEX="release-sources/v$VERSION.tsv"
             [ -s "$SOURCE_INDEX" ] && git ls-files --error-unmatch "$SOURCE_INDEX" >/dev/null || {
               echo "::error::Commit a component source index at $SOURCE_INDEX before releasing."; exit 1; }
+            # Only a verified, already-existing tag predating the manifest can omit it.
+            if [ -z "$(git ls-files -- scripts/source-manifest.py)" ]; then
+              echo "legacy_manifest=true" >> "$GITHUB_OUTPUT"
+            fi
             echo "Resuming unpublished $TAG from $TAG_SHA."
             exit 0
           fi
@@ -222,6 +228,7 @@ jobs:
         id: build
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
+          LEGACY_MANIFEST: ${{ steps.resume.outputs.legacy_manifest }}
         run: |
           set -euo pipefail
           BUNDLE=vidp.app
@@ -249,7 +256,12 @@ jobs:
           mkdir -p "$ASSETS"
           ditto -c -k --keepParent "$BUNDLE" "$ASSETS/$ARCHIVE"
           cp "$SOURCE_NOTES" "$ASSETS/COMPONENT-SOURCES.md"
-          cp "$BUNDLE/Contents/Resources/SOURCES.txt" "$ASSETS/SOURCES.txt"
+          MANIFEST="$BUNDLE/Contents/Resources/SOURCES.txt"
+          if [ -s "$MANIFEST" ]; then
+            cp "$MANIFEST" "$ASSETS/SOURCES.txt"
+          elif [ "$LEGACY_MANIFEST" != true ] || [ -e "$MANIFEST" ]; then
+            echo "::error::Missing or empty bundle source manifest."; exit 1
+          fi
           # Use the asset basename in the checksum for GitHub and Homebrew.
           (cd "$ASSETS" && shasum -a 256 "$ARCHIVE" > "$CHECKSUM")
           echo "sha=$(awk '{print $1}' "$ASSETS/$CHECKSUM")" >> "$GITHUB_OUTPUT"
@@ -301,6 +313,7 @@ jobs:
           BUILD_SHA: ${{ needs.prepare.outputs.build_commit }}
           ARCHIVE: ${{ needs.prepare.outputs.archive }}
           EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
+          LEGACY_MANIFEST: ${{ needs.prepare.outputs.legacy_manifest }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
@@ -309,15 +322,27 @@ jobs:
           [ "$(git rev-parse HEAD)" = "$BUILD_SHA" ] || {
             echo "::error::Checkout does not match the verified build commit."; exit 1; }
           [ -s "$ASSETS/$ARCHIVE" ] && [ -s "$ASSETS/$ARCHIVE.sha256" ] && \
-            [ -s "$ASSETS/COMPONENT-SOURCES.md" ] && [ -s "$ASSETS/SOURCES.txt" ] || {
+            [ -s "$ASSETS/COMPONENT-SOURCES.md" ] || {
               echo "::error::Retained release assets are incomplete."; exit 1; }
           ACTUAL_SHA=$(shasum -a 256 "$ASSETS/$ARCHIVE" | awk '{print $1}')
           [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] && \
             printf '%s  %s\n' "$EXPECTED_SHA" "$ARCHIVE" | cmp -s - "$ASSETS/$ARCHIVE.sha256" || {
               echo "::error::Retained release assets failed checksum verification."; exit 1; }
 
-          unzip -p "$ASSETS/$ARCHIVE" "${ARCHIVE%.zip}/Contents/Resources/SOURCES.txt" | cmp -s - "$ASSETS/SOURCES.txt" || {
-            echo "::error::Source manifest does not match the verified bundle."; exit 1; }
+          RELEASE_ASSETS=("$ASSETS/$ARCHIVE" "$ASSETS/$ARCHIVE.sha256")
+          MANIFEST_ENTRY="${ARCHIVE%.zip}/Contents/Resources/SOURCES.txt"
+          if [ -s "$ASSETS/SOURCES.txt" ]; then
+            unzip -p "$ASSETS/$ARCHIVE" "$MANIFEST_ENTRY" | cmp -s - "$ASSETS/SOURCES.txt" || {
+              echo "::error::Source manifest does not match the verified bundle."; exit 1; }
+            RELEASE_ASSETS+=("$ASSETS/SOURCES.txt")
+          elif [ "$LEGACY_MANIFEST" != true ] || [ -e "$ASSETS/SOURCES.txt" ]; then
+            echo "::error::Retained source manifest is missing or empty."; exit 1
+          else
+            ARCHIVE_ENTRIES=$(unzip -Z1 "$ASSETS/$ARCHIVE")
+            if grep -Fxq -- "$MANIFEST_ENTRY" <<< "$ARCHIVE_ENTRIES"; then
+              echo "::error::The bundle contains a manifest but its sidecar is missing."; exit 1
+            fi
+          fi
 
           # Never move an existing tag, and check both kinds of Git tag.
           TAG_REF="refs/tags/$TAG"
@@ -337,7 +362,7 @@ jobs:
           # Put source directions on the release page as well as in the app.
           gh release create "$TAG" --title "$TAG" --verify-tag --generate-notes \
             --notes-file "$ASSETS/COMPONENT-SOURCES.md" \
-            "$ASSETS/$ARCHIVE" "$ASSETS/$ARCHIVE.sha256" "$ASSETS/SOURCES.txt"
+            "${RELEASE_ASSETS[@]}"
 
   tap:
     needs: publish
