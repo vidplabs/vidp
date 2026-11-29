@@ -316,8 +316,20 @@ jobs:
             gh api --method DELETE "repos/vidplabs/vidp/git/refs/heads/$BR" || true
           fi
 
-          git fetch origin main
-          git checkout -B main origin/main
+          # The tip of main can advance independently after the bump merges.
+          # Build the revision recorded on this PR, not that moving tip.
+          MERGE_SHA=$(gh pr view "$PR_URL" --json state,mergeCommit \
+            --jq 'select(.state == "MERGED") | .mergeCommit.oid // empty')
+          [[ "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::Release PR has no verified merge commit."; exit 1; }
+          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+            git fetch --unshallow origin main
+          else
+            git fetch origin main
+          fi
+          git merge-base --is-ancestor "$MERGE_SHA" origin/main || {
+            echo "::error::Release PR merge commit is not on main."; exit 1; }
+          git checkout --detach "$MERGE_SHA"
 
       - name: Record the exact source commit
         id: checkout
