@@ -155,12 +155,30 @@ checkout, not in the signed app bundle:
      and remove the Sparkle update settings from `Info.plist`. Use manual
      releases or adapt the release workflow not to require an appcast.
 
+**Stage, smoke test, then promote.** In **Actions → Release**, run the
+workflow on `main` with `operation=stage`. Choose a bump or enter an exact
+version. The workflow uploads the archive, signed appcast, and source assets
+before making the prerelease visible. GitHub Latest, the in-app feed, and
+Homebrew continue serving the existing stable version.
+
+Smoke-test the ZIP from that prerelease and record its SHA-256. Run
+`operation=promote` with the exact version and that digest, then approve the
+protected `release` job. It verifies the existing assets and signature,
+makes that same release Latest, then updates Homebrew. It does not build,
+sign, bump, or tag again. An unsigned historical recovery can be staged
+for direct download, but cannot become Latest.
+
+If GitHub Latest advanced but Homebrew did not, check for an open tap PR
+first. If none exists, retry `promote` with the same version and digest.
+If staging interrupted an upload and left a draft, inspect the draft
+before attempting recovery; promotion never accepts an incomplete draft.
+
 **If you reuse Vidp's GitHub Release workflow:** Install your own GitHub App
 on the fork with write access to Contents and Pull requests. In the fork,
 set `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY` for that App. In
 [`release.yml`](.github/workflows/release.yml), update `owner` and
-`repositories` in **both** **Create release App token** steps (in the
-`prepare` and `publish` jobs). Also point the release-branch cleanup API
+`repositories` in the App token steps in the `prepare`, `publish` and
+`promote` jobs. Also point the release-branch cleanup API
 calls at your fork. In the **app repository**, create the `release-bump`
 label and enable auto-merge and merge commits. The version-bump step calls
 `gh pr merge --auto --merge`; if your fork is squash-only or rebase-only,
@@ -209,10 +227,10 @@ archive and bundled release notices tied to the binary.
   cask without touching the tap, but it does not preview the changes a
   real run would stage. If you automate this, replace the stock tap job
   with a cask-only update and review the diff before enabling auto-merge.
-- **No automated tap update:** Remove both the `tap` job and the **Verify the
-  tap token** step in `prepare`. This applies whether you manage a shared
-  tap manually or publish without a tap. Removing only the job still stops
-  the workflow before the build if the tap token is missing or invalid.
+- **No automated tap update:** Adapt the promotion workflow and
+  `scripts/promote-release.sh` to remove the tap checkout, cask/version and
+  credential checks, and tap update. Keep the staged-asset, signature, and
+  GitHub Latest checks. Staging does not require tap credentials.
 
 For a manual release, on macOS regenerate `resources/vidp.icns` with
 `./scripts/make-icns.sh`. Commit the replacement PNGs, generated icon, and

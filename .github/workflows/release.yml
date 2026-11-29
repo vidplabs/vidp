@@ -5,8 +5,7 @@ concurrency:
   group: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run && 'release' || format('release-preflight-{0}', github.ref) }}
   cancel-in-progress: false
 
-# One button in the Actions tab cuts a release: pick a bump, or type an exact
-# version, and the run bumps, tags, builds, publishes and updates the tap.
+# Stage a signed build for smoke testing, then promote the exact tested assets.
 
 on:
   pull_request:
@@ -19,6 +18,8 @@ on:
       - 'scripts/check-sparkle-release-bundle.sh'
       - 'scripts/component_sources.py'
       - 'scripts/mpv-pkg-config-path.sh'
+      - 'scripts/promote-release.sh'
+      - 'scripts/test-promote-release.py'
       - 'scripts/read-keg-recipe.rb'
       - 'scripts/source-manifest.py'
       - 'scripts/install-sparkle-release-tools.sh'
@@ -27,6 +28,17 @@ on:
       - 'scripts/verify-sparkle-appcast.swift'
   workflow_dispatch:
     inputs:
+      operation:
+        description: Stage a prerelease or promote a tested prerelease
+        type: choice
+        default: stage
+        options:
+          - stage
+          - promote
+      tested_sha256:
+        description: Required for promote. SHA-256 of the ZIP used in the smoke test
+        type: string
+        required: false
       dry_run:
         description: Verify packaging without tagging, publishing, or updating the tap
         type: boolean
@@ -72,6 +84,8 @@ jobs:
         run: |
           bash scripts/check-sparkle-release-bundle.sh vidp.app \
             "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml"
+      - name: Test promotion gates without publishing
+        run: python3 scripts/test-promote-release.py
       - name: Exercise Sparkle signing and validation with a disposable key
         run: |
           set -euo pipefail
@@ -81,7 +95,7 @@ jobs:
           bash scripts/test-sparkle-appcast.sh vidp.app "$WORK/tools/bin/generate_appcast" "$WORK/verify"
 
   release-readiness:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.operation == 'stage'
     runs-on: macos-26
     timeout-minutes: 30
     permissions:
@@ -150,7 +164,7 @@ jobs:
 
   prepare:
     needs: release-readiness
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.operation == 'stage'
     # Build and bundle dependencies on the supported minimum OS so Homebrew
     # does not silently raise the release's minimum when macos-latest advances.
     runs-on: macos-26
@@ -286,25 +300,6 @@ jobs:
             echo "::error::The current main revision did not pass Sparkle readiness. Restart the workflow from main."
             exit 1
           fi
-
-      # GITHUB_TOKEN cannot reach another repo, so the tap needs its own token.
-      # An expired or revoked token is still a non-empty string, so test it.
-      # Recovery has no version bump to protect; check credentials later
-      # only if its published release actually needs a tap change.
-      - name: Verify the tap token
-        if: steps.resume.outputs.use_existing_commit != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::error::Missing secret HOMEBREW_TAP_TOKEN"
-            exit 1
-          fi
-          # Read the value, not just the exit code: a token with read but not
-          # push prints false and still exits 0, which would fail mid-publish.
-          [ "$(gh api repos/vidplabs/homebrew-vidp --jq '.permissions.push')" = true ] \
-            || { echo "::error::HOMEBREW_TAP_TOKEN cannot push to the tap repo"; exit 1; }
 
       - name: Bump the version for a fresh release
         if: steps.resume.outputs.use_existing_commit != 'true'
@@ -588,10 +583,6 @@ jobs:
           needs.sign-appcast.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    outputs:
-      version: ${{ needs.prepare.outputs.version }}
-      sha: ${{ needs.build.outputs.sha }}
-      update_tap: ${{ steps.publish.outputs.update_tap }}
     steps:
       - name: Create release App token
         id: app-token
@@ -620,8 +611,7 @@ jobs:
           name: vidp-appcast-v${{ needs.prepare.outputs.version }}
           path: ${{ runner.temp }}/vidp-appcast/
 
-      - name: Publish verified assets
-        id: publish
+      - name: Stage verified assets as a prerelease
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           BUILD_SHA: ${{ needs.prepare.outputs.build_commit }}
@@ -648,37 +638,14 @@ jobs:
               echo "::error::Retained release assets failed checksum verification."; exit 1; }
 
           RELEASE_ASSETS=("$ASSETS/$ARCHIVE" "$ASSETS/$ARCHIVE.sha256")
-          RELEASE_FLAGS=()
-          UPDATE_TAP=false
           if [ "$SPARKLE" = true ]; then
             APPCAST="$RUNNER_TEMP/vidp-appcast/appcast.xml"
             [ -s "$APPCAST" ] && [ "$(shasum -a 256 "$APPCAST" | awk '{print $1}')" = "$APPCAST_SHA" ] || {
               echo "::error::Verified Sparkle appcast is missing or does not match."; exit 1; }
             RELEASE_ASSETS+=("$APPCAST")
-            # Recovery may publish an older version after a newer one is live.
-            # Compare numeric versions, not tag strings or publication dates.
-            UPDATE_TAP=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
-              python3 -c '
-          import re, sys
-          def version(tag):
-              if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
-                  sys.exit("Cannot compare a published stable version")
-              return tuple(map(int, tag[1:].split(".")))
-          candidate = version(sys.argv[1])
-          published = [version(tag) for tag in sys.stdin.read().splitlines()]
-          print("true" if all(candidate > prior for prior in published) else "false")
-          ' "$TAG")
-            if [ "$UPDATE_TAP" = false ]; then
-              echo "Publishing a backfill without changing Latest or Homebrew."
-              RELEASE_FLAGS+=(--latest=false)
-            fi
           elif [ "$SPARKLE" != false ] || [ "$LEGACY_UPDATER" != true ]; then
             echo "::error::Missing signed appcast outside verified historical-tag recovery."
             exit 1
-          else
-            # Latest must keep serving an appcast to installed Sparkle clients.
-            RELEASE_FLAGS+=(--latest=false)
           fi
           MANIFEST_ENTRY="${ARCHIVE%.zip}/Contents/Resources/SOURCES.txt"
           if [ -s "$ASSETS/SOURCES.txt" ]; then
@@ -736,7 +703,7 @@ jobs:
           [ -s "$RELEASE_NOTES" ] || {
             echo "::error::GitHub returned empty release notes."; exit 1; }
           {
-            printf '\n\n'
+            printf '\n\n<!-- vidp-build-commit: %s -->\n\n' "$BUILD_SHA"
             awk '
               !collapsed && $0 == "### Bundled library sources" {
                 print "<details>"
@@ -749,17 +716,29 @@ jobs:
               END { if (collapsed) print "\n</details>" }
             ' "$ASSETS/COMPONENT-SOURCES.md"
           } >> "$RELEASE_NOTES"
-          gh release create "$TAG" --title "$TAG" --verify-tag \
-            --notes-file "$RELEASE_NOTES" \
-            "${RELEASE_FLAGS[@]}" \
-            "${RELEASE_ASSETS[@]}"
-          echo "update_tap=$UPDATE_TAP" >> "$GITHUB_OUTPUT"
+          # With asset arguments, gh creates a draft, uploads every asset,
+          # then publishes it. An upload failure must not expose a partial release.
+          RELEASE_URL=$(gh release create "$TAG" --title "$TAG" --verify-tag \
+            --prerelease --latest=false \
+            --notes-file "$RELEASE_NOTES" "${RELEASE_ASSETS[@]}")
+          {
+            printf '### Staged %s\n\n%s\n\n' "$TAG" "$RELEASE_URL"
+            printf 'Archive SHA-256: `%s`\n' "$EXPECTED_SHA"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-  tap:
-    needs: publish
-    runs-on: macos-latest
+  promote:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.operation == 'promote'
+    environment: release
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          path: app
+          persist-credentials: false
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: vidplabs/homebrew-vidp
@@ -767,97 +746,45 @@ jobs:
           path: vidplabs/homebrew-vidp
           persist-credentials: false
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Create promotion App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          path: app
-          persist-credentials: false
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: vidplabs
+          repositories: vidp
+          permission-contents: write
 
-      - name: Confirm GitHub Latest and Homebrew version ordering
-        id: tap-version
+      - name: Verify and promote the tested release
+        id: promote
+        working-directory: app
         env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.publish.outputs.version }}
-          SHA: ${{ needs.publish.outputs.sha }}
-          PROMOTION_ALLOWED: ${{ needs.publish.outputs.update_tap }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ inputs.version }}
+          TESTED_SHA: ${{ inputs.tested_sha256 }}
+          TAP_CASK: ${{ github.workspace }}/vidplabs/homebrew-vidp/Casks/vidp.rb
         run: |
           set -euo pipefail
-          DECISION=advance
-          CASK=vidplabs/homebrew-vidp/Casks/vidp.rb
-          if [ -f "$CASK" ]; then
-            CURRENT=$(awk -F '"' '$1 ~ /^[[:space:]]*version[[:space:]]*$/ { print $2 }' "$CASK")
-            CURRENT_SHA=$(awk -F '"' '$1 ~ /^[[:space:]]*sha256[[:space:]]*$/ { print $2 }' "$CASK")
-            DECISION=$(python3 - "$VERSION" "$CURRENT" "$SHA" "$CURRENT_SHA" <<'PY'
-          import re, sys
-          def version(text):
-              if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", text):
-                  sys.exit("Cannot compare the current Homebrew cask version")
-              return tuple(map(int, text.split(".")))
-          candidate, current = map(version, sys.argv[1:3])
-          candidate_sha, current_sha = sys.argv[3:]
-          if candidate == current:
-              if not all(re.fullmatch(r"[0-9a-fA-F]{64}", digest) for digest in (candidate_sha, current_sha)):
-                  sys.exit("Cannot compare the Homebrew and release checksums")
-              print("refresh" if candidate_sha.lower() != current_sha.lower() else "skip")
-          else:
-              print("advance" if candidate > current else "skip")
-          PY
-            )
-            if [ "$DECISION" = skip ]; then
-              echo "Skipping Homebrew: the cask is newer or already matches."
-              exit 0
-            fi
-            if [ "$DECISION" = refresh ]; then
-              echo "Refreshing the checksum for the recovered Homebrew version $VERSION."
-            fi
-          fi
-          if [ "$DECISION" = advance ]; then
-            if [ "$PROMOTION_ALLOWED" != true ]; then
-              echo "Skipping Homebrew: a backfill cannot advance the cask."
-              exit 0
-            fi
-            LIVE=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
-            if [ "$LIVE" != "v$VERSION" ]; then
-              echo "Skipping Homebrew: GitHub Latest is $LIVE."
-              exit 0
-            fi
-          fi
-          echo "decision=$DECISION" >> "$GITHUB_OUTPUT"
-          echo "tap_base=$(git -C vidplabs/homebrew-vidp rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Authorize the requested tap change
-        id: authorize
-        if: steps.tap-version.outputs.decision != ''
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          DECISION: ${{ steps.tap-version.outputs.decision }}
-        run: |
-          set -euo pipefail
-          if [ -n "$GH_TOKEN" ] &&
-             [ "$(gh api repos/vidplabs/homebrew-vidp --jq '.permissions.push')" = true ]; then
-            echo "allowed=true" >> "$GITHUB_OUTPUT"
-          elif [ "$DECISION" = refresh ]; then
-            echo "::error::Release published, but the Homebrew checksum is stale and tap write access is unavailable. Restore tap write access and rerun the failed tap job only."
-            exit 1
-          else
-            echo "::error::Release published, but Homebrew cannot advance without tap write access."
-            exit 1
-          fi
+          swiftc scripts/verify-sparkle-appcast.swift -o "$RUNNER_TEMP/verify-appcast"
+          bash scripts/promote-release.sh "$RUNNER_TEMP/verify-appcast"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.authorize.outputs.allowed == 'true'
+        if: steps.promote.outputs.tap != 'skip'
         with:
           repository: vidplabs/homebrew-vidp
-          ref: ${{ steps.tap-version.outputs.tap_base }}
+          ref: ${{ steps.promote.outputs.tap_base }}
           path: vidplabs/homebrew-vidp
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
 
-      - name: Apply the approved Homebrew change
-        if: steps.authorize.outputs.allowed == 'true'
+      - name: Update Homebrew after GitHub Latest is verified
+        if: steps.promote.outputs.tap != 'skip'
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          VERSION: ${{ needs.publish.outputs.version }}
-          SHA: ${{ needs.publish.outputs.sha }}
-          DECISION: ${{ steps.tap-version.outputs.decision }}
+          VERSION: ${{ inputs.version }}
+          SHA: ${{ steps.promote.outputs.sha }}
+          DECISION: ${{ steps.promote.outputs.tap }}
         run: |
           set -euo pipefail
           export TAP_DIR=vidplabs/homebrew-vidp
