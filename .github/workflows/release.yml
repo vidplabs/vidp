@@ -289,8 +289,10 @@ jobs:
 
       # GITHUB_TOKEN cannot reach another repo, so the tap needs its own token.
       # An expired or revoked token is still a non-empty string, so test it.
+      # Recovery has no version bump to protect; check credentials later
+      # only if its published release actually needs a tap change.
       - name: Verify the tap token
-        if: steps.resume.outputs.legacy_updater != 'true'
+        if: steps.resume.outputs.use_existing_commit != 'true'
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
