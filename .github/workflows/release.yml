@@ -244,9 +244,13 @@ jobs:
             BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)
             [ "$SHORT" = "$VERSION" ] && [ "$BUILD" = "$VERSION" ] || {
               echo "::error::App version at $TAG does not match $VERSION."; exit 1; }
-            # This fixed, known pre-Sparkle main revision bounds the exception.
-            # A newly prepared release or any later commit must ship an appcast.
-            if git merge-base --is-ancestor "$TAG_SHA" 0e9c0d16b270dc67a46112b86cd7c2d257348b1b; then
+            # Find the first main revision that introduced the Sparkle key,
+            # even if a later revision removed it. Exact tags already verified
+            # above may skip signing only if they predate that integration.
+            SPARKLE_FIRST=$(git log --first-parent --diff-merges=first-parent --reverse \
+              -S '<key>SUPublicEDKey</key>' --format=%H origin/main -- Info.plist | sed -n '1p')
+            if [ -z "$SPARKLE_FIRST" ] ||
+               git merge-base --is-ancestor "$TAG_SHA" "${SPARKLE_FIRST}^1"; then
               echo "legacy_updater=true" >> "$GITHUB_OUTPUT"
             fi
             if [ -z "$(git ls-files -- scripts/component_sources.py)" ]; then
