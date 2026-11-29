@@ -417,9 +417,31 @@ jobs:
           [ "$TAG_SHA" = "$BUILD_SHA" ] || {
             echo "::error::Release tag $TAG does not point to build commit $BUILD_SHA."; exit 1; }
 
-          # Put source directions on the release page as well as in the app.
-          gh release create "$TAG" --title "$TAG" --verify-tag --generate-notes \
-            --notes-file "$ASSETS/COMPONENT-SOURCES.md" \
+          # Generate the same GitHub changelog, then append the verified source
+          # directions. Only the long library list is collapsed on GitHub;
+          # the copy inside the signed app stays unmodified.
+          RELEASE_NOTES="$RUNNER_TEMP/vidp-release-notes.md"
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f "tag_name=$TAG" -f "target_commitish=$BUILD_SHA" \
+            --jq '.body' > "$RELEASE_NOTES"
+          [ -s "$RELEASE_NOTES" ] || {
+            echo "::error::GitHub returned empty release notes."; exit 1; }
+          {
+            printf '\n\n'
+            awk '
+              !collapsed && $0 == "### Bundled library sources" {
+                print "<details>"
+                print "<summary>Bundled library sources</summary>"
+                print ""
+                collapsed = 1
+                next
+              }
+              { print }
+              END { if (collapsed) print "\n</details>" }
+            ' "$ASSETS/COMPONENT-SOURCES.md"
+          } >> "$RELEASE_NOTES"
+          gh release create "$TAG" --title "$TAG" --verify-tag \
+            --notes-file "$RELEASE_NOTES" \
             "${RELEASE_ASSETS[@]}"
 
   tap:
