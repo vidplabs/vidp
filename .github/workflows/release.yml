@@ -251,32 +251,62 @@ jobs:
           [ "$(gh api repos/vidplabs/homebrew-vidp --jq '.permissions.push')" = true ] \
             || { echo "::error::HOMEBREW_TAP_TOKEN cannot push to the tap repo"; exit 1; }
 
-      - name: Bump version for a fresh release
+      - name: Bump the version or pin a pre-tag retry
         if: steps.resume.outputs.resume_tag != 'true'
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
+          EXACT: ${{ inputs.version }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          # Use the exact merge commit for fresh runs and pre-tag retries.
+          pin_bump_commit() {
+            local MERGE_SHA
+            MERGE_SHA=$(gh pr view "$1" --json state,mergeCommit \
+              --jq 'select(.state == "MERGED") | .mergeCommit.oid // empty')
+            [[ "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+              echo "::error::Release PR has no verified merge commit."; exit 1; }
+            if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+              git fetch --unshallow origin main
+            else
+              git fetch origin main
+            fi
+            git merge-base --is-ancestor "$MERGE_SHA" origin/main || {
+              echo "::error::Release PR merge commit is not on main."; exit 1; }
+            git checkout --detach "$MERGE_SHA"
+            [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)" = "$VERSION" ] && \
+              [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)" = "$VERSION" ] || {
+              echo "::error::Release PR merge commit does not declare $VERSION."; exit 1; }
+          }
+
+          BR="release/v$VERSION"
+          MERGED_PRS=$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=closed -f base=main -f "head=$GITHUB_REPOSITORY_OWNER:$BR" -f per_page=100 \
+            --jq '.[] | select(.merged_at != null) | .number')
+          if [ -n "$MERGED_PRS" ]; then
+            [ "$EXACT" = "$VERSION" ] && [[ "$MERGED_PRS" =~ ^[0-9]+$ ]] || {
+              echo "::error::A previous bump exists. An exact version and one matching merged PR are required."; exit 1; }
+            pin_bump_commit "$MERGED_PRS"
+            echo "Retrying release v$VERSION from the original bump PR #$MERGED_PRS."
+            exit 0
+          fi
+
+          if [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)" = "$VERSION" ] ||
+             [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)" = "$VERSION" ]; then
+            echo "::error::The version is already set, but no original release bump PR was found."
+            exit 1
+          fi
+
           # Regenerated in the same commit as Info.plist, so the icon in the
-          # bundle always matches the sources it was built from. It is
-          # byte-identical across versions, so a no-op bump stages nothing.
+          # bundle always matches the sources it was built from.
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" Info.plist
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" Info.plist
           ./scripts/make-icns.sh
           git add Info.plist resources/vidp.icns
 
-          # The bump may have merged in an earlier attempt that failed before
-          # publishing (for example, a stale component source index).
-          if git diff --quiet --cached; then
-            echo "Version $VERSION and icon already match; continuing to build."
-            exit 0
-          fi
-
-          BR="release/v$VERSION"
           git checkout -b "$BR"
           git commit -m "Bump version to $VERSION"
           # Clear any branch a failed run left behind: the new commit has a
@@ -316,20 +346,7 @@ jobs:
             gh api --method DELETE "repos/vidplabs/vidp/git/refs/heads/$BR" || true
           fi
 
-          # The tip of main can advance independently after the bump merges.
-          # Build the revision recorded on this PR, not that moving tip.
-          MERGE_SHA=$(gh pr view "$PR_URL" --json state,mergeCommit \
-            --jq 'select(.state == "MERGED") | .mergeCommit.oid // empty')
-          [[ "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "::error::Release PR has no verified merge commit."; exit 1; }
-          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
-            git fetch --unshallow origin main
-          else
-            git fetch origin main
-          fi
-          git merge-base --is-ancestor "$MERGE_SHA" origin/main || {
-            echo "::error::Release PR merge commit is not on main."; exit 1; }
-          git checkout --detach "$MERGE_SHA"
+          pin_bump_commit "$PR_URL"
 
       - name: Record the exact source commit
         id: checkout
