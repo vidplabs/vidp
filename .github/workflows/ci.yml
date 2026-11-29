@@ -36,6 +36,7 @@ jobs:
         run: |
           bash scripts/test-release-sources.sh
           python3 scripts/test-source-manifest.py
+          python3 scripts/test-component-sources.py
 
       # Keep the SwiftPM build (the VS Code launch path) in step with build.sh.
       - name: Build SwiftPM package

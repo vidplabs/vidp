@@ -16,6 +16,18 @@ puts JSON.generate(recipes.to_h do |name, recipe|
       revision: formula.revision,
       license: SPDX.license_expression_to_string(formula.license),
       source: formula.urls_hash.fetch("stable"),
+      patches: formula.serialized_patches,
+      resources: formula.stable.resources.values.reject(&:test?).map do |resource|
+        {
+          name: resource.name,
+          url: resource.url,
+          checksum: resource.checksum&.to_s,
+          revision: resource.specs[:revision],
+          submodules: resource.specs[:submodules],
+          has_patches: resource.patches.any?,
+        }
+      end,
+      submodules: formula.stable.specs[:submodules],
       recipe_sha256: Digest::SHA256.hexdigest(contents),
     },
   ]

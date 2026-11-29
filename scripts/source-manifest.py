@@ -2,10 +2,13 @@
 """Inventory the exact Homebrew kegs that supplied the copied dylibs."""
 import argparse
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit
+
+from component_sources import generate
 
 HEX_SHA = re.compile(r"[0-9a-f]{64}")
 FORMULA_NAME = re.compile(r"[a-z0-9][a-z0-9@.+-]*")
@@ -97,6 +100,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("libraries", type=Path, help="Paths of the dylibs copied into the app")
     parser.add_argument("versions", type=Path, help="Output path for the release version index")
+    parser.add_argument("--release-resources", type=Path, help="Generate and verify release source assets")
     args = parser.parse_args()
     try:
         cellar = Path(subprocess.check_output(["brew", "--cellar"], text=True).strip()).resolve(strict=True)
@@ -109,6 +113,10 @@ def main():
         args.versions.write_text("# Bundled library versions from the resolved dylib paths\n" +
                                  "".join(f"{name} {version}\n" for name, version in kegs.items()),
                                  encoding="utf-8")
+        if args.release_resources:
+            generate(kegs, formulas, cellar, args.release_resources, Path("Package.resolved"),
+                     os.environ["VIDP_RELEASE_REPO_URL"], os.environ["VIDP_RELEASE_TAG"],
+                     os.environ["VIDP_BUILD_SHA"])
         print("# Bundled Homebrew kegs; metadata from each installed recipe and receipt.")
         print("# This inventory does not replace the release’s corresponding-source links and patches.")
         for row in rows:

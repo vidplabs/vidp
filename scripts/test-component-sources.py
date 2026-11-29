@@ -1,0 +1,93 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from zipfile import ZipFile
+
+import component_sources as sources
+
+RECIPE = b"# test Homebrew recipe\n"
+RECIPE_SHA = hashlib.sha256(RECIPE).hexdigest()
+SOURCE = "https://example.org/mpv.tar.gz"
+PATCH = "https://example.org/fix.patch"
+PIN = "2" * 40
+
+
+class ComponentSourceTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.keg = self.root / "mpv/1.2.3/.brew"
+        self.keg.mkdir(parents=True)
+        (self.keg / "mpv.rb").write_bytes(RECIPE)
+        self.output = self.root / "out"
+        self.output.mkdir()
+        self.package = self.root / "Package.resolved"
+        self.package.write_text(json.dumps({"pins": [{"identity": "vingine",
+            "location": "https://github.com/vidplabs/vingine.git",
+            "state": {"revision": PIN, "version": "0.2.3"}}]}))
+        self.formula = {"source": {"url": SOURCE, "checksum": "a" * 64},
+                        "recipe_sha256": RECIPE_SHA,
+                        "patches": [{"data": True}, {"url": PATCH, "sha256": "b" * 64}],
+                        "resources": [], "submodules": False}
+
+    def generate(self):
+        sources.generate({"mpv": "1.2.3"}, {"mpv": self.formula}, self.root,
+                         self.output, self.package, "https://github.com/vidplabs/vidp",
+                         "v0.18.3", "3" * 40)
+
+    def test_generates_verified_notes_and_exact_recipe_archive(self):
+        def simulated_downloads(inputs, directory):
+            self.assertEqual(inputs[SOURCE], "a" * 64)
+            self.assertEqual(inputs[PATCH], "b" * 64)
+            self.assertIn(f"https://github.com/vidplabs/vingine/archive/{PIN}.tar.gz", inputs)
+            return {u: (v or "d" * 64, directory / str(i))
+                    for i, (u, v) in enumerate(inputs.items())}
+
+        with patch.object(sources, "verify_inputs", side_effect=simulated_downloads):
+            self.generate()
+        notes = (self.output / "COMPONENT-SOURCES.md").read_text()
+        self.assertIn(SOURCE, notes)
+        self.assertIn(PATCH, notes)
+        self.assertIn("releases/download/v0.18.3/SOURCE-RECIPES.zip", notes)
+        self.assertIn("/tree/" + "3" * 40, notes)
+        self.assertIn(PIN, notes)
+        with ZipFile(self.output / "SOURCE-RECIPES.zip") as kit:
+            self.assertEqual(kit.read("recipes/mpv.rb"), RECIPE)
+
+    def test_unknown_local_patch_fails_before_download(self):
+        self.formula["patches"] = [{"file": "Patches/mpv/fix.diff"}]
+        with patch.object(sources, "verify_inputs") as downloader:
+            with self.assertRaisesRegex(ValueError, "cannot verify local patch"):
+                self.generate()
+            downloader.assert_not_called()
+        self.assertFalse((self.output / "COMPONENT-SOURCES.md").exists())
+
+    def test_invalid_source_fails(self):
+        for spec in [
+            {"url": "http://example.org/mpv", "checksum": "a" * 64},
+            {"url": "https://user@example.org/mpv", "checksum": "a" * 64},
+            {"url": "https://github.com/user/repo.git", "revision": "main"},
+            {"url": "https://github.com/user/repo.git", "revision": PIN, "submodules": True},
+        ]:
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                sources.source_download(spec, "test")
+
+    def test_checksum_mismatch_fails(self):
+        path = self.output / "download"
+        with patch.object(sources.subprocess, "run", side_effect=lambda *_, **__: path.write_bytes(b"tampered")):
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                sources.fetch_verified(SOURCE, "a" * 64, path)
+
+    def test_failed_download_never_writes_success_outputs(self):
+        with patch.object(sources, "verify_inputs", side_effect=ValueError("missing")):
+            with self.assertRaisesRegex(ValueError, "missing"):
+                self.generate()
+        self.assertEqual(list(self.output.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

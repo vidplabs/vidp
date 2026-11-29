@@ -113,7 +113,7 @@ checkout, not in the signed app bundle:
    notices as templates: remove stale version-specific links, keep your
    contact and attribution details, and let the build append the current
    commit and release links to both before signing. Supply a fresh component
-   source index for every automated release (see [Releases](#releases)).
+   source verification in the automated release (see [Releases](#releases)).
    For a manual release, update both notices before building and put the
    exact component source downloads or links on the release page as well
    as in the bundle. Keep applicable licenses and attribution notices.
@@ -317,26 +317,17 @@ puts the distributed app under GPL-3.0-or-later terms.
 ## Releases
 
 Changes ship to Homebrew users as versioned releases, not per-commit.
-Before running the workflow, commit `release-sources/v<VERSION>.tsv` on
-the release branch. Use one tab-separated row per bundled Homebrew
-package: package name, exact bundled keg version (including any revision
-suffix), and a public HTTPS link to its corresponding source archive or
-version-specific source index. Use a DNS hostname and a path, with an
-optional numeric port (1–65535) and no embedded credentials. Include applicable patches and build material,
-not just a project homepage. Verify recipients can download the source
-without credentials. Compare the rows against
-`Contents/Resources/licenses/VERSIONS.txt` from a trial build on the same
-release environment. The release build fails before signing if this index
-is missing, incomplete, or inconsistent with the actual bundle. It appends
-release-specific directions to both bundled notices and publishes the
-index links alongside the ZIP in the GitHub release notes. The release tag
-must point to the exact build commit.
+The Release workflow discovers the exact Homebrew kegs copied into the bundle.
+It uses their installed recipes to verify the component sources, build inputs,
+and patches, then puts the source directions in the app and alongside the
+download. The workflow attaches the manifest and exact build recipes. It stops
+if a source is missing, its checksum differs, or its provenance cannot be
+verified. No per-version source-index PR is needed.
 
-If source-index validation fails after the version-bump PR merges, correct
-and commit the index, then rerun **Release** with the same exact version in
-the `version` input. Do not choose another bump. If the version and icon
-already match, the workflow skips the bump PR and builds the corrected
-checkout.
+Select **dry_run** in the Release workflow to test packaging and source
+verification without bumping, tagging, publishing, or updating Homebrew.
+If verification fails after a version bump, resolve the source verification
+failure and retry using the same exact version, not another bump.
 
 If the build succeeded but publication failed before a release record was
 created, use **Re-run failed jobs** on the **original workflow run**, not
