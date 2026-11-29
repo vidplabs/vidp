@@ -747,15 +747,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let version = appVersion ?? ""
         let alert = makeAlert()
         alert.messageText = "Vidp"
-        alert.informativeText = version.isEmpty ? "" : "Version \(version)"
+        let sourceURL = URL(string: "https://github.com/vidplabs/vidp")
+        let copyright = Bundle.main.object(forInfoDictionaryKey: "NSHumanReadableCopyright") as? String
+            ?? "Copyright © 2026 Md Mostafijur Rahman"
+        alert.informativeText = [
+            version.isEmpty ? nil : "Version \(version)",
+            copyright,
+            "Licensed under GPL-3.0-or-later. You may redistribute Vidp under its licence terms.",
+            "Vidp comes with no warranty.",
+            sourceURL?.absoluteString,
+        ].compactMap { $0 }.joined(separator: "\n\n")
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
-        func center(_ view: NSView) {
-            (view as? NSTextField)?.alignment = .center
-            view.subviews.forEach(center)
+        alert.addButton(withTitle: "Licences…")
+        alert.addButton(withTitle: "Source Code")
+        let response = runModalPaused { alert.runModal() }
+        switch response {
+        case .alertSecondButtonReturn:
+            if let notices = Bundle.main.url(forResource: "LICENSES", withExtension: "md") {
+                NSWorkspace.shared.open(notices)
+            } else if let licenceURL = URL(string: "https://github.com/vidplabs/vidp/blob/main/LICENSES.md") {
+                NSWorkspace.shared.open(licenceURL)
+            }
+        case .alertThirdButtonReturn:
+            if let sourceURL { NSWorkspace.shared.open(sourceURL) }
+        default:
+            break
         }
-        if let content = alert.window.contentView { center(content) }
-        runModalPaused { alert.runModal() }
     }
 
     @objc private func checkForUpdates() {

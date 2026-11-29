@@ -249,6 +249,7 @@ jobs:
           mkdir -p "$ASSETS"
           ditto -c -k --keepParent "$BUNDLE" "$ASSETS/$ARCHIVE"
           cp "$SOURCE_NOTES" "$ASSETS/COMPONENT-SOURCES.md"
+          cp "$BUNDLE/Contents/Resources/SOURCES.txt" "$ASSETS/SOURCES.txt"
           # Use the asset basename in the checksum for GitHub and Homebrew.
           (cd "$ASSETS" && shasum -a 256 "$ARCHIVE" > "$CHECKSUM")
           echo "sha=$(awk '{print $1}' "$ASSETS/$CHECKSUM")" >> "$GITHUB_OUTPUT"
@@ -308,12 +309,15 @@ jobs:
           [ "$(git rev-parse HEAD)" = "$BUILD_SHA" ] || {
             echo "::error::Checkout does not match the verified build commit."; exit 1; }
           [ -s "$ASSETS/$ARCHIVE" ] && [ -s "$ASSETS/$ARCHIVE.sha256" ] && \
-            [ -s "$ASSETS/COMPONENT-SOURCES.md" ] || {
+            [ -s "$ASSETS/COMPONENT-SOURCES.md" ] && [ -s "$ASSETS/SOURCES.txt" ] || {
               echo "::error::Retained release assets are incomplete."; exit 1; }
           ACTUAL_SHA=$(shasum -a 256 "$ASSETS/$ARCHIVE" | awk '{print $1}')
           [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] && \
             printf '%s  %s\n' "$EXPECTED_SHA" "$ARCHIVE" | cmp -s - "$ASSETS/$ARCHIVE.sha256" || {
               echo "::error::Retained release assets failed checksum verification."; exit 1; }
+
+          unzip -p "$ASSETS/$ARCHIVE" "${ARCHIVE%.zip}/Contents/Resources/SOURCES.txt" | cmp -s - "$ASSETS/SOURCES.txt" || {
+            echo "::error::Source manifest does not match the verified bundle."; exit 1; }
 
           # Never move an existing tag, and check both kinds of Git tag.
           TAG_REF="refs/tags/$TAG"
@@ -333,7 +337,7 @@ jobs:
           # Put source directions on the release page as well as in the app.
           gh release create "$TAG" --title "$TAG" --verify-tag --generate-notes \
             --notes-file "$ASSETS/COMPONENT-SOURCES.md" \
-            "$ASSETS/$ARCHIVE" "$ASSETS/$ARCHIVE.sha256"
+            "$ASSETS/$ARCHIVE" "$ASSETS/$ARCHIVE.sha256" "$ASSETS/SOURCES.txt"
 
   tap:
     needs: publish
