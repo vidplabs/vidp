@@ -27,6 +27,12 @@ and LGPL-licensed components.
 
 Vingine is statically linked under Apache-2.0: <https://github.com/vidplabs/vingine>. The bundle carries the exact checkout revision, its licence and its NOTICE if supplied upstream in `Contents/Resources/licenses/vingine/`.
 
+The updater uses [Sparkle](https://github.com/sparkle-project/Sparkle), which is
+MIT-licensed and includes separately licensed components. The bundle includes
+the pinned Sparkle distribution's complete notice in
+`Contents/Resources/licenses/sparkle/LICENSE`; the exact version is pinned in
+[`Package.resolved`](Package.resolved).
+
 Release bundles include [SOURCES.txt](SOURCES.txt) with source and licence metadata from the installed Homebrew recipes and receipts. Release-specific corresponding-source links and patches remain in `COMPONENT-SOURCES.md` and on the release page.
 
 ## Copyleft
