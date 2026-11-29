@@ -775,6 +775,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.publish.outputs.version }}
+          SHA: ${{ needs.publish.outputs.sha }}
         run: |
           set -euo pipefail
           # Confirm GitHub selected this release, and never replace a newer
@@ -787,18 +788,29 @@ jobs:
           CASK=vidplabs/homebrew-vidp/Casks/vidp.rb
           if [ -f "$CASK" ]; then
             CURRENT=$(awk -F '"' '$1 ~ /^[[:space:]]*version[[:space:]]*$/ { print $2 }' "$CASK")
-            DECISION=$(python3 - "$VERSION" "$CURRENT" <<'PY'
+            CURRENT_SHA=$(awk -F '"' '$1 ~ /^[[:space:]]*sha256[[:space:]]*$/ { print $2 }' "$CASK")
+            DECISION=$(python3 - "$VERSION" "$CURRENT" "$SHA" "$CURRENT_SHA" <<'PY'
           import re, sys
           def version(text):
               if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", text):
                   sys.exit("Cannot compare the current Homebrew cask version")
               return tuple(map(int, text.split(".")))
-          print("advance" if version(sys.argv[1]) > version(sys.argv[2]) else "skip")
+          candidate, current = map(version, sys.argv[1:3])
+          candidate_sha, current_sha = sys.argv[3:]
+          if candidate == current:
+              if not all(re.fullmatch(r"[0-9a-fA-F]{64}", digest) for digest in (candidate_sha, current_sha)):
+                  sys.exit("Cannot compare the Homebrew and release checksums")
+              print("refresh" if candidate_sha.lower() != current_sha.lower() else "skip")
+          else:
+              print("advance" if candidate > current else "skip")
           PY
             )
-            if [ "$DECISION" != advance ]; then
-              echo "Skipping Homebrew: the cask already serves $CURRENT."
+            if [ "$DECISION" = skip ]; then
+              echo "Skipping Homebrew: the cask is newer or already matches."
               exit 0
+            fi
+            if [ "$DECISION" = refresh ]; then
+              echo "Refreshing the checksum for the recovered Homebrew version $VERSION."
             fi
           fi
           echo "advance=true" >> "$GITHUB_OUTPUT"
