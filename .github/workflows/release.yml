@@ -542,7 +542,7 @@ jobs:
     outputs:
       version: ${{ needs.prepare.outputs.version }}
       sha: ${{ needs.build.outputs.sha }}
-      sparkle: ${{ needs.build.outputs.sparkle }}
+      update_tap: ${{ steps.publish.outputs.update_tap }}
     steps:
       - name: Create release App token
         id: app-token
@@ -572,6 +572,7 @@ jobs:
           path: ${{ runner.temp }}/vidp-appcast/
 
       - name: Publish verified assets
+        id: publish
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           BUILD_SHA: ${{ needs.prepare.outputs.build_commit }}
@@ -599,11 +600,30 @@ jobs:
 
           RELEASE_ASSETS=("$ASSETS/$ARCHIVE" "$ASSETS/$ARCHIVE.sha256")
           RELEASE_FLAGS=()
+          UPDATE_TAP=false
           if [ "$SPARKLE" = true ]; then
             APPCAST="$RUNNER_TEMP/vidp-appcast/appcast.xml"
             [ -s "$APPCAST" ] && [ "$(shasum -a 256 "$APPCAST" | awk '{print $1}')" = "$APPCAST_SHA" ] || {
               echo "::error::Verified Sparkle appcast is missing or does not match."; exit 1; }
             RELEASE_ASSETS+=("$APPCAST")
+            # Recovery may publish an older version after a newer one is live.
+            # Compare numeric versions, not tag strings or publication dates.
+            UPDATE_TAP=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+              python3 -c '
+          import re, sys
+          def version(tag):
+              if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+                  sys.exit("Cannot compare a published stable version")
+              return tuple(map(int, tag[1:].split(".")))
+          candidate = version(sys.argv[1])
+          published = [version(tag) for tag in sys.stdin.read().splitlines()]
+          print("true" if all(candidate > prior for prior in published) else "false")
+          ' "$TAG")
+            if [ "$UPDATE_TAP" = false ]; then
+              echo "Publishing a backfill without changing Latest or Homebrew."
+              RELEASE_FLAGS+=(--latest=false)
+            fi
           elif [ "$SPARKLE" != false ] || [ "$LEGACY_UPDATER" != true ]; then
             echo "::error::Missing signed appcast outside verified historical-tag recovery."
             exit 1
@@ -684,11 +704,11 @@ jobs:
             --notes-file "$RELEASE_NOTES" \
             "${RELEASE_FLAGS[@]}" \
             "${RELEASE_ASSETS[@]}"
+          echo "update_tap=$UPDATE_TAP" >> "$GITHUB_OUTPUT"
 
   tap:
     needs: publish
-    # Recovering an unsigned historical release must not roll the tap back.
-    if: needs.publish.outputs.sparkle == 'true'
+    if: needs.publish.outputs.update_tap == 'true'
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -704,7 +724,41 @@ jobs:
           path: app
           persist-credentials: false
 
+      - name: Confirm GitHub Latest and Homebrew version ordering
+        id: tap-version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.publish.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Confirm GitHub selected this release, and never replace a newer
+          # cask if the tap and GitHub were already out of sync.
+          LIVE=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          if [ "$LIVE" != "v$VERSION" ]; then
+            echo "Skipping Homebrew: GitHub Latest is $LIVE."
+            exit 0
+          fi
+          CASK=vidplabs/homebrew-vidp/Casks/vidp.rb
+          if [ -f "$CASK" ]; then
+            CURRENT=$(awk -F '"' '$1 ~ /^[[:space:]]*version[[:space:]]*$/ { print $2 }' "$CASK")
+            DECISION=$(python3 - "$VERSION" "$CURRENT" <<'PY'
+          import re, sys
+          def version(text):
+              if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", text):
+                  sys.exit("Cannot compare the current Homebrew cask version")
+              return tuple(map(int, text.split(".")))
+          print("advance" if version(sys.argv[1]) > version(sys.argv[2]) else "skip")
+          PY
+            )
+            if [ "$DECISION" != advance ]; then
+              echo "Skipping Homebrew: the cask already serves $CURRENT."
+              exit 0
+            fi
+          fi
+          echo "advance=true" >> "$GITHUB_OUTPUT"
+
       - name: Point the tap at the new release
+        if: steps.tap-version.outputs.advance == 'true'
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           VERSION: ${{ needs.publish.outputs.version }}
