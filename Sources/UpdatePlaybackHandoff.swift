@@ -11,8 +11,17 @@ struct UpdatePlaybackHandoff {
         self.defaults = defaults
     }
 
+    static func absolutePath(
+        for path: String, workingDirectory: String = FileManager.default.currentDirectoryPath
+    ) -> String {
+        // Keep existing absolute paths unchanged so their position keys still match.
+        guard !path.hasPrefix("/") else { return path }
+        let directory = URL(fileURLWithPath: workingDirectory, isDirectory: true)
+        return URL(fileURLWithPath: path, relativeTo: directory).resolvingSymlinksInPath().path
+    }
+
     func record(path: String?, currentBuild: String?, now: Date = .now) {
-        guard let path, let currentBuild else {
+        guard let path, path.hasPrefix("/"), let currentBuild else {
             defaults.removeObject(forKey: Self.key)
             return
         }
@@ -26,7 +35,7 @@ struct UpdatePlaybackHandoff {
         defaults.removeObject(forKey: Self.key)
         if let explicit { return explicit }
 
-        guard let path = handoff?["path"] as? String,
+        guard let path = handoff?["path"] as? String, path.hasPrefix("/"),
               let previousBuild = handoff?["build"] as? String,
               previousBuild != currentBuild,
               let savedAt = handoff?["savedAt"] as? Date,

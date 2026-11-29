@@ -35,6 +35,20 @@ final class UpdatePlaybackHandoffTests: XCTestCase {
         }
     }
 
+    func testRelativeVideoUsesTheOriginalDirectoryAfterRelaunch() throws {
+        try withFixture { handoff, path in
+            let video = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            let leaf = "./\(video.lastPathComponent)"
+            let beforeRestart = UpdatePlaybackHandoff.absolutePath(
+                for: leaf, workingDirectory: video.deletingLastPathComponent().path
+            )
+            XCTAssertEqual(beforeRestart, video.path)
+            handoff.record(path: beforeRestart, currentBuild: "1.0.0")
+            let reopened = try XCTUnwrap(handoff.takeLaunchFile(explicit: nil, currentBuild: "1.1.0"))
+            XCTAssertEqual(UpdatePlaybackHandoff.absolutePath(for: reopened, workingDirectory: "/"), beforeRestart)
+        }
+    }
+
     func testFailedUpdateMissingFileAndStaleHandoffDoNotReopen() throws {
         try withFixture { handoff, path in
             handoff.record(path: path, currentBuild: "1.0.0")

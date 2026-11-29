@@ -781,7 +781,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         open(path: path)
     }
 
-    private func open(path: String) {
+    private func open(path suppliedPath: String) {
+        // Use the same absolute path for mpv, position lookup and update relaunch.
+        let path = UpdatePlaybackHandoff.absolutePath(for: suppliedPath)
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else {
             NSLog("vidp: no such file: \(path)")
