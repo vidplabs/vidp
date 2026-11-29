@@ -12,13 +12,19 @@ on:
   pull_request:
     paths:
       - '.github/workflows/release.yml'
+      - 'Info.plist'
       - 'Package.swift'
       - 'Package.resolved'
       - 'scripts/build.sh'
+      - 'scripts/check-sparkle-release-bundle.sh'
       - 'scripts/component_sources.py'
       - 'scripts/mpv-pkg-config-path.sh'
       - 'scripts/read-keg-recipe.rb'
       - 'scripts/source-manifest.py'
+      - 'scripts/install-sparkle-release-tools.sh'
+      - 'scripts/test-sparkle-appcast.sh'
+      - 'scripts/update-tap.sh'
+      - 'scripts/verify-sparkle-appcast.swift'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -61,20 +67,100 @@ jobs:
           test -s "$RES/COMPONENT-SOURCES.md"
           unzip -tq "$RES/SOURCE-RECIPES.zip"
           codesign --verify --deep --strict vidp.app
+      - name: Check the real Sparkle bundle on release-bump PRs
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/v')
+        run: |
+          bash scripts/check-sparkle-release-bundle.sh vidp.app \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml"
+      - name: Exercise Sparkle signing and validation with a disposable key
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/sparkle-fixture"
+          bash scripts/install-sparkle-release-tools.sh "$WORK"
+          swiftc scripts/verify-sparkle-appcast.swift -o "$WORK/verify"
+          bash scripts/test-sparkle-appcast.sh vidp.app "$WORK/tools/bin/generate_appcast" "$WORK/verify"
+
+  release-readiness:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      checked_main: ${{ steps.check.outputs.checked_main }}
+      checked_retry: ${{ steps.check.outputs.checked_retry }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build and check the actual Sparkle bundle before any version bump
+        id: check
+        env:
+          EXACT: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # An existing tag is handled by prepare's exact-tag recovery checks.
+          # It must never be used to stand in for fresh-build readiness.
+          if [[ "$EXACT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+             git show-ref --verify --quiet "refs/tags/v$EXACT"; then
+            echo "Deferring to verified exact-tag recovery; no version bump is permitted."
+            exit 0
+          fi
+
+          # Retain the verifier from the workflow revision; a retry commit may
+          # predate the verifier itself. Only its actual app is built and checked.
+          CHECKER="$RUNNER_TEMP/check-sparkle-release-bundle.sh"
+          cp scripts/check-sparkle-release-bundle.sh "$CHECKER"
+          CHECKED=checked_main
+          if [[ "$EXACT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            BR="release/v$EXACT"
+            MERGED_PRS=$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=closed -f base=main -f "head=$GITHUB_REPOSITORY_OWNER:$BR" -f per_page=100 \
+              --jq '.[] | select(.merged_at != null) | .number')
+            if [ -n "$MERGED_PRS" ]; then
+              [[ "$MERGED_PRS" =~ ^[0-9]+$ ]] || {
+                echo "::error::Ambiguous original release bump."; exit 1; }
+              MERGE_SHA=$(gh pr view "$MERGED_PRS" --json state,mergeCommit \
+                --jq 'select(.state == "MERGED") | .mergeCommit.oid // empty')
+              [[ "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+                git merge-base --is-ancestor "$MERGE_SHA" HEAD || {
+                echo "::error::Original bump commit is not on main."; exit 1; }
+              git checkout --detach "$MERGE_SHA"
+              [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)" = "$EXACT" ] &&
+                [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)" = "$EXACT" ] || {
+                echo "::error::Original bump commit does not declare $EXACT."; exit 1; }
+              CHECKED=checked_retry
+            elif [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)" = "$EXACT" ] ||
+                 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)" = "$EXACT" ]; then
+              echo "::error::The version is already set, but no original release bump PR was found."
+              exit 1
+            fi
+          fi
+          unset GH_TOKEN
+          brew install mpv
+          ./scripts/build.sh
+          codesign --verify --deep --strict vidp.app
+          bash "$CHECKER" vidp.app \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml"
+          echo "$CHECKED=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   prepare:
-    if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
+    needs: release-readiness
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run
     # Build and bundle dependencies on the supported minimum OS so Homebrew
     # does not silently raise the release's minimum when macos-latest advances.
     runs-on: macos-26
     timeout-minutes: 60
     outputs:
       version: ${{ steps.resolve.outputs.version }}
-      sha: ${{ steps.build.outputs.sha }}
-      build_commit: ${{ steps.build.outputs.build_commit }}
-      archive: ${{ steps.build.outputs.archive }}
+      build_commit: ${{ steps.checkout.outputs.build_commit }}
       legacy_manifest: ${{ steps.resume.outputs.legacy_manifest }}
       legacy_source_index: ${{ steps.resume.outputs.legacy_source_index }}
+      legacy_updater: ${{ steps.resume.outputs.legacy_updater }}
     steps:
       - name: Create release App token
         id: app-token
@@ -90,30 +176,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           token: ${{ steps.app-token.outputs.token }}
-
-      # GITHUB_TOKEN cannot reach another repo, so the tap needs its own token.
-      # An expired or revoked token is still a non-empty string, so test it.
-      - name: Verify the tap token
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::error::Missing secret HOMEBREW_TAP_TOKEN"
-            exit 1
-          fi
-          # Read the value, not just the exit code: a token with read but not
-          # push prints false and still exits 0, which would fail mid-publish.
-          [ "$(gh api repos/vidplabs/homebrew-vidp --jq '.permissions.push')" = true ] \
-            || { echo "::error::HOMEBREW_TAP_TOKEN cannot push to the tap repo"; exit 1; }
-
-      # Unlike QuickTodo's SwiftPM build, build.sh links libmpv: the bundle is
-      # only self-contained because it copies the dylib closure out of the
-      # Cellar, so the runner needs mpv installed before it can build.
-      - name: Install build dependencies
-        run: |
-          set -euo pipefail
-          brew install mpv
 
       - name: Resolve version
         id: resolve
@@ -138,19 +200,17 @@ jobs:
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "Releasing v$V (current $CURRENT)"
 
-      - name: Bump version or resume tagged release
+      - name: Verify an existing tag or fresh-release readiness
         id: resume
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
           EXACT: ${{ inputs.version }}
+          CHECKED_MAIN: ${{ needs.release-readiness.outputs.checked_main }}
+          CHECKED_RETRY: ${{ needs.release-readiness.outputs.checked_retry }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          # The dispatch ref may be a tag; branch from main so the merge
-          # can't revert anything main gained since.
+          # Fresh releases may only bump the revision whose bundle was checked.
           git fetch origin main && git checkout -B main origin/main
 
           TAG="v$VERSION"
@@ -185,6 +245,15 @@ jobs:
             BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)
             [ "$SHORT" = "$VERSION" ] && [ "$BUILD" = "$VERSION" ] || {
               echo "::error::App version at $TAG does not match $VERSION."; exit 1; }
+            # Find the first main revision that introduced the Sparkle key,
+            # even if a later revision removed it. Exact tags already verified
+            # above may skip signing only if they predate that integration.
+            SPARKLE_FIRST=$(git log --first-parent --diff-merges=first-parent --reverse \
+              -S '<key>SUPublicEDKey</key>' --format=%H origin/main -- Info.plist | sed -n '1p')
+            if [ -z "$SPARKLE_FIRST" ] ||
+               git merge-base --is-ancestor "$TAG_SHA" "${SPARKLE_FIRST}^1"; then
+              echo "legacy_updater=true" >> "$GITHUB_OUTPUT"
+            fi
             if [ -z "$(git ls-files -- scripts/component_sources.py)" ]; then
               SOURCE_INDEX="release-sources/v$VERSION.tsv"
               [ -s "$SOURCE_INDEX" ] && git ls-files --error-unmatch "$SOURCE_INDEX" >/dev/null || {
@@ -195,26 +264,98 @@ jobs:
             if [ -z "$(git ls-files -- scripts/source-manifest.py)" ]; then
               echo "legacy_manifest=true" >> "$GITHUB_OUTPUT"
             fi
+            echo "use_existing_commit=true" >> "$GITHUB_OUTPUT"
             echo "Resuming unpublished $TAG from $TAG_SHA."
             exit 0
           fi
 
+          if [ -n "$CHECKED_RETRY" ]; then
+            [ "$EXACT" = "$VERSION" ] && [[ "$CHECKED_RETRY" =~ ^[0-9a-f]{40}$ ]] || {
+              echo "::error::Retry must use the exact version and readiness commit."; exit 1; }
+            if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+              git fetch --unshallow origin main
+            fi
+            git merge-base --is-ancestor "$CHECKED_RETRY" origin/main || {
+              echo "::error::The checked retry commit is no longer on main."; exit 1; }
+            git checkout --detach "$CHECKED_RETRY"
+            echo "use_existing_commit=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "$CHECKED_MAIN" ] || [ "$(git rev-parse HEAD)" != "$CHECKED_MAIN" ]; then
+            echo "::error::The current main revision did not pass Sparkle readiness. Restart the workflow from main."
+            exit 1
+          fi
+
+      # GITHUB_TOKEN cannot reach another repo, so the tap needs its own token.
+      # An expired or revoked token is still a non-empty string, so test it.
+      # Recovery has no version bump to protect; check credentials later
+      # only if its published release actually needs a tap change.
+      - name: Verify the tap token
+        if: steps.resume.outputs.use_existing_commit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Missing secret HOMEBREW_TAP_TOKEN"
+            exit 1
+          fi
+          # Read the value, not just the exit code: a token with read but not
+          # push prints false and still exits 0, which would fail mid-publish.
+          [ "$(gh api repos/vidplabs/homebrew-vidp --jq '.permissions.push')" = true ] \
+            || { echo "::error::HOMEBREW_TAP_TOKEN cannot push to the tap repo"; exit 1; }
+
+      - name: Bump the version for a fresh release
+        if: steps.resume.outputs.use_existing_commit != 'true'
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Use the exact merge commit after the version bump lands.
+          pin_bump_commit() {
+            local MERGE_SHA
+            MERGE_SHA=$(gh pr view "$1" --json state,mergeCommit \
+              --jq 'select(.state == "MERGED") | .mergeCommit.oid // empty')
+            [[ "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+              echo "::error::Release PR has no verified merge commit."; exit 1; }
+            if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+              git fetch --unshallow origin main
+            else
+              git fetch origin main
+            fi
+            git merge-base --is-ancestor "$MERGE_SHA" origin/main || {
+              echo "::error::Release PR merge commit is not on main."; exit 1; }
+            git checkout --detach "$MERGE_SHA"
+            [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)" = "$VERSION" ] && \
+              [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)" = "$VERSION" ] || {
+              echo "::error::Release PR merge commit does not declare $VERSION."; exit 1; }
+          }
+
+          BR="release/v$VERSION"
+          MERGED_PRS=$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=closed -f base=main -f "head=$GITHUB_REPOSITORY_OWNER:$BR" -f per_page=100 \
+            --jq '.[] | select(.merged_at != null) | .number')
+          [ -z "$MERGED_PRS" ] || {
+            echo "::error::A previous bump exists. Retry using the exact version."; exit 1; }
+
+          if [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)" = "$VERSION" ] ||
+             [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)" = "$VERSION" ]; then
+            echo "::error::The version is already set, but no original release bump PR was found."
+            exit 1
+          fi
+
           # Regenerated in the same commit as Info.plist, so the icon in the
-          # bundle always matches the sources it was built from. It is
-          # byte-identical across versions, so a no-op bump stages nothing.
+          # bundle always matches the sources it was built from.
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" Info.plist
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" Info.plist
           ./scripts/make-icns.sh
           git add Info.plist resources/vidp.icns
 
-          # The bump may have merged in an earlier attempt that failed before
-          # publishing (for example, a stale component source index).
-          if git diff --quiet --cached; then
-            echo "Version $VERSION and icon already match; continuing to build."
-            exit 0
-          fi
-
-          BR="release/v$VERSION"
           git checkout -b "$BR"
           git commit -m "Bump version to $VERSION"
           # Clear any branch a failed run left behind: the new commit has a
@@ -254,15 +395,43 @@ jobs:
             gh api --method DELETE "repos/vidplabs/vidp/git/refs/heads/$BR" || true
           fi
 
-          git fetch origin main
-          git checkout -B main origin/main
+          pin_bump_commit "$PR_URL"
+
+      - name: Record the exact source commit
+        id: checkout
+        run: echo "build_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.build.outputs.sha }}
+      archive: ${{ steps.build.outputs.archive }}
+      sparkle: ${{ steps.build.outputs.sparkle }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.build_commit }}
+          persist-credentials: false
+      # Unlike QuickTodo's SwiftPM build, build.sh links libmpv: the bundle is
+      # only self-contained because it copies the dylib closure out of the
+      # Cellar, so the runner needs mpv installed before it can build.
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          brew install mpv
 
       - name: Build and verify release assets
         id: build
         env:
-          VERSION: ${{ steps.resolve.outputs.version }}
-          LEGACY_MANIFEST: ${{ steps.resume.outputs.legacy_manifest }}
-          LEGACY_SOURCE_INDEX: ${{ steps.resume.outputs.legacy_source_index }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_SHA: ${{ needs.prepare.outputs.build_commit }}
+          LEGACY_MANIFEST: ${{ needs.prepare.outputs.legacy_manifest }}
+          LEGACY_SOURCE_INDEX: ${{ needs.prepare.outputs.legacy_source_index }}
+          LEGACY_UPDATER: ${{ needs.prepare.outputs.legacy_updater }}
         run: |
           set -euo pipefail
           BUNDLE=vidp.app
@@ -270,7 +439,7 @@ jobs:
           CHECKSUM="$ARCHIVE.sha256"
           SOURCE_NOTES="$BUNDLE/Contents/Resources/COMPONENT-SOURCES.md"
           TAG="v$VERSION"
-          BUILD_SHA=$(git rev-parse HEAD)
+          [ "$(git rev-parse HEAD)" = "$BUILD_SHA" ]
           git diff --exit-code HEAD --
           VIDP_APP_BUNDLE="$BUNDLE" VIDP_RELEASE_TAG="$TAG" \
             VIDP_RELEASE_REPO_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
@@ -305,26 +474,124 @@ jobs:
           # Use the asset basename in the checksum for GitHub and Homebrew.
           (cd "$ASSETS" && shasum -a 256 "$ARCHIVE" > "$CHECKSUM")
           echo "sha=$(awk '{print $1}' "$ASSETS/$CHECKSUM")" >> "$GITHUB_OUTPUT"
-          echo "build_commit=$BUILD_SHA" >> "$GITHUB_OUTPUT"
+          codesign --verify --deep --strict "$BUNDLE"
+          PLIST="$BUNDLE/Contents/Info.plist"
+          SPARKLE=false
+          if /usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$PLIST" >/dev/null 2>&1 ||
+             /usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$PLIST" >/dev/null 2>&1 ||
+             [ -d "$BUNDLE/Contents/Frameworks/Sparkle.framework" ]; then
+            if [ "$LEGACY_UPDATER" = true ]; then
+              echo "::error::Unexpected Sparkle configuration in a verified pre-Sparkle tag."
+              exit 1
+            fi
+            [ "$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$PLIST")" = \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml" ]
+            [ -n "$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$PLIST")" ]
+            [ -d "$BUNDLE/Contents/Frameworks/Sparkle.framework" ]
+            SPARKLE=true
+          elif [ "$LEGACY_UPDATER" != true ]; then
+            echo "::error::Sparkle configuration and framework are required for a new release."
+            exit 1
+          fi
+          echo "sparkle=$SPARKLE" >> "$GITHUB_OUTPUT"
           echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
 
       - name: Retain verified release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: vidp-release-v${{ steps.resolve.outputs.version }}
+          name: vidp-release-v${{ needs.prepare.outputs.version }}
           path: ${{ runner.temp }}/vidp-release/
           if-no-files-found: error
           compression-level: 0
           overwrite: true
 
+  sign-appcast:
+    # New releases must sign the verified ZIP before a tag or release is written.
+    # A historical tag with the legacy updater has no Sparkle configuration.
+    needs: [prepare, build]
+    if: needs.build.outputs.sparkle == 'true'
+    environment: release
+    runs-on: macos-26
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vidp-release-v${{ needs.prepare.outputs.version }}
+          path: ${{ runner.temp }}/vidp-release/
+
+      - name: Prepare pinned Sparkle tools and the verified archive
+        env:
+          ARCHIVE: ${{ needs.build.outputs.archive }}
+          EXPECTED_SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/sparkle-sign"
+          mkdir -p "$WORK/input"
+          [ "$ARCHIVE" = vidp.app.zip ]
+          ZIP="$RUNNER_TEMP/vidp-release/$ARCHIVE"
+          [ "$(shasum -a 256 "$ZIP" | awk '{print $1}')" = "$EXPECTED_SHA" ]
+          cp "$ZIP" "$WORK/input/$ARCHIVE"
+          unzip -p "$ZIP" 'vidp.app/Contents/Info.plist' > "$WORK/Info.plist"
+          bash scripts/install-sparkle-release-tools.sh "$WORK"
+          swiftc scripts/verify-sparkle-appcast.swift -o "$WORK/verify"
+
+      - name: Sign the verified archive with the protected key
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SPARKLE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/sparkle-sign"
+          [ -n "$SPARKLE_KEY" ] || { echo "::error::Missing protected Sparkle signing key."; exit 1; }
+          PREFIX="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/v$VERSION/"
+          if ! printf '%s\n' "$SPARKLE_KEY" | env -u SPARKLE_KEY "$WORK/tools/bin/generate_appcast" \
+              --ed-key-file - --maximum-deltas 0 --download-url-prefix "$PREFIX" "$WORK/input" >/dev/null 2>&1; then
+            echo "::error::Sparkle could not generate the appcast."
+            exit 1
+          fi
+
+      - name: Verify the appcast and its archive signature
+        id: verify
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/sparkle-sign"
+          ROOT="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases"
+          "$WORK/verify" "$WORK/input/appcast.xml" "$WORK/input/vidp.app.zip" \
+            "$ROOT/download/v$VERSION/vidp.app.zip" "$VERSION" "$WORK/Info.plist" \
+            "$ROOT/latest/download/appcast.xml"
+          echo "sha=$(shasum -a 256 "$WORK/input/appcast.xml" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vidp-appcast-v${{ needs.prepare.outputs.version }}
+          path: ${{ runner.temp }}/sparkle-sign/input/appcast.xml
+          if-no-files-found: error
+          overwrite: true
+
   publish:
-    # Re-run failed jobs can reuse a successful prepare job's exact bytes.
-    needs: prepare
+    # Re-run failed jobs can reuse a successful build job's exact bytes.
+    needs: [prepare, build, sign-appcast]
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success' &&
+        ((needs.build.outputs.sparkle == 'true' && needs.sign-appcast.result == 'success') ||
+         (needs.prepare.outputs.legacy_updater == 'true' && needs.build.outputs.sparkle == 'false' &&
+          needs.sign-appcast.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
       version: ${{ needs.prepare.outputs.version }}
-      sha: ${{ needs.prepare.outputs.sha }}
+      sha: ${{ needs.build.outputs.sha }}
+      update_tap: ${{ steps.publish.outputs.update_tap }}
     steps:
       - name: Create release App token
         id: app-token
@@ -347,14 +614,24 @@ jobs:
           name: vidp-release-v${{ needs.prepare.outputs.version }}
           path: ${{ runner.temp }}/vidp-release/
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.build.outputs.sparkle == 'true'
+        with:
+          name: vidp-appcast-v${{ needs.prepare.outputs.version }}
+          path: ${{ runner.temp }}/vidp-appcast/
+
       - name: Publish verified assets
+        id: publish
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           BUILD_SHA: ${{ needs.prepare.outputs.build_commit }}
-          ARCHIVE: ${{ needs.prepare.outputs.archive }}
-          EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
+          ARCHIVE: ${{ needs.build.outputs.archive }}
+          EXPECTED_SHA: ${{ needs.build.outputs.sha }}
           LEGACY_MANIFEST: ${{ needs.prepare.outputs.legacy_manifest }}
           LEGACY_SOURCE_INDEX: ${{ needs.prepare.outputs.legacy_source_index }}
+          LEGACY_UPDATER: ${{ needs.prepare.outputs.legacy_updater }}
+          SPARKLE: ${{ needs.build.outputs.sparkle }}
+          APPCAST_SHA: ${{ needs.sign-appcast.outputs.sha }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
@@ -371,6 +648,38 @@ jobs:
               echo "::error::Retained release assets failed checksum verification."; exit 1; }
 
           RELEASE_ASSETS=("$ASSETS/$ARCHIVE" "$ASSETS/$ARCHIVE.sha256")
+          RELEASE_FLAGS=()
+          UPDATE_TAP=false
+          if [ "$SPARKLE" = true ]; then
+            APPCAST="$RUNNER_TEMP/vidp-appcast/appcast.xml"
+            [ -s "$APPCAST" ] && [ "$(shasum -a 256 "$APPCAST" | awk '{print $1}')" = "$APPCAST_SHA" ] || {
+              echo "::error::Verified Sparkle appcast is missing or does not match."; exit 1; }
+            RELEASE_ASSETS+=("$APPCAST")
+            # Recovery may publish an older version after a newer one is live.
+            # Compare numeric versions, not tag strings or publication dates.
+            UPDATE_TAP=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+              python3 -c '
+          import re, sys
+          def version(tag):
+              if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+                  sys.exit("Cannot compare a published stable version")
+              return tuple(map(int, tag[1:].split(".")))
+          candidate = version(sys.argv[1])
+          published = [version(tag) for tag in sys.stdin.read().splitlines()]
+          print("true" if all(candidate > prior for prior in published) else "false")
+          ' "$TAG")
+            if [ "$UPDATE_TAP" = false ]; then
+              echo "Publishing a backfill without changing Latest or Homebrew."
+              RELEASE_FLAGS+=(--latest=false)
+            fi
+          elif [ "$SPARKLE" != false ] || [ "$LEGACY_UPDATER" != true ]; then
+            echo "::error::Missing signed appcast outside verified historical-tag recovery."
+            exit 1
+          else
+            # Latest must keep serving an appcast to installed Sparkle clients.
+            RELEASE_FLAGS+=(--latest=false)
+          fi
           MANIFEST_ENTRY="${ARCHIVE%.zip}/Contents/Resources/SOURCES.txt"
           if [ -s "$ASSETS/SOURCES.txt" ]; then
             unzip -p "$ASSETS/$ARCHIVE" "$MANIFEST_ENTRY" | cmp -s - "$ASSETS/SOURCES.txt" || {
@@ -442,7 +751,9 @@ jobs:
           } >> "$RELEASE_NOTES"
           gh release create "$TAG" --title "$TAG" --verify-tag \
             --notes-file "$RELEASE_NOTES" \
+            "${RELEASE_FLAGS[@]}" \
             "${RELEASE_ASSETS[@]}"
+          echo "update_tap=$UPDATE_TAP" >> "$GITHUB_OUTPUT"
 
   tap:
     needs: publish
@@ -454,18 +765,104 @@ jobs:
           repository: vidplabs/homebrew-vidp
           ref: main
           path: vidplabs/homebrew-vidp
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          persist-credentials: false
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: app
           persist-credentials: false
 
-      - name: Point the tap at the new release
+      - name: Confirm GitHub Latest and Homebrew version ordering
+        id: tap-version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.publish.outputs.version }}
+          SHA: ${{ needs.publish.outputs.sha }}
+          PROMOTION_ALLOWED: ${{ needs.publish.outputs.update_tap }}
+        run: |
+          set -euo pipefail
+          DECISION=advance
+          CASK=vidplabs/homebrew-vidp/Casks/vidp.rb
+          if [ -f "$CASK" ]; then
+            CURRENT=$(awk -F '"' '$1 ~ /^[[:space:]]*version[[:space:]]*$/ { print $2 }' "$CASK")
+            CURRENT_SHA=$(awk -F '"' '$1 ~ /^[[:space:]]*sha256[[:space:]]*$/ { print $2 }' "$CASK")
+            DECISION=$(python3 - "$VERSION" "$CURRENT" "$SHA" "$CURRENT_SHA" <<'PY'
+          import re, sys
+          def version(text):
+              if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", text):
+                  sys.exit("Cannot compare the current Homebrew cask version")
+              return tuple(map(int, text.split(".")))
+          candidate, current = map(version, sys.argv[1:3])
+          candidate_sha, current_sha = sys.argv[3:]
+          if candidate == current:
+              if not all(re.fullmatch(r"[0-9a-fA-F]{64}", digest) for digest in (candidate_sha, current_sha)):
+                  sys.exit("Cannot compare the Homebrew and release checksums")
+              print("refresh" if candidate_sha.lower() != current_sha.lower() else "skip")
+          else:
+              print("advance" if candidate > current else "skip")
+          PY
+            )
+            if [ "$DECISION" = skip ]; then
+              echo "Skipping Homebrew: the cask is newer or already matches."
+              exit 0
+            fi
+            if [ "$DECISION" = refresh ]; then
+              echo "Refreshing the checksum for the recovered Homebrew version $VERSION."
+            fi
+          fi
+          if [ "$DECISION" = advance ]; then
+            if [ "$PROMOTION_ALLOWED" != true ]; then
+              echo "Skipping Homebrew: a backfill cannot advance the cask."
+              exit 0
+            fi
+            LIVE=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+            if [ "$LIVE" != "v$VERSION" ]; then
+              echo "Skipping Homebrew: GitHub Latest is $LIVE."
+              exit 0
+            fi
+          fi
+          echo "decision=$DECISION" >> "$GITHUB_OUTPUT"
+          echo "tap_base=$(git -C vidplabs/homebrew-vidp rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Authorize the requested tap change
+        id: authorize
+        if: steps.tap-version.outputs.decision != ''
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          DECISION: ${{ steps.tap-version.outputs.decision }}
+        run: |
+          set -euo pipefail
+          if [ -n "$GH_TOKEN" ] &&
+             [ "$(gh api repos/vidplabs/homebrew-vidp --jq '.permissions.push')" = true ]; then
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+          elif [ "$DECISION" = refresh ]; then
+            echo "::error::Release published, but the Homebrew checksum is stale and tap write access is unavailable. Restore tap write access and rerun the failed tap job only."
+            exit 1
+          else
+            echo "::error::Release published, but Homebrew cannot advance without tap write access."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.authorize.outputs.allowed == 'true'
+        with:
+          repository: vidplabs/homebrew-vidp
+          ref: ${{ steps.tap-version.outputs.tap_base }}
+          path: vidplabs/homebrew-vidp
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+      - name: Apply the approved Homebrew change
+        if: steps.authorize.outputs.allowed == 'true'
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           VERSION: ${{ needs.publish.outputs.version }}
           SHA: ${{ needs.publish.outputs.sha }}
+          DECISION: ${{ steps.tap-version.outputs.decision }}
         run: |
           set -euo pipefail
-          TAP_DIR=vidplabs/homebrew-vidp ./app/scripts/update-tap.sh "$VERSION" "$SHA"
+          export TAP_DIR=vidplabs/homebrew-vidp
+          if [ "$DECISION" = refresh ]; then
+            ./app/scripts/update-tap.sh "$VERSION" "$SHA" --checksum-only
+          else
+            ./app/scripts/update-tap.sh "$VERSION" "$SHA"
+          fi

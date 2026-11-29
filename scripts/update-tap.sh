@@ -6,6 +6,7 @@
 # Usage:
 #   scripts/update-tap.sh <version> <sha256>
 #   scripts/update-tap.sh <version> <sha256> --dry-run
+#   scripts/update-tap.sh <version> <sha256> --checksum-only
 #
 # --dry-run prints the cask to stdout and touches no git, so the generated
 # file can be diffed against the live one.
@@ -80,19 +81,55 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The migration must land in the same commit as the Formula deletion, or
-# `brew upgrade` errors with "No available formula". Needs Homebrew >= 5.0.6.
-# Both already happened in 0.13.0, so this is a no-op on every release after.
-rm -rf "$TAP_DIR/Formula"
-printf '{\n  "vidp": "vidp"\n}\n' > "$TAP_DIR/tap_migrations.json"
-mkdir -p "$TAP_DIR/Casks"
-printf '%s\n' "$CASK" > "$TAP_DIR/Casks/vidp.rb"
+if [ "$MODE" = --checksum-only ]; then
+    UPDATED=$(python3 - "$TAP_DIR/Casks/vidp.rb" "$VERSION" "$SHA256" "$REPO" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+path, version, checksum, repo = sys.argv[1:]
+path = Path(path)
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or not re.fullmatch(r"[a-fA-F0-9]{64}", checksum):
+    sys.exit("Invalid recovery version or checksum")
+text = path.read_text()
+versions = re.findall(r'^\s*version "([^"]+)"\s*$', text, re.MULTILINE)
+urls = re.findall(r'^\s*url "([^"]+)"\s*$', text, re.MULTILINE)
+root = f"https://github.com/{repo}/releases/download/"
+allowed_urls = {root + 'v#{version}/vidp.app.zip', root + f'v{version}/vidp.app.zip'}
+if versions != [version] or len(urls) != 1 or urls[0] not in allowed_urls:
+    sys.exit("The cask does not point at the recovered release; refusing to change it")
+pattern = r'(?m)^([ \t]*sha256 ")[0-9a-fA-F]{64}("[ \t]*)$'
+matches = list(re.finditer(pattern, text))
+if len(matches) != 1:
+    sys.exit("Cannot identify a single cask checksum")
+replacement = re.sub(pattern, lambda match: match[1] + checksum.lower() + match[2], text)
+if replacement == text:
+    print("false")
+else:
+    path.write_text(replacement)
+    print("true")
+PY
+    )
+    [ "$UPDATED" = true ] || { echo "Tap checksum already matches."; exit 0; }
+else
+    # The migration must land in the same commit as the Formula deletion, or
+    # `brew upgrade` errors with "No available formula". Needs Homebrew >= 5.0.6.
+    # Both already happened in 0.13.0, so this is a no-op on every release after.
+    rm -rf "$TAP_DIR/Formula"
+    printf '{\n  "vidp": "vidp"\n}\n' > "$TAP_DIR/tap_migrations.json"
+    mkdir -p "$TAP_DIR/Casks"
+    printf '%s\n' "$CASK" > "$TAP_DIR/Casks/vidp.rb"
+fi
 
 (
     cd "$TAP_DIR"
     BR="vidp-v$VERSION"
     git checkout -b "$BR"
-    git add -A
+    if [ "$MODE" = --checksum-only ]; then
+        git add -- Casks/vidp.rb
+    else
+        git add -A
+    fi
     git commit -m "vidp $VERSION"
     # Clear any branch a failed run left behind: a re-run for the same version
     # has a different commit, so a plain push would be rejected as
