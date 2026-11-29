@@ -19,6 +19,7 @@ on:
       - 'scripts/component_sources.py'
       - 'scripts/mpv-pkg-config-path.sh'
       - 'scripts/promote-release.sh'
+      - 'scripts/release-version.sh'
       - 'scripts/test-promote-release.py'
       - 'scripts/read-keg-recipe.rb'
       - 'scripts/source-manifest.py'
@@ -117,9 +118,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          source scripts/release-version.sh
+          if [ -n "$EXACT" ] && ! valid_release_version "$EXACT"; then
+            echo "::error::Use MAJOR.MINOR.PATCH without leading zeroes."
+            exit 1
+          fi
           # An existing tag is handled by prepare's exact-tag recovery checks.
           # It must never be used to stand in for fresh-build readiness.
-          if [[ "$EXACT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+          if [ -n "$EXACT" ] &&
              git show-ref --verify --quiet "refs/tags/v$EXACT"; then
             echo "Deferring to verified exact-tag recovery; no version bump is permitted."
             exit 0
@@ -130,7 +136,7 @@ jobs:
           CHECKER="$RUNNER_TEMP/check-sparkle-release-bundle.sh"
           cp scripts/check-sparkle-release-bundle.sh "$CHECKER"
           CHECKED=checked_main
-          if [[ "$EXACT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [ -n "$EXACT" ]; then
             BR="release/v$EXACT"
             MERGED_PRS=$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/pulls" \
               -f state=closed -f base=main -f "head=$GITHUB_REPOSITORY_OWNER:$BR" -f per_page=100 \
@@ -198,7 +204,10 @@ jobs:
           EXACT: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          source scripts/release-version.sh
           CURRENT=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist)
+          valid_release_version "$CURRENT" || {
+            echo "::error::The current bundle version is not canonical MAJOR.MINOR.PATCH."; exit 1; }
           IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
           if [ -n "$EXACT" ]; then
             V="$EXACT"
@@ -209,8 +218,8 @@ jobs:
               *)     V="$MAJOR.$MINOR.$((PATCH + 1))" ;;
             esac
           fi
-          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-            echo "::error::'$V' is not a MAJOR.MINOR.PATCH version"; exit 1; }
+          valid_release_version "$V" || {
+            echo "::error::Use MAJOR.MINOR.PATCH without leading zeroes."; exit 1; }
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "Releasing v$V (current $CURRENT)"
 

@@ -168,8 +168,8 @@ makes that same release Latest, then updates Homebrew. It does not build,
 sign, bump, or tag again. An unsigned historical recovery can be staged
 for direct download, but cannot become Latest.
 
-If GitHub Latest advanced but Homebrew did not, check for an open tap PR
-first. If none exists, retry `promote` with the same version and digest.
+If promotion was interrupted, retry `promote` with the same version and
+digest. If GitHub Latest already advanced, check for an open tap PR first.
 If staging interrupted an upload and left a draft, inspect the draft
 before attempting recovery; promotion never accepts an incomplete draft.
 

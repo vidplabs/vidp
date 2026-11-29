@@ -11,8 +11,10 @@ fail() {
     exit 1
 }
 
-[[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
-    fail "Use an exact MAJOR.MINOR.PATCH version for promotion."
+# shellcheck source=scripts/release-version.sh
+source "$(dirname "${BASH_SOURCE[0]}")/release-version.sh"
+valid_release_version "$VERSION" ||
+    fail "Use an exact MAJOR.MINOR.PATCH version without leading zeroes."
 [[ "$TESTED_SHA" =~ ^[0-9a-f]{64}$ ]] ||
     fail "Enter the SHA-256 of the ZIP used in the smoke test."
 
@@ -34,7 +36,7 @@ tag_commit() {
     '
 }
 snapshot() {
-    jq -ce '{id, tag_name, body, assets: [.assets[] |
+    jq -ce '{id, tag_name, assets: [.assets[] |
         {id, name, size, state, digest}] | sort_by(.name)}'
 }
 
@@ -42,10 +44,18 @@ RELEASE=$(release)
 jq -e --arg tag "$TAG" '.draft == false and .tag_name == $tag' <<< "$RELEASE" >/dev/null ||
     fail "The exact tag must have a published prerelease, not a draft."
 PRERELEASE=$(jq -er '.prerelease | tostring' <<< "$RELEASE")
-if [ "$PRERELEASE" = false ] && [ "$(latest)" != "$TAG" ]; then
-    fail "Only a prerelease or a retry of the current Latest can be promoted."
-fi
 SNAPSHOT=$(snapshot <<< "$RELEASE")
+EXPECTED_BODY=$(jq -c '.body' <<< "$RELEASE")
+# The receipt is written in the same PATCH that clears prerelease. A stable
+# non-Latest release must carry the receipt for this exact tested archive.
+RECEIPT="<!-- vidp-promoted-zip-sha256: $TESTED_SHA -->"
+RECORDED_PROMOTION=$(jq -r '.body' <<< "$RELEASE" |
+    sed -nE '/^<!-- vidp-promoted-zip-sha256: [0-9a-f]{64} -->$/p')
+if [ "$PRERELEASE" = true ]; then
+    [ -z "$RECORDED_PROMOTION" ] || fail "The prerelease already has a promotion receipt."
+elif [ "$RECORDED_PROMOTION" != "$RECEIPT" ]; then
+    fail "This stable release has no matching promotion receipt."
+fi
 BUILD_SHA=$(tag_commit)
 RECORDED_SHA=$(jq -r '.body' <<< "$RELEASE" |
     sed -nE 's/^<!-- vidp-build-commit: ([0-9a-f]{40}) -->$/\1/p')
@@ -124,13 +134,18 @@ fi
 
 BEFORE=$(release)
 [ "$(snapshot <<< "$BEFORE")" = "$SNAPSHOT" ] &&
+    [ "$(jq -c '.body' <<< "$BEFORE")" = "$EXPECTED_BODY" ] &&
     [ "$(jq -r '.prerelease' <<< "$BEFORE")" = "$PRERELEASE" ] &&
     [ "$(jq -r '.draft' <<< "$BEFORE")" = false ] &&
     [ "$(tag_commit)" = "$BUILD_SHA" ] || fail "The staged release changed during verification."
-if [ "$PRERELEASE" = true ]; then
+if [ "$PRERELEASE" = true ] || [ "$(latest)" != "$TAG" ]; then
+    if [ "$PRERELEASE" = true ]; then
+        EXPECTED_BODY=$(jq -c --arg receipt "$RECEIPT" '.body + "\n\n" + $receipt' <<< "$BEFORE")
+    fi
     # Edit the verified release ID, not whatever now happens to use its tag.
     ID=$(jq -er '.id | numbers' <<< "$BEFORE")
-    gh api --method PATCH "$API/$ID" -F prerelease=false -f make_latest=true >/dev/null
+    jq -n --argjson body "$EXPECTED_BODY" '{prerelease: false, make_latest: "true", body: $body}' |
+        gh api --method PATCH "$API/$ID" --input - >/dev/null
 fi
 
 # GitHub can take a moment to reflect the new Latest. Keep Homebrew untouched
@@ -142,6 +157,7 @@ for attempt in 1 2 3 4 5; do
 done
 AFTER=$(release)
 [ "$(snapshot <<< "$AFTER")" = "$SNAPSHOT" ] &&
+    [ "$(jq -c '.body' <<< "$AFTER")" = "$EXPECTED_BODY" ] &&
     [ "$(jq -r '.prerelease' <<< "$AFTER")" = false ] &&
     [ "$(jq -r '.draft' <<< "$AFTER")" = false ] &&
     [ "$(tag_commit)" = "$BUILD_SHA" ] || fail "Latest does not match the tested release."

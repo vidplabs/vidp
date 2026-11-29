@@ -54,9 +54,12 @@ elif args[:3] == ["release", "download", "v1.10.0"]:
     if state.get("replace"):
         state["release"]["assets"][0]["id"] += 100
         state_file.write_text(json.dumps(state))
-elif args == ["api", "--method", "PATCH", "repos/vidplabs/vidp/releases/42",
-              "-F", "prerelease=false", "-f", "make_latest=true"]:
-    state["release"]["prerelease"] = False
+elif args == ["api", "--method", "PATCH", "repos/vidplabs/vidp/releases/42", "--input", "-"]:
+    update = json.load(sys.stdin)
+    assert update["prerelease"] is False and update["make_latest"] == "true"
+    state["release"].update(prerelease=False, body=update["body"])
+    if state["release"]["tag_name"] not in state["stable"]:
+        state["stable"].append(state["release"]["tag_name"])
     if not state.get("hold_latest"):
         state["latest"] = state["release"]["tag_name"]
     state_file.write_text(json.dumps(state))
@@ -93,6 +96,7 @@ grep -q fixture-signed "$1"
         # archive tests in test-sparkle-appcast.sh.
         self.promotion = root / SCRIPT.name
         self.promotion.write_text(SCRIPT.read_text().replace("/usr/libexec/PlistBuddy", "fixture-plist"))
+        shutil.copy(SCRIPT.with_name("release-version.sh"), root)
         self.stub("fixture-plist", "#!/bin/bash\nprintf '%s\\n' fixture-public-key\n")
 
         assets = root / "assets"
@@ -160,6 +164,19 @@ grep -q fixture-signed "$1"
     def test_mismatching_smoke_checksum(self):
         self.assert_blocked(self.promote(TESTED_SHA="b" * 64), "tested checksum")
 
+    def test_canonical_version_validation(self):
+        validator = SCRIPT.with_name("release-version.sh")
+        for value in ("0.0.0", "1.10.3", "10.0.12"):
+            result = subprocess.run(["bash", "-c", 'source "$1"; valid_release_version "$2"',
+                                     "_", str(validator), value])
+            self.assertEqual(result.returncode, 0, value)
+        for value in ("1.02.3", "01.2.3", "1.2.03", "v1.2.3", "1.2", ""):
+            result = subprocess.run(["bash", "-c", 'source "$1"; valid_release_version "$2"',
+                                     "_", str(validator), value])
+            self.assertNotEqual(result.returncode, 0, value)
+        self.assert_blocked(self.promote(VERSION="1.02.3"), "without leading zeroes")
+        self.assertEqual(self.log.read_text(), "")
+
     def test_missing_appcast_cannot_promote_legacy(self):
         (self.root / "assets" / "appcast.xml").unlink()
         self.assert_blocked(self.promote(), "Missing staged asset: appcast.xml")
@@ -189,24 +206,40 @@ grep -q fixture-signed "$1"
 
     def test_stable_backfill_cannot_replace_latest(self):
         self.state["release"]["prerelease"] = False
-        self.assert_blocked(self.promote(), "retry of the current Latest")
+        self.assert_blocked(self.promote(), "no matching promotion receipt")
 
     def test_tap_retry_never_republishes(self):
         self.state["release"]["prerelease"] = False
         self.state["latest"] = TAG
         self.state["stable"].append(TAG)
+        self.state["release"]["body"] += f"\n\n<!-- vidp-promoted-zip-sha256: {self.digest} -->"
         self.set_tap(TAG[1:], "b" * 64)
         result = self.promote()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("PATCH", self.log.read_text())
         self.assertIn("tap=refresh", self.output.read_text())
 
-    def test_latest_not_updated_keeps_tap_untouched(self):
+    def test_latest_not_updated_can_retry_without_rebuilding(self):
         self.state["hold_latest"] = True
         result = self.promote()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("GitHub Latest did not advance", result.stderr)
         self.assertFalse(self.output.exists())
+        self.state = json.loads((self.root / "state.json").read_text())
+        self.assertFalse(self.state["release"]["prerelease"])
+        self.assertEqual(self.state["latest"], "v1.9.0")
+        self.assertIn(self.digest, self.state["release"]["body"])
+        self.state["hold_latest"] = False
+        result = self.promote()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("tap=advance", self.output.read_text())
+        self.assertEqual(self.log.read_text().count("PATCH"), 2)
+
+    def test_receipt_does_not_bypass_version_ordering(self):
+        self.state["release"]["prerelease"] = False
+        self.state["release"]["body"] += f"\n\n<!-- vidp-promoted-zip-sha256: {self.digest} -->"
+        self.state["stable"] += [TAG, "v1.11.0"]
+        self.assert_blocked(self.promote(), "newer stable")
 
 
 if __name__ == "__main__":
