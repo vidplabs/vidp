@@ -126,8 +126,16 @@ done
 # exact corresponding source for a release.
 if [ -n "${VIDP_RELEASE_TAG:-}" ] || [ "${VIDP_WRITE_SOURCE_MANIFEST:-0}" = 1 ]; then
     # CI and releases share the same closed-world inventory: no guessed versions.
-    python3 scripts/source-manifest.py "$BUNDLED_DYLIBS" \
-        "$APP/Contents/Resources/licenses/VERSIONS.txt" > "$APP/Contents/Resources/SOURCES.txt"
+    SOURCE_ARGS=()
+    if [ -n "${VIDP_RELEASE_TAG:-}${VIDP_RELEASE_REPO_URL:-}" ]; then
+        : "${VIDP_RELEASE_TAG:?missing release tag}" "${VIDP_RELEASE_REPO_URL:?missing release repository URL}"
+        [[ "$VIDP_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$VIDP_RELEASE_REPO_URL" =~ ^https://[A-Za-z0-9./_-]+$ ]] || {
+            echo "error: invalid release tag or repository URL" >&2; exit 1; }
+        SOURCE_ARGS+=(--release-resources "$APP/Contents/Resources")
+    fi
+    VIDP_BUILD_SHA="$(git rev-parse HEAD)" python3 scripts/source-manifest.py "$BUNDLED_DYLIBS" \
+        "$APP/Contents/Resources/licenses/VERSIONS.txt" ${SOURCE_ARGS[@]+"${SOURCE_ARGS[@]}"} \
+        > "$APP/Contents/Resources/SOURCES.txt"
 else
     brew list --versions > "$PKGS.versions" 2>/dev/null || true
     {
@@ -167,26 +175,11 @@ fi
 
 # Add release-specific source directions to both notices before signing.
 # Local builds without release metadata keep the tracked notices unchanged.
-if [ -n "${VIDP_RELEASE_TAG:-}${VIDP_RELEASE_REPO_URL:-}" ]; then
-    : "${VIDP_RELEASE_TAG:?missing release tag}" "${VIDP_RELEASE_REPO_URL:?missing release repository URL}"
-    [[ "$VIDP_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$VIDP_RELEASE_REPO_URL" =~ ^https://[A-Za-z0-9./_-]+$ ]] || {
-        echo "error: invalid release tag or repository URL" >&2; exit 1; }
-    SOURCE_INDEX="release-sources/$VIDP_RELEASE_TAG.tsv"
-    COMPONENTS="$APP/Contents/Resources/licenses/VERSIONS.txt"
+if [ -n "${VIDP_RELEASE_TAG:-}" ]; then
     SOURCE_NOTES="$APP/Contents/Resources/COMPONENT-SOURCES.md"
     BUILD_SHA=$(git rev-parse HEAD)
-
-    # Match each bundled package and exact keg version, in both directions.
-    {
-        printf '## Corresponding source\n\n'
-        printf -- '- App source and build scripts: <%s/tree/%s>\n' "$VIDP_RELEASE_REPO_URL" "$BUILD_SHA"
-        printf -- '- Release page: <%s/releases/tag/%s>\n\n' "$VIDP_RELEASE_REPO_URL" "$VIDP_RELEASE_TAG"
-        printf 'Bundled component sources (including applicable build patches):\n\n'
-        /usr/bin/awk -f scripts/validate-release-sources.awk "$COMPONENTS" "$SOURCE_INDEX"
-    } > "$SOURCE_NOTES" || {
-        echo "error: $SOURCE_INDEX must cover each bundled package and exact version once, with an HTTPS source URL" >&2
-        exit 1
-    }
+    [ -s "$SOURCE_NOTES" ] && [ -s "$APP/Contents/Resources/SOURCE-RECIPES.zip" ] || {
+        echo "error: release source evidence is incomplete" >&2; exit 1; }
 
     for notice in SOURCE-OFFER.md LICENSES.md; do
         dest="$APP/Contents/Resources/$notice"

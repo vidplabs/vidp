@@ -2,15 +2,29 @@ name: Release
 
 # Queue rather than cancel, so a mid-publish run is never killed.
 concurrency:
-  group: release
+  group: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run && 'release' || format('release-preflight-{0}', github.ref) }}
   cancel-in-progress: false
 
 # One button in the Actions tab cuts a release: pick a bump, or type an exact
 # version, and the run bumps, tags, builds, publishes and updates the tap.
 
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'Package.swift'
+      - 'Package.resolved'
+      - 'scripts/build.sh'
+      - 'scripts/component_sources.py'
+      - 'scripts/mpv-pkg-config-path.sh'
+      - 'scripts/read-keg-recipe.rb'
+      - 'scripts/source-manifest.py'
   workflow_dispatch:
     inputs:
+      dry_run:
+        description: Verify packaging without tagging, publishing, or updating the tap
+        type: boolean
+        default: false
       bump:
         description: Version bump
         type: choice
@@ -29,7 +43,27 @@ permissions:
   pull-requests: read
 
 jobs:
+  preflight:
+    if: github.event_name == 'pull_request' || inputs.dry_run
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify release source packaging without publication
+        run: |
+          set -euo pipefail
+          brew install mpv
+          VIDP_RELEASE_TAG=v0.0.0 VIDP_RELEASE_REPO_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" ./scripts/build.sh
+          RES=vidp.app/Contents/Resources
+          test -s "$RES/SOURCES.txt"
+          test -s "$RES/COMPONENT-SOURCES.md"
+          unzip -tq "$RES/SOURCE-RECIPES.zip"
+          codesign --verify --deep --strict vidp.app
+
   prepare:
+    if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
     # Build and bundle dependencies on the supported minimum OS so Homebrew
     # does not silently raise the release's minimum when macos-latest advances.
     runs-on: macos-26
@@ -40,6 +74,7 @@ jobs:
       build_commit: ${{ steps.build.outputs.build_commit }}
       archive: ${{ steps.build.outputs.archive }}
       legacy_manifest: ${{ steps.resume.outputs.legacy_manifest }}
+      legacy_source_index: ${{ steps.resume.outputs.legacy_source_index }}
     steps:
       - name: Create release App token
         id: app-token
@@ -150,9 +185,12 @@ jobs:
             BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)
             [ "$SHORT" = "$VERSION" ] && [ "$BUILD" = "$VERSION" ] || {
               echo "::error::App version at $TAG does not match $VERSION."; exit 1; }
-            SOURCE_INDEX="release-sources/v$VERSION.tsv"
-            [ -s "$SOURCE_INDEX" ] && git ls-files --error-unmatch "$SOURCE_INDEX" >/dev/null || {
-              echo "::error::Commit a component source index at $SOURCE_INDEX before releasing."; exit 1; }
+            if [ -z "$(git ls-files -- scripts/component_sources.py)" ]; then
+              SOURCE_INDEX="release-sources/v$VERSION.tsv"
+              [ -s "$SOURCE_INDEX" ] && git ls-files --error-unmatch "$SOURCE_INDEX" >/dev/null || {
+                echo "::error::Historical tag $TAG requires its original committed source index."; exit 1; }
+              echo "legacy_source_index=true" >> "$GITHUB_OUTPUT"
+            fi
             # Only a verified, already-existing tag predating the manifest can omit it.
             if [ -z "$(git ls-files -- scripts/source-manifest.py)" ]; then
               echo "legacy_manifest=true" >> "$GITHUB_OUTPUT"
@@ -160,11 +198,6 @@ jobs:
             echo "Resuming unpublished $TAG from $TAG_SHA."
             exit 0
           fi
-
-          # Require a release-specific source index before changing the version.
-          SOURCE_INDEX="release-sources/v$VERSION.tsv"
-          [ -s "$SOURCE_INDEX" ] && git ls-files --error-unmatch "$SOURCE_INDEX" >/dev/null || {
-            echo "::error::Commit a component source index at $SOURCE_INDEX before releasing."; exit 1; }
 
           # Regenerated in the same commit as Info.plist, so the icon in the
           # bundle always matches the sources it was built from. It is
@@ -229,6 +262,7 @@ jobs:
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
           LEGACY_MANIFEST: ${{ steps.resume.outputs.legacy_manifest }}
+          LEGACY_SOURCE_INDEX: ${{ steps.resume.outputs.legacy_source_index }}
         run: |
           set -euo pipefail
           BUNDLE=vidp.app
@@ -261,6 +295,12 @@ jobs:
             cp "$MANIFEST" "$ASSETS/SOURCES.txt"
           elif [ "$LEGACY_MANIFEST" != true ] || [ -e "$MANIFEST" ]; then
             echo "::error::Missing or empty bundle source manifest."; exit 1
+          fi
+          RECIPES="$BUNDLE/Contents/Resources/SOURCE-RECIPES.zip"
+          if [ -s "$RECIPES" ]; then
+            cp "$RECIPES" "$ASSETS/SOURCE-RECIPES.zip"
+          elif [ "$LEGACY_SOURCE_INDEX" != true ] || [ -e "$RECIPES" ]; then
+            echo "::error::Missing or empty source recipe archive."; exit 1
           fi
           # Use the asset basename in the checksum for GitHub and Homebrew.
           (cd "$ASSETS" && shasum -a 256 "$ARCHIVE" > "$CHECKSUM")
@@ -314,6 +354,7 @@ jobs:
           ARCHIVE: ${{ needs.prepare.outputs.archive }}
           EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
           LEGACY_MANIFEST: ${{ needs.prepare.outputs.legacy_manifest }}
+          LEGACY_SOURCE_INDEX: ${{ needs.prepare.outputs.legacy_source_index }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
@@ -341,6 +382,23 @@ jobs:
             ARCHIVE_ENTRIES=$(unzip -Z1 "$ASSETS/$ARCHIVE")
             if grep -Fxq -- "$MANIFEST_ENTRY" <<< "$ARCHIVE_ENTRIES"; then
               echo "::error::The bundle contains a manifest but its sidecar is missing."; exit 1
+            fi
+          fi
+
+          unzip -p "$ASSETS/$ARCHIVE" "${ARCHIVE%.zip}/Contents/Resources/COMPONENT-SOURCES.md" \
+            | cmp -s - "$ASSETS/COMPONENT-SOURCES.md" || {
+              echo "::error::Source directions do not match the verified bundle."; exit 1; }
+          RECIPE_ENTRY="${ARCHIVE%.zip}/Contents/Resources/SOURCE-RECIPES.zip"
+          if [ -s "$ASSETS/SOURCE-RECIPES.zip" ]; then
+            unzip -p "$ASSETS/$ARCHIVE" "$RECIPE_ENTRY" | cmp -s - "$ASSETS/SOURCE-RECIPES.zip" || {
+              echo "::error::Source recipe archive does not match the verified bundle."; exit 1; }
+            RELEASE_ASSETS+=("$ASSETS/SOURCE-RECIPES.zip")
+          elif [ "$LEGACY_SOURCE_INDEX" != true ] || [ -e "$ASSETS/SOURCE-RECIPES.zip" ]; then
+            echo "::error::Missing or empty retained source recipe archive."; exit 1
+          else
+            ARCHIVE_ENTRIES=$(unzip -Z1 "$ASSETS/$ARCHIVE")
+            if grep -Fxq -- "$RECIPE_ENTRY" <<< "$ARCHIVE_ENTRIES"; then
+              echo "::error::The bundle contains recipes but the sidecar is missing."; exit 1
             fi
           fi
 
