@@ -19,6 +19,7 @@ CORE_RAW = "https://raw.githubusercontent.com/Homebrew/homebrew-core"
 BOTTLE_BLOCK = re.compile(
     rb"^  bottle do\n"
     rb'(?:    root_url "https://[^"\\\n]+"\n|    rebuild [0-9]+\n'
+    rb'|    manifest_sha256 "[0-9a-f]{64}"\n'
     rb'|    sha256 (?:cellar: (?::[a-z0-9_]+|"[^"\\\n]+"), )?'
     rb'[a-z0-9_]+:[ \t]+"[0-9a-f]{64}",?\n'
     rb'|     +[a-z0-9_]+:[ \t]+"[0-9a-f]{64}",?\n)+'
@@ -29,6 +30,13 @@ LOCAL_PATCHES = {
      "Patches/glib/hardcoded-paths.diff"): (
         "https://raw.githubusercontent.com/Homebrew/homebrew-core/"
         "7d5406968ff7cf006dbd1a5a67fcc3274e3f2396/Patches/glib/hardcoded-paths.diff",
+        "d846efd0bf62918350da94f850db33b0f8727fece9bfaf8164566e3094e80c97",
+    ),
+    # GLib 2.90.2: same audited patch, new stable source and recipe.
+    ("glib", "a3f0dd2461f07b56abfd00d166974b9fc656c0b201045c30c9a6d2dba2045baf",
+     "Patches/glib/hardcoded-paths.diff"): (
+        "https://raw.githubusercontent.com/Homebrew/homebrew-core/"
+        "895708bce66cee7741a8a2c96fb87c8b20943e3e/Patches/glib/hardcoded-paths.diff",
         "d846efd0bf62918350da94f850db33b0f8727fece9bfaf8164566e3094e80c97",
     ),
 }
