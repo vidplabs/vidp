@@ -12,6 +12,19 @@ release until promotion. Only stage or promote with the maintainer's approval.
    on for packaging-only checks. Review the protected `release` approval before
    signing. Record the previous GitHub Latest tag and current Homebrew cask
    version and checksum.
+
+   If staging is interrupted, inspect the original run and the exact tag
+   in GitHub Releases while signed in, including drafts. If the release
+   is already a public prerelease, verify its assets in step 2 instead of
+   creating another release. If an upload left an incomplete draft, verify
+   that it belongs to the failed run. Remove only the incomplete draft
+   release before retrying; keep the Git tag. Never publish a partial draft.
+   If the build artifacts (and signed appcast, when required) from the
+   original run are still available, use **Re-run failed jobs** on that
+   run to reuse them. If they are no longer available, check again that
+   no draft or published release exists before dispatching a fresh
+   `operation=stage` with the exact same version. The workflow checks
+   the existing tag before proceeding.
 2. Open the staged release from the run summary. Confirm it is marked
    **Pre-release**, GitHub Latest and Homebrew have not changed, and the
    ZIP, SHA-256 sidecar, appcast, and source assets are attached. Review any
@@ -29,7 +42,8 @@ release until promotion. Only stage or promote with the maintainer's approval.
    verifies and promotes the same assets without rebuilding or retagging.
    If interrupted, retry promotion with the same inputs; if it already
    opened a tap PR, inspect that PR before retrying.
-5. Check all three channels after the tap PR merges:
+5. Verify GitHub Latest and Sparkle as soon as promotion sets the release
+   as Latest. Do not wait for the Homebrew tap PR:
    - **GitHub:** `gh api repos/vidplabs/vidp/releases/latest --jq .tag_name`
      returns the promoted tag.
    - **Sparkle:** Fetch
@@ -37,7 +51,10 @@ release until promotion. Only stage or promote with the maintainer's approval.
      Confirm its version and ZIP URL name the promoted tag, the enclosure
      retains its EdDSA signature, and the downloaded ZIP matches the tested
      SHA-256. Use **Check for Updates** on a supported earlier build.
-   - **Homebrew:** Run `brew update` then `brew info --cask vidp`. Inspect
+6. Verify **Homebrew** after the tap PR merges, or immediately if the
+   workflow skips the tap update because the version and checksum
+   already match:
+   - Run `brew update` then `brew info --cask vidp`. Inspect
      [the cask](https://github.com/vidplabs/homebrew-vidp/blob/main/Casks/vidp.rb)
      for the same version and ZIP checksum. If the cask declares
      `auto_updates true`, use `brew upgrade --cask --greedy vidp` to exercise
