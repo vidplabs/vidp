@@ -16,9 +16,11 @@ release until promotion. Only stage or promote with the maintainer's approval.
    If staging is interrupted, inspect the original run and the exact tag
    in GitHub Releases while signed in, including drafts. If the release
    is already a public prerelease, verify its assets in step 2 instead of
-   creating another release. If an upload left an incomplete draft, verify
-   that it belongs to the failed run. Remove only the incomplete draft
-   release before retrying; keep the Git tag. Never publish a partial draft.
+   creating another release. Once the interrupted run has stopped, check
+   for an unpublished draft for that tag, even if all assets uploaded.
+   Verify it belongs to the interrupted run before removing just the draft
+   release. Keep the Git tag, and never delete a published release as part
+   of this retry. If you cannot verify the draft, stop and investigate.
    If the build artifacts (and signed appcast, when required) from the
    original run are still available, use **Re-run failed jobs** on that
    run to reuse them. If they are no longer available, check again that
