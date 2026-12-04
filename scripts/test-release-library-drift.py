@@ -46,8 +46,23 @@ class LibraryDriftTests(unittest.TestCase):
 
     def test_no_drift_is_not_no_baseline(self):
         self.previous = self.current
-        self.assertIn("No bundled library version changes", self.compare())
+        self.assertIn("No bundled library changes relative to `v0.18.3`", self.compare())
         self.assertIn("no published stable", self.compare(stable=False))
+
+    def test_staging_snapshot_does_not_claim_to_describe_intervening_release(self):
+        self.previous = self.current
+        staged = self.compare(candidate="v0.20.0")
+        self.assertIn("staging snapshot", staged)
+        self.assertIn("No bundled library changes relative to `v0.18.3`.", staged)
+        self.assertIn("does not account for releases promoted after staging", staged)
+
+        self.release = {"tag_name": "v0.19.0"}
+        self.previous = self.archive(
+            "intervening.zip", b"mpv 0.42.0_2\nzlib 1.3.1\nbrotli 1.2.1\n"
+        )
+        refreshed = self.compare(candidate="v0.20.0")
+        self.assertIn("Removed `brotli`", refreshed)
+        self.assertNotIn("v0.19.0", staged)
 
     def test_historical_recovery_does_not_compare_against_newer_stable(self):
         self.assertIn("not newer", self.compare(candidate="v0.18.2"))

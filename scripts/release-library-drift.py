@@ -1,4 +1,4 @@
-"""Compare a staged Vidp archive with the exact published stable archive."""
+"""Record library drift against the stable archive selected at staging time."""
 
 import argparse
 import hashlib
@@ -13,7 +13,8 @@ from zipfile import BadZipFile, ZipFile
 
 ARCHIVE = "vidp.app.zip"
 INVENTORY = "vidp.app/Contents/Resources/licenses/VERSIONS.txt"
-HEADING = "### Bundled library changes\n\n"
+HEADING = "### Bundled library changes (staging snapshot)\n\n"
+SCOPE = "This snapshot does not account for releases promoted after staging.\n\n"
 TAG = re.compile(r"v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 ROW = re.compile(r"([A-Za-z0-9][A-Za-z0-9+@._-]*)\s+([A-Za-z0-9][A-Za-z0-9+~._-]*)")
 CHECKSUM = re.compile(rb"([0-9a-f]{64})  vidp\.app\.zip\n?")
@@ -65,7 +66,7 @@ def expected_checksum(path):
 
 
 def report(stable_tag, stable, candidate):
-    label = f"Compared with stable release \x60{stable_tag}\x60.\n\n"
+    label = f"Compared with \x60{stable_tag}\x60, the stable release at staging time.\n\n"
     changes = []
     for name in sorted(stable.keys() | candidate.keys()):
         old, new = stable.get(name), candidate.get(name)
@@ -77,7 +78,7 @@ def report(stable_tag, stable, candidate):
             changes.append(f"- Removed \x60{name}\x60 \x60{old}\x60")
         else:
             changes.append(f"- \x60{name}\x60: \x60{old}\x60 → \x60{new}\x60")
-    return HEADING + label + ("\n".join(changes) or "No bundled library version changes.") + "\n"
+    return HEADING + label + SCOPE + ("\n".join(changes) or f"No bundled library changes relative to `{stable_tag}`.") + "\n"
 
 
 def latest(repo):
@@ -119,10 +120,10 @@ def compare(repo, candidate_tag, candidate_archive):
     release = latest(repo)
     if release is None:
         inventory(candidate_archive, required=True)
-        return HEADING + "Not compared: no published stable release exists yet.\n"
+        return HEADING + "Not compared: no published stable release existed at staging time.\n"
     stable_tag = release["tag_name"]
     if candidate_version <= version(stable_tag):
-        return HEADING + f"Not compared: this build is not newer than stable release \x60{stable_tag}\x60.\n"
+        return HEADING + f"Not compared: this build is not newer than \x60{stable_tag}\x60, the stable release at staging time.\n"
     current = inventory(candidate_archive, required=True)
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
@@ -134,7 +135,7 @@ def compare(repo, candidate_tag, candidate_archive):
             raise ValueError(f"stable ZIP failed the published SHA-256 check for {stable_tag}")
         previous = inventory(archive, required=False)
     if previous is None:
-        return HEADING + f"Not compared: stable release \x60{stable_tag}\x60 has no bundled library inventory.\n"
+        return HEADING + f"Not compared: \x60{stable_tag}\x60, the stable release at staging time, has no bundled library inventory.\n"
     return report(stable_tag, previous, current)
 
 
