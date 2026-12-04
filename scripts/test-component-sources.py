@@ -78,6 +78,7 @@ class ComponentSourceTests(unittest.TestCase):
         # Homebrew aligns checksums in the pinned glib recipe.
         recipe = (
             RECIPE + b"  bottle do\n    rebuild 3\n"
+            + b'    manifest_sha256 "' + b"5" * 64 + b'"\n'
             + b'    sha256 arm64_golden_gate: "' + b"1" * 64 + b'"\n'
             + b'    sha256 arm64_tahoe:       "' + b"2" * 64 + b'"\n'
             + b'    sha256 cellar: :any, arm64_sonoma: "' + b"3" * 64 + b'",\n'
