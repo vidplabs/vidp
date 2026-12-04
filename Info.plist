@@ -40,9 +40,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.18.3</string>
+	<string>0.19.0</string>
 	<key>CFBundleVersion</key>
-	<string>0.18.3</string>
+	<string>0.19.0</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -51,13 +51,13 @@
 	<string>Copyright © 2026 Md Mostafijur Rahman</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
 	<key>SUFeedURL</key>
 	<string>https://github.com/vidplabs/vidp/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>6zWde/bVeVVD0ziDgqDu3UBg+yFjj1Yr6jhGYPKrl84=</string>
 	<key>SUVerifyUpdateBeforeExtraction</key>
-	<true/>
-	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<key>UTImportedTypeDeclarations</key>
 	<array>
