@@ -20,6 +20,8 @@ on:
       - 'scripts/mpv-pkg-config-path.sh'
       - 'scripts/promote-release.sh'
       - 'scripts/release-version.sh'
+      - 'scripts/release-library-drift.py'
+      - 'scripts/test-release-library-drift.py'
       - 'scripts/test-promote-release.py'
       - 'scripts/read-keg-recipe.rb'
       - 'scripts/source-manifest.py'
@@ -85,6 +87,8 @@ jobs:
         run: |
           bash scripts/check-sparkle-release-bundle.sh vidp.app \
             "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml"
+      - name: Test bundled library comparison
+        run: python3 scripts/test-release-library-drift.py
       - name: Test promotion gates without publishing
         run: python3 scripts/test-promote-release.py
       - name: Exercise Sparkle signing and validation with a disposable key
@@ -416,6 +420,7 @@ jobs:
     outputs:
       sha: ${{ steps.build.outputs.sha }}
       archive: ${{ steps.build.outputs.archive }}
+      library_drift_sha: ${{ steps.library-drift.outputs.sha }}
       sparkle: ${{ steps.build.outputs.sparkle }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -501,6 +506,31 @@ jobs:
           fi
           echo "sparkle=$SPARKLE" >> "$GITHUB_OUTPUT"
           echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
+
+      # Recovery can build a historical tag that predates the report helper.
+      - name: Check out the release workflow's report helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-workflow-tools
+          sparse-checkout: scripts/release-library-drift.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Compare bundled libraries with the published stable release
+        id: library-drift
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCHIVE: ${{ steps.build.outputs.archive }}
+        run: |
+          set -euo pipefail
+          ASSETS="$RUNNER_TEMP/vidp-release"
+          REPORT="$ASSETS/BUNDLED-LIBRARY-CHANGES.md"
+          python3 release-workflow-tools/scripts/release-library-drift.py \
+            "$GITHUB_REPOSITORY" "v$VERSION" "$ASSETS/$ARCHIVE" > "$REPORT"
+          cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+          echo "sha=$(shasum -a 256 "$REPORT" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
 
       # The staging job rechecks this archive's checksum before publishing it.
       - name: Attest verified release archive
@@ -634,6 +664,7 @@ jobs:
           BUILD_SHA: ${{ needs.prepare.outputs.build_commit }}
           ARCHIVE: ${{ needs.build.outputs.archive }}
           EXPECTED_SHA: ${{ needs.build.outputs.sha }}
+          LIBRARY_DRIFT_SHA: ${{ needs.build.outputs.library_drift_sha }}
           LEGACY_MANIFEST: ${{ needs.prepare.outputs.legacy_manifest }}
           LEGACY_SOURCE_INDEX: ${{ needs.prepare.outputs.legacy_source_index }}
           LEGACY_UPDATER: ${{ needs.prepare.outputs.legacy_updater }}
@@ -653,6 +684,11 @@ jobs:
           [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] && \
             printf '%s  %s\n' "$EXPECTED_SHA" "$ARCHIVE" | cmp -s - "$ASSETS/$ARCHIVE.sha256" || {
               echo "::error::Retained release assets failed checksum verification."; exit 1; }
+
+          LIBRARY_DRIFT="$ASSETS/BUNDLED-LIBRARY-CHANGES.md"
+          [ -s "$LIBRARY_DRIFT" ] && \
+            [ "$(shasum -a 256 "$LIBRARY_DRIFT" | awk '{print $1}')" = "$LIBRARY_DRIFT_SHA" ] || {
+              echo "::error::Retained bundled library report is missing or does not match."; exit 1; }
 
           RELEASE_ASSETS=("$ASSETS/$ARCHIVE" "$ASSETS/$ARCHIVE.sha256")
           if [ "$SPARKLE" = true ]; then
@@ -721,6 +757,8 @@ jobs:
             echo "::error::GitHub returned empty release notes."; exit 1; }
           {
             printf '\n\n<!-- vidp-build-commit: %s -->\n\n' "$BUILD_SHA"
+            cat "$LIBRARY_DRIFT"
+            printf '\n'
             awk '
               !collapsed && $0 == "### Bundled library sources" {
                 print "<details>"
