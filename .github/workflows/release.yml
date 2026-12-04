@@ -415,6 +415,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      id-token: write
+      attestations: write
     outputs:
       sha: ${{ steps.build.outputs.sha }}
       archive: ${{ steps.build.outputs.archive }}
@@ -529,6 +531,12 @@ jobs:
             "$GITHUB_REPOSITORY" "v$VERSION" "$ASSETS/$ARCHIVE" > "$REPORT"
           cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
           echo "sha=$(shasum -a 256 "$REPORT" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      # The staging job rechecks this archive's checksum before publishing it.
+      - name: Attest verified release archive
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/vidp-release/${{ steps.build.outputs.archive }}
 
       - name: Retain verified release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
