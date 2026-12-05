@@ -53,8 +53,13 @@ jobs:
                   print("\(name): intervals=\(gaps.count) p95_ms=\(gaps[Int(Double(gaps.count - 1) * 0.95)]) max_ms=\(gaps.last!) gaps_over_100ms=\(gaps.filter { $0 > 100 }.count)")
               }
 
-              static func main() async throws {
+              @MainActor static func main() async throws {
+                  _ = NSApplication.shared
+                  _ = CGMainDisplayID()
+                  _ = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
                   let pid = Int32(CommandLine.arguments[1])!
+                  let app = NSRunningApplication(processIdentifier: pid)
+                  _ = app?.activate()
                   let queue = DispatchQueue(label: "frames")
                   let probe = Probe()
                   var selected: SCWindow?
@@ -104,6 +109,7 @@ jobs:
                   report("baseline", flips, a, b)
                   report("volume keys", flips, b, c)
                   report("recovery", flips, d, e)
+                  _ = app?.terminate()
                   guard flips.filter({ $0 >= a && $0 <= b }).count >= 20 else {
                       throw NSError(domain: "Capture did not confirm baseline playback", code: 3)
                   }
@@ -118,9 +124,16 @@ jobs:
             gh release download "$tag" -R vidplabs/vidp -p vidp.app.zip -p vidp.app.zip.sha256 -D "$tag"
             (cd "$tag"; shasum -a 256 -c vidp.app.zip.sha256; ditto -x -k vidp.app.zip unpacked)
             cp pulse.mp4 "$tag/pulse.mp4"
-            "$RUNNER_TEMP/$tag/unpacked/vidp.app/Contents/MacOS/vidp" "$RUNNER_TEMP/$tag/pulse.mp4" > "$tag/app.log" 2>&1 &
+            defaults write com.vidp.vidp volume -int 50
+            app="$RUNNER_TEMP/$tag/unpacked/vidp.app"
+            # Legacy executable needs its bundled dylib search path when invoked directly on a clean runner.
+            DYLD_LIBRARY_PATH="$app/Contents/Frameworks" "$app/Contents/MacOS/vidp" "$RUNNER_TEMP/$tag/pulse.mp4" > "$tag/app.log" 2>&1 &
             pid=$!
             if ./probe "$pid"; then :; else tail -30 "$tag/app.log"; failed=1; fi
+            for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
+            actual=$(defaults read com.vidp.vidp volume || true)
+            printf "Saved volume: %s (expected 45)\n" "$actual"
+            if [[ "$actual" != 45 ]]; then echo "::warning::Key delivery not verified for $tag"; failed=1; fi
             kill -TERM "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
             echo "::endgroup::"
