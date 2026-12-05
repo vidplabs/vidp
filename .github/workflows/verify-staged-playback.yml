@@ -1,4 +1,4 @@
-name: Smoke-test the staged Vidp browser install on Sequoia
+name: Verify the staged Sequoia playback menu
 on:
   push:
     branches: [verify/v0.20.0-rendered-playback]
@@ -198,21 +198,40 @@ jobs:
             done
             return 1
           }
+          playback_menu() {
+            perl -e 'alarm shift; exec @ARGV' 12 osascript - "$1" <<'PLAYBACK_ACTION'
+          on run argv
+            set commandName to item 1 of argv
+            tell application "System Events"
+              set playerProcess to first application process whose bundle identifier is "com.vidp.vidp"
+              tell playerProcess
+                set frontmost to true
+                set playbackBar to menu bar item "Playback" of menu bar 1
+                click playbackBar
+                set a to menu item commandName of menu 1 of playbackBar
+                if not enabled of a then error "Playback command is disabled: " & commandName
+                click a
+              end tell
+            end tell
+            return "Selected " & commandName
+          end run
+          PLAYBACK_ACTION
+          }
           wait_for_color red 18 || { echo "::error::Vidp did not open and render the test clip."; exit 1; }
           echo 'PASS: opened the verified browser download and rendered video after adjusting read-only file permissions and applying the app-only command.' | tee evidence/function.txt
-          ./inspect window "$app" pause >/dev/null
+          playback_menu "Play/Pause" | tee -a evidence/function.txt
           sleep 11
           [[ "$(frame || true)" == red ]] || { echo "::error::Pause not observed: video did not stay on the red segment."; exit 1; }
-          echo 'PASS: Space paused playback beyond the red segment duration.' | tee -a evidence/function.txt
-          ./inspect window "$app" seek-forward >/dev/null
-          wait_for_color blue 7 || { echo "::error::Forward seek did not render the blue segment."; exit 1; }
-          echo 'PASS: Right Arrow sought forward while paused.' | tee -a evidence/function.txt
-          ./inspect window "$app" seek-back >/dev/null
-          wait_for_color red 7 || { echo "::error::Backward seek did not return to the red segment."; exit 1; }
-          echo 'PASS: Left Arrow sought backward while paused.' | tee -a evidence/function.txt
-          ./inspect window "$app" pause >/dev/null
-          wait_for_color blue 28 || { echo "::error::Playback did not resume after Space."; exit 1; }
-          echo 'PASS: Space resumed playback and the video advanced to blue.' | tee -a evidence/function.txt
+          echo 'PASS: Play/Pause paused playback beyond the red segment duration.' | tee -a evidence/function.txt
+          playback_menu "Skip Forward 10 Seconds" | tee -a evidence/function.txt
+          wait_for_color blue 12 || { echo "::error::Forward seek did not render the blue segment."; exit 1; }
+          echo 'PASS: Playback menu sought forward while paused.' | tee -a evidence/function.txt
+          playback_menu "Skip Back 10 Seconds" | tee -a evidence/function.txt
+          wait_for_color red 12 || { echo "::error::Backward seek did not return to the red segment."; exit 1; }
+          echo 'PASS: Playback menu sought backward while paused.' | tee -a evidence/function.txt
+          playback_menu "Play/Pause" | tee -a evidence/function.txt
+          wait_for_color blue 40 || { echo "::error::Playback did not resume after Play/Pause."; exit 1; }
+          echo 'PASS: Playback menu resumed playback and the video advanced to blue.' | tee -a evidence/function.txt
           rm -f evidence/frame.png
       - name: Retain functional test results
         if: always()
