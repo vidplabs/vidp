@@ -92,7 +92,19 @@ jobs:
           echo "Quarantined browser download did not launch without approval; the manual Open Anyway step was not exercised." | tee -a evidence/launch.txt
           # Match the existing website's one-app command, on a verified copy
           # inside this disposable runner; never change system security settings.
+          # Archive Utility preserves read-only modes on several bundled files.
+          # Make only the test copy's own regular files writable; code bytes do not change.
+          mkdir -p "$work/retest"
+          ditto "$app" "$work/retest/vidp.app"
+          app="$work/retest/vidp.app"
+          xattr -p com.apple.quarantine "$app" >> evidence/app-quarantine.txt
+          find "$app" -type f ! -perm -u+w -print > evidence/read-only-files.txt
+          find "$app" -type f ! -perm -u+w -exec chmod u+w {} +
           /usr/bin/xattr -dr com.apple.quarantine "$app"
+          if [[ -n "$(xattr -r "$app" | grep 'com.apple.quarantine' || true)" ]]; then
+            echo "::error::A nested file still carries quarantine."
+            exit 1
+          fi
           if xattr -p com.apple.quarantine "$app" >/dev/null 2>&1; then
             echo "::error::The app-only exception did not remove quarantine."
             exit 1
@@ -187,7 +199,7 @@ jobs:
             return 1
           }
           wait_for_color red 18 || { echo "::error::Vidp did not open and render the test clip."; exit 1; }
-          echo 'PASS: opened the verified browser download and rendered video after applying the documented app-only command.' | tee evidence/function.txt
+          echo 'PASS: opened the verified browser download and rendered video after adjusting read-only file permissions and applying the app-only command.' | tee evidence/function.txt
           ./inspect window "$app" pause >/dev/null
           sleep 11
           [[ "$(frame || true)" == red ]] || { echo "::error::Pause not observed: video did not stay on the red segment."; exit 1; }
