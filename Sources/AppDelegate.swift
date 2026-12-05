@@ -215,9 +215,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
 
         if Bundle.main.bundleIdentifier != nil {
-            updaterController = SPUStandardUpdaterController(
+            let controller = SPUStandardUpdaterController(
                 startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil
             )
+            updaterController = controller
+
+            // Preserve the launch check without overriding Sparkle's update preferences.
+            if controller.updater.automaticallyChecksForUpdates {
+                controller.updater.checkForUpdatesInBackground()
+            }
         }
     }
 
