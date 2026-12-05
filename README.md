@@ -302,12 +302,21 @@ Future platform shells are planned around the same engine boundary. See the
 
 ## Notes
 
-- Vidp is ad-hoc signed, not notarized. Homebrew installs handle quarantine.
-  For an official GitHub download, verify the ZIP's SHA-256 before opening it.
-  If macOS blocks first launch because it cannot verify Vidp, try opening the
-  app once, then follow [Apple's Open Anyway steps](https://support.apple.com/en-us/102445)
-  in **System Settings → Privacy & Security**. Do not override a warning that
-  says the app is damaged or contains malware.
+- Vidp is ad-hoc signed, not notarized. For a direct download, get the ZIP and
+  its SHA-256 checksum from the official GitHub release and verify that they
+  match before opening the app. If macOS says it cannot verify Vidp, you can
+  follow [Apple's Open Anyway steps](https://support.apple.com/en-us/102445).
+  Do not override a warning that says the app is damaged or contains malware.
+- For the Terminal alternative, unzip the verified ZIP in **Downloads** and
+  leave `vidp.app` there until these commands finish. The first makes any
+  read-only files in that copy writable; the second clears quarantine from
+  that copy only. Then move Vidp to **Applications** and open it.
+
+  ```sh
+  find "$HOME/Downloads/vidp.app" -type f ! -perm -u+w -exec chmod u+w {} + &&
+  /usr/bin/xattr -dr com.apple.quarantine "$HOME/Downloads/vidp.app"
+  ```
+
 - macOS asks for permission the first time you open a video from **Desktop**,
   **Documents** or **Downloads**. Choose **Allow**, or playback will silently
   sit there doing nothing until you do. Files elsewhere aren't affected.
