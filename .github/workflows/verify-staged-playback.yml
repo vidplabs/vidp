@@ -1,4 +1,4 @@
-name: Check the staged Vidp browser download on Sequoia
+name: Smoke-test the staged Vidp browser install on Sequoia
 on:
   push:
     branches: [verify/v0.20.0-rendered-playback]
@@ -7,7 +7,7 @@ permissions:
 jobs:
   browser-download:
     runs-on: macos-15
-    timeout-minutes: 10
+    timeout-minutes: 14
     steps:
       - name: Verify the exact browser download and its first-launch assessment
         shell: bash
@@ -90,7 +90,119 @@ jobs:
             exit 1
           fi
           echo "Quarantined browser download did not launch without approval; the manual Open Anyway step was not exercised." | tee -a evidence/launch.txt
-      - name: Retain Gatekeeper observations
+          # Match the existing website's one-app command, on a verified copy
+          # inside this disposable runner; never change system security settings.
+          /usr/bin/xattr -dr com.apple.quarantine "$app"
+          if xattr -p com.apple.quarantine "$app" >/dev/null 2>&1; then
+            echo "::error::The app-only exception did not remove quarantine."
+            exit 1
+          fi
+          /usr/sbin/spctl --status | grep -Fx 'assessments enabled'
+          codesign --verify --deep --strict "$app"
+          defaults write com.vidp.vidp SUEnableAutomaticChecks -bool false
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=red:s=640x360:r=12:d=9 \
+            -f lavfi -i color=c=blue:s=640x360:r=12:d=25 \
+            -filter_complex '[0:v][1:v]concat=n=2:v=1:a=0' \
+            -c:v libx264 -pix_fmt yuv420p function-test.mp4
+          cat > inspect.swift <<'SWIFT'
+          import AppKit
+          import CoreGraphics
+          import ImageIO
+
+          if CommandLine.arguments[1] == "window" {
+              let expected = URL(fileURLWithPath: CommandLine.arguments[2]).resolvingSymlinksInPath()
+              let pids = NSRunningApplication.runningApplications(withBundleIdentifier: "com.vidp.vidp")
+                  .filter { $0.bundleURL?.resolvingSymlinksInPath() == expected }.map(\.processIdentifier)
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                  as? [[String: Any]] ?? []
+              for window in windows {
+                  guard let pid = window[kCGWindowOwnerPID as String] as? Int32, pids.contains(pid),
+                      window[kCGWindowLayer as String] as? Int == 0,
+                      let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
+                      (bounds["Width"] ?? 0) >= 250, (bounds["Height"] ?? 0) >= 180,
+                      let number = window[kCGWindowNumber as String] as? Int else { continue }
+                  if CommandLine.arguments.count > 3 {
+                      let mode = CommandLine.arguments[3]
+                      if mode == "reveal", let x = bounds["X"], let y = bounds["Y"],
+                         let width = bounds["Width"], let height = bounds["Height"] {
+                          let outside = CGPoint(x: max(0, x - 4), y: max(0, y - 4))
+                          let inside = CGPoint(x: x + width * 0.45, y: y + height * 0.42)
+                          for point in [outside, inside] {
+                              CGWarpMouseCursorPosition(point)
+                              CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                                      mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
+                              Thread.sleep(forTimeInterval: 0.20)
+                          }
+                      } else if ["pause", "seek-forward", "seek-back"].contains(mode) {
+                          for down in [true, false] {
+                              let event = CGEvent(keyboardEventSource: nil, virtualKey: mode == "pause" ? 49 : mode == "seek-forward" ? 124 : 123, keyDown: down)
+                              event?.postToPid(pid)
+                          }
+                      }
+                  }
+                  print(number)
+                  exit(0)
+              }
+              exit(1)
+          }
+          let url = URL(fileURLWithPath: CommandLine.arguments[2])
+          let side = 64
+          var rgba = [UInt8](repeating: 0, count: side * side * 4)
+          guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { exit(1) }
+          rgba.withUnsafeMutableBytes { buffer in
+              guard let context = CGContext(data: buffer.baseAddress, width: side, height: side,
+                  bitsPerComponent: 8, bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { exit(1) }
+              context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+          }
+          var red = 0, blue = 0
+          for y in 12..<52 {
+              for x in 12..<52 {
+                  let i = (y * side + x) * 4
+                  let r = Int(rgba[i]), g = Int(rgba[i + 1]), b = Int(rgba[i + 2])
+                  if r > 140 && r - max(g, b) > 75 { red += 1 }
+                  if b > 140 && b - max(g, r) > 75 { blue += 1 }
+              }
+          }
+          print(red >= 650 ? "red" : blue >= 650 ? "blue" : "other")
+          SWIFT
+          swiftc inspect.swift -o inspect
+          open -n "$app" --args "$work/function-test.mp4"
+          frame() {
+            local window color
+            window="$(./inspect window "$app")" || return 1
+            rm -f evidence/frame.png
+            screencapture -x -o -l "$window" evidence/frame.png || return 1
+            color="$(./inspect frame evidence/frame.png)" || return 1
+            printf '%s\n' "$color"
+          }
+          wait_for_color() {
+            local expected="$1" tries="$2"
+            for tick in $(seq 1 "$tries"); do
+              if [[ "$(frame || true)" == "$expected" ]]; then return 0; fi
+              sleep 0.4
+            done
+            return 1
+          }
+          wait_for_color red 18 || { echo "::error::Vidp did not open and render the test clip."; exit 1; }
+          echo 'PASS: opened the verified browser download and rendered video after applying the documented app-only command.' | tee evidence/function.txt
+          ./inspect window "$app" pause >/dev/null
+          sleep 11
+          [[ "$(frame || true)" == red ]] || { echo "::error::Pause not observed: video did not stay on the red segment."; exit 1; }
+          echo 'PASS: Space paused playback beyond the red segment duration.' | tee -a evidence/function.txt
+          ./inspect window "$app" seek-forward >/dev/null
+          wait_for_color blue 7 || { echo "::error::Forward seek did not render the blue segment."; exit 1; }
+          echo 'PASS: Right Arrow sought forward while paused.' | tee -a evidence/function.txt
+          ./inspect window "$app" seek-back >/dev/null
+          wait_for_color red 7 || { echo "::error::Backward seek did not return to the red segment."; exit 1; }
+          echo 'PASS: Left Arrow sought backward while paused.' | tee -a evidence/function.txt
+          ./inspect window "$app" pause >/dev/null
+          wait_for_color blue 28 || { echo "::error::Playback did not resume after Space."; exit 1; }
+          echo 'PASS: Space resumed playback and the video advanced to blue.' | tee -a evidence/function.txt
+          rm -f evidence/frame.png
+      - name: Retain functional test results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
