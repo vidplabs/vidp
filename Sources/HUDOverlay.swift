@@ -461,6 +461,8 @@ final class HUDOverlayView: NSView {
             if #available(macOS 26, *) {
                 let glass = NSGlassEffectView()
                 glass.style = .regular
+                // Keep the media controls legible independent of the window appearance.
+                glass.appearance = NSAppearance(named: .darkAqua)
                 glass.cornerRadius = radius
                 glass.contentView = button
                 view = glass

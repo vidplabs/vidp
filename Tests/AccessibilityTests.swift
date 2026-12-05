@@ -113,6 +113,7 @@ final class AccessibilityTests: XCTestCase {
         XCTAssertEqual(button.contentTintColor, .labelColor)
         if #available(macOS 26, *) {
             XCTAssertTrue(surface.view is NSGlassEffectView)
+            XCTAssertEqual(surface.view.appearance?.name, .darkAqua)
             XCTAssertFalse(button.usesHUDVibrancy)
         } else {
             XCTAssertEqual((surface.view as? NSVisualEffectView)?.material, .hudWindow)
