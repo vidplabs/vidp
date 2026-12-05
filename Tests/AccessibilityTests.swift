@@ -106,6 +106,29 @@ final class AccessibilityTests: XCTestCase {
     }
 
     @MainActor
+    func testHUDUsesNativeSurfaceAndUpdatesAccessibilityAppearance() {
+        _ = NSApplication.shared
+        let button = PlayerControlButton(title: "Test", target: nil, action: nil)
+        let surface = HUDOverlayView.HUDControlSurface(button: button, width: 56, height: 40)
+        if #available(macOS 26, *) {
+            XCTAssertTrue(surface.view is NSGlassEffectView)
+            XCTAssertFalse(button.usesHUDVibrancy)
+        } else {
+            XCTAssertEqual((surface.view as? NSVisualEffectView)?.material, .hudWindow)
+            XCTAssertTrue(button.allowsVibrancy)
+        }
+
+        surface.updateAccessibility(reduceTransparency: true, increaseContrast: true)
+        XCTAssertEqual(surface.view.layer?.backgroundColor, NSColor.black.cgColor)
+        XCTAssertEqual(surface.view.layer?.cornerRadius, 20)
+        XCTAssertEqual(surface.view.layer?.borderWidth, 2)
+
+        surface.updateAccessibility(reduceTransparency: false, increaseContrast: false)
+        XCTAssertNil(surface.view.layer?.backgroundColor)
+        XCTAssertEqual(surface.view.layer?.borderWidth, 0)
+    }
+
+    @MainActor
     func testUnloadedPlayerControlsAreHidden() {
         _ = NSApplication.shared
         let hud = HUDOverlayView(frame: .zero)

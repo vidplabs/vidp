@@ -44,6 +44,16 @@ video rendering integration, packaging, and maintenance cost.
 - Ship each platform independently; one platform's release must not block the
   others.
 
+## macOS playback controls
+
+On macOS 15, the playback buttons use AppKit's `hudWindow` material with vibrant
+labels and symbols in rounded surfaces over the video. The default scrubber
+uses the system accent color; an explicitly selected progress color still wins.
+macOS 26 and later use the native glass effect instead. Both paths retain the
+same controls and accessibility labels, add a solid backing for Reduce
+Transparency, and outline the buttons for Increase Contrast. Menus, the
+settings sidebar, and the homepage keep their existing native AppKit surfaces.
+
 ## Planned sequence
 
 1. Keep macOS as the reference shell while the engine API stabilizes.
