@@ -1,0 +1,130 @@
+name: Verify staged v0.20.0 playback
+on:
+  push:
+    branches: [verify/v0.20.0-rendered-playback]
+permissions:
+  contents: read
+  attestations: read
+jobs:
+  render:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+        appearance: [light, dark]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      APPEARANCE: ${{ matrix.appearance }}
+      PLATFORM: ${{ matrix.os }}
+    steps:
+      - name: Verify, launch, and record the staged app
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/vidp-exact-020"
+          mkdir -p "$work/evidence"
+          cd "$work"
+          sw_vers | tee evidence/host.txt
+          [[ "$(sw_vers -productVersion)" == "${PLATFORM#macos-}."* ]]
+          gh release view v0.20.0 -R vidplabs/vidp --json isPrerelease,isDraft \
+            --jq 'select(.isPrerelease and (.isDraft|not)) | .isPrerelease' | grep -x true
+          gh release download v0.20.0 -R vidplabs/vidp --pattern vidp.app.zip --pattern vidp.app.zip.sha256
+          shasum -a 256 -c vidp.app.zip.sha256 | tee evidence/checksum.txt
+          gh attestation verify vidp.app.zip --repo vidplabs/vidp --signer-workflow vidplabs/vidp/.github/workflows/release.yml
+          ditto -x -k vidp.app.zip app
+          bundle="$work/app/vidp.app"
+          plist="$bundle/Contents/Info.plist"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" == 0.20.0 ]]
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")" == 15.0 ]]
+          codesign --verify --deep --strict "$bundle"
+          defaults write com.vidp.vidp SUEnableAutomaticChecks -bool false
+          if [[ "$APPEARANCE" == dark ]]; then
+            defaults write -g AppleInterfaceStyle -string Dark
+            [[ "$(defaults read -g AppleInterfaceStyle)" == Dark ]]
+          else
+            defaults delete -g AppleInterfaceStyle 2>/dev/null || true
+            if defaults read -g AppleInterfaceStyle >/dev/null 2>&1; then exit 1; fi
+          fi
+          echo "Requested system appearance: $APPEARANCE" >> evidence/host.txt
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=red:s=640x360:r=12:d=7 \
+            -f lavfi -i color=c=blue:s=640x360:r=12:d=7 \
+            -f lavfi -i color=c=red:s=640x360:r=12:d=10 \
+            -filter_complex '[0:v][1:v][2:v]concat=n=3:v=1:a=0' \
+            -c:v libx264 -pix_fmt yuv420p playback-test.mp4
+          cat > inspect.swift <<'SWIFT'
+          import AppKit
+          import CoreGraphics
+          import ImageIO
+
+          if CommandLine.arguments[1] == "window" {
+              let expected = URL(fileURLWithPath: CommandLine.arguments[2]).resolvingSymlinksInPath()
+              let pids = NSRunningApplication.runningApplications(withBundleIdentifier: "com.vidp.vidp")
+                  .filter { $0.bundleURL?.resolvingSymlinksInPath() == expected }.map(\.processIdentifier)
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                  as? [[String: Any]] ?? []
+              for window in windows {
+                  guard let pid = window[kCGWindowOwnerPID as String] as? Int32, pids.contains(pid),
+                      window[kCGWindowLayer as String] as? Int == 0,
+                      let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
+                      (bounds["Width"] ?? 0) >= 250, (bounds["Height"] ?? 0) >= 180,
+                      let number = window[kCGWindowNumber as String] as? Int else { continue }
+                  print(number)
+                  exit(0)
+              }
+              exit(1)
+          }
+          let url = URL(fileURLWithPath: CommandLine.arguments[2])
+          let side = 64
+          var rgba = [UInt8](repeating: 0, count: side * side * 4)
+          guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { exit(1) }
+          rgba.withUnsafeMutableBytes { buffer in
+              guard let context = CGContext(data: buffer.baseAddress, width: side, height: side,
+                  bitsPerComponent: 8, bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { exit(1) }
+              context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+          }
+          var red = 0, blue = 0
+          for y in 12..<52 {
+              for x in 12..<52 {
+                  let i = (y * side + x) * 4
+                  let r = Int(rgba[i]), g = Int(rgba[i + 1]), b = Int(rgba[i + 2])
+                  if r > 140 && r - max(g, b) > 75 { red += 1 }
+                  if b > 140 && b - max(g, r) > 75 { blue += 1 }
+              }
+          }
+          print(red >= 650 ? "red" : blue >= 650 ? "blue" : "other")
+          SWIFT
+          swiftc inspect.swift -o inspect
+          open -n "$bundle" --args "$work/playback-test.mp4"
+          phases=""
+          for tick in $(seq 1 32); do
+            if window="$(./inspect window "$bundle")" && \
+              screencapture -x -o -l "$window" evidence/frame.png && \
+              [[ -s evidence/frame.png ]]; then
+              color="$(./inspect frame evidence/frame.png)"
+              if [[ "$color" != other && "$phases" != *"$color " ]]; then
+                phases="$phases$color "
+                printf '%s %s\n' "$tick" "$color" | tee -a evidence/frames.txt
+                cp evidence/frame.png "evidence/t${tick}-$color.png"
+              fi
+              [[ "$phases" == "red blue red " ]] && break
+            fi
+            sleep 1
+          done
+          rm -f evidence/frame.png
+          [[ "$phases" == "red blue red " ]] || {
+            echo "::error::Could not verify changing rendered frames in the staged app on $PLATFORM ($APPEARANCE). Observed: $phases"
+            exit 1
+          }
+      - name: Retain only the synthetic playback evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vidp-playback-${{ matrix.os }}-${{ matrix.appearance }}
+          path: ${{ runner.temp }}/vidp-exact-020/evidence
+          retention-days: 7
+
