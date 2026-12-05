@@ -6,8 +6,7 @@ import PackageDescription
 
 let package = Package(
     name: "Vidp",
-    // The AppKit HUD uses NSGlassEffectView, introduced in macOS 26.
-    platforms: [.macOS("26.0")],
+    platforms: [.macOS("15.0")],
     products: [
         .executable(name: "Vidp", targets: ["Vidp"])
     ],
