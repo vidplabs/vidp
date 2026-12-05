@@ -30,7 +30,8 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = c776268ec4719791c9277261284736ee8785acce
           brew install mpv
-          VIDP_APP_BUNDLE="$RUNNER_TEMP/vidp-fixed.app" bash scripts/build.sh
+          VIDP_APP_BUNDLE=vidp-fixed.app bash scripts/build.sh
+          mv vidp-fixed.app "$RUNNER_TEMP/vidp-fixed.app"
       - name: Capture the proposed play controls
         shell: bash
         run: |
