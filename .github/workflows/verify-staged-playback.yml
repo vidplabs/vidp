@@ -1,177 +1,87 @@
-name: Compare Regular and Clear Vidp playback glass
+name: Check the staged Vidp browser download on Sequoia
 on:
   push:
     branches: [verify/v0.20.0-rendered-playback]
 permissions:
   contents: read
-  attestations: read
 jobs:
-  render:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 14
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26]
-        appearance: [light, dark]
-        treatment: [regular, clear]
-    env:
-      GH_TOKEN: ${{ github.token }}
-      APPEARANCE: ${{ matrix.appearance }}
-      PLATFORM: ${{ matrix.os }}
-      TREATMENT: ${{ matrix.treatment }}
+  browser-download:
+    runs-on: macos-15
+    timeout-minutes: 10
     steps:
-      - name: Check out the exact proposed fix
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: a5d2fcf7fc4ab7e84e99762727d8dcbb8585630e
-          persist-credentials: false
-      - name: Build the test-only bundle
+      - name: Verify the exact browser download and its first-launch assessment
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = a5d2fcf7fc4ab7e84e99762727d8dcbb8585630e
-          python3 - <<'PYFIX'
-          import os
-          from pathlib import Path
-          p = Path('Sources/HUDOverlay.swift')
-          s = p.read_text()
-          if os.environ['TREATMENT'] == 'clear':
-              assert s.count('glass.style = .regular') == 1
-              s = s.replace('glass.style = .regular', 'glass.style = .clear')
-          p.write_text(s)
-          PYFIX
-          brew install mpv
-          VIDP_APP_BUNDLE=vidp-fixed.app bash scripts/build.sh
-          mv vidp-fixed.app "$RUNNER_TEMP/vidp-fixed.app"
-      - name: Capture the proposed play controls
-        shell: bash
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/vidp-exact-020"
-          mkdir -p "$work/evidence"
+          work="$RUNNER_TEMP/vidp-browser-download"
+          mkdir -p "$work/evidence" "$work/downloads" "$work/chrome/Default"
           cd "$work"
           sw_vers | tee evidence/host.txt
-          [[ "$(sw_vers -productVersion)" == "${PLATFORM#macos-}."* ]]
-          bundle="$RUNNER_TEMP/vidp-fixed.app"
-          echo "Source commit: a5d2fcf7fc4ab7e84e99762727d8dcbb8585630e" | tee -a evidence/host.txt
-          echo "Treatment: $TREATMENT" | tee -a evidence/host.txt
-          swift -e 'import AppKit; print("Reduce Transparency:", NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency, "Increase Contrast:", NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)' >> evidence/host.txt
-          codesign --verify --deep --strict "$bundle"
-          defaults write com.vidp.vidp SUEnableAutomaticChecks -bool false
-          if [[ "$APPEARANCE" == dark ]]; then mode=true; else mode=false; fi
-          if observed="$(perl -e 'alarm shift; exec @ARGV' 15 osascript \
-              -e 'tell application "System Events" to tell appearance preferences' \
-              -e "set dark mode to $mode" -e 'get dark mode' -e 'end tell' 2>evidence/appearance-error.txt)"; then
-            echo "System Events reports dark mode: $observed (expected $mode)" | tee -a evidence/host.txt
-          else
-            echo "System appearance switch not confirmed" | tee -a evidence/host.txt
+          [[ "$(sw_vers -productVersion)" == 15.* ]]
+          /usr/sbin/spctl --status | tee evidence/gatekeeper-mode.txt
+          grep -Fx 'assessments enabled' evidence/gatekeeper-mode.txt
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path.cwd()
+          settings = {"download": {"default_directory": str(p / "downloads"), "prompt_for_download": False}}
+          (p / "chrome" / "Default" / "Preferences").write_text(json.dumps(settings))
+          PY
+          chrome='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+          if [[ ! -x "$chrome" ]]; then
+            echo "::error::The runner does not provide Chrome."
+            exit 1
           fi
-          command -v ffmpeg >/dev/null || brew install ffmpeg
-          ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=red:s=640x360:r=12:d=7 \
-            -f lavfi -i color=c=blue:s=640x360:r=12:d=7 \
-            -f lavfi -i color=c=red:s=640x360:r=12:d=25 \
-            -filter_complex '[0:v][1:v][2:v]concat=n=3:v=1:a=0,drawgrid=w=38:h=38:t=4:c=white@0.9' \
-            -c:v libx264 -pix_fmt yuv420p playback-test.mp4
-          cat > inspect.swift <<'SWIFT'
-          import AppKit
-          import CoreGraphics
-          import ImageIO
-
-          if CommandLine.arguments[1] == "window" {
-              let expected = URL(fileURLWithPath: CommandLine.arguments[2]).resolvingSymlinksInPath()
-              let pids = NSRunningApplication.runningApplications(withBundleIdentifier: "com.vidp.vidp")
-                  .filter { $0.bundleURL?.resolvingSymlinksInPath() == expected }.map(\.processIdentifier)
-              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-                  as? [[String: Any]] ?? []
-              for window in windows {
-                  guard let pid = window[kCGWindowOwnerPID as String] as? Int32, pids.contains(pid),
-                      window[kCGWindowLayer as String] as? Int == 0,
-                      let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
-                      (bounds["Width"] ?? 0) >= 250, (bounds["Height"] ?? 0) >= 180,
-                      let number = window[kCGWindowNumber as String] as? Int else { continue }
-                  if CommandLine.arguments.count > 3 {
-                      let mode = CommandLine.arguments[3]
-                      if mode == "reveal", let x = bounds["X"], let y = bounds["Y"],
-                         let width = bounds["Width"], let height = bounds["Height"] {
-                          let outside = CGPoint(x: max(0, x - 4), y: max(0, y - 4))
-                          let inside = CGPoint(x: x + width * 0.45, y: y + height * 0.42)
-                          for point in [outside, inside] {
-                              CGWarpMouseCursorPosition(point)
-                              CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
-                                      mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
-                              Thread.sleep(forTimeInterval: 0.20)
-                          }
-                      } else if mode == "settings" || mode == "pause" {
-                          for down in [true, false] {
-                              let event = CGEvent(keyboardEventSource: nil, virtualKey: mode == "pause" ? 49 : 43, keyDown: down)
-                              if mode == "settings" { event?.flags = .maskCommand }
-                              event?.postToPid(pid)
-                          }
-                      }
-                  }
-                  print(number)
-                  exit(0)
-              }
-              exit(1)
-          }
-          let url = URL(fileURLWithPath: CommandLine.arguments[2])
-          let side = 64
-          var rgba = [UInt8](repeating: 0, count: side * side * 4)
-          guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { exit(1) }
-          rgba.withUnsafeMutableBytes { buffer in
-              guard let context = CGContext(data: buffer.baseAddress, width: side, height: side,
-                  bitsPerComponent: 8, bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
-                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { exit(1) }
-              context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
-          }
-          var red = 0, blue = 0
-          for y in 12..<52 {
-              for x in 12..<52 {
-                  let i = (y * side + x) * 4
-                  let r = Int(rgba[i]), g = Int(rgba[i + 1]), b = Int(rgba[i + 2])
-                  if r > 140 && r - max(g, b) > 75 { red += 1 }
-                  if b > 140 && b - max(g, r) > 75 { blue += 1 }
-              }
-          }
-          print(red >= 650 ? "red" : blue >= 650 ? "blue" : "other")
-          SWIFT
-          swiftc inspect.swift -o inspect
-          open -n "$bundle" --args "$work/playback-test.mp4"
-          phases=""
-          for tick in $(seq 1 32); do
-            if window="$(./inspect window "$bundle")" && \
-              screencapture -x -o -l "$window" evidence/frame.png && \
-              [[ -s evidence/frame.png ]]; then
-              color="$(./inspect frame evidence/frame.png)"
-              if [[ "$color" != other && "$phases" != *"$color " ]]; then
-                phases="$phases$color "
-                printf '%s %s\n' "$tick" "$color" | tee -a evidence/frames.txt
-                cp evidence/frame.png "evidence/t${tick}-$color.png"
-              fi
-              [[ "$phases" == "red blue red " ]] && break
-            fi
+          "$chrome" --user-data-dir="$work/chrome" --no-first-run --no-default-browser-check \
+            https://github.com/vidplabs/vidp/releases/download/v0.20.0/vidp.app.zip \
+            >chrome.log 2>&1 &
+          chrome_pid=$!
+          trap 'kill "$chrome_pid" 2>/dev/null || true' EXIT
+          archive="$work/downloads/vidp.app.zip"
+          for tick in $(seq 1 70); do
+            [[ ! -s "$archive" ]] || break
             sleep 1
           done
-          rm -f evidence/frame.png
-          [[ "$phases" == "red blue red " ]] || {
-            echo "::error::Could not verify changing rendered frames in the staged app on $PLATFORM ($APPEARANCE). Observed: $phases"
+          if [[ ! -s "$archive" ]]; then
+            echo "::error::Chrome did not finish downloading the staged release."
+            tail -20 chrome.log
             exit 1
-          }
-          open -a "$bundle"
-          sleep 0.6
-          window="$(./inspect window "$bundle" pause)"
-          sleep 1.2
-          screencapture -x -o -l "$window" evidence/hud.png
-          window="$(./inspect window "$bundle" settings)"
-          sleep 0.8
-          screencapture -x -o -l "$window" evidence/settings.png
-      - name: Retain only the synthetic playback evidence
+          fi
+          echo 'd1b280f83a7cb2207ac82df236c3e9b658a04a6253253c6ae7b55ad8430a85c0  downloads/vidp.app.zip' \
+            | shasum -a 256 -c | tee evidence/checksum.txt
+          xattr -p com.apple.quarantine "$archive" | tee evidence/zip-quarantine.txt
+          open -a 'Archive Utility' "$archive"
+          app="$work/downloads/vidp.app"
+          for tick in $(seq 1 30); do
+            [[ ! -f "$app/Contents/Info.plist" ]] || break
+            sleep 1
+          done
+          test -f "$app/Contents/Info.plist"
+          xattr -p com.apple.quarantine "$app" | tee evidence/app-quarantine.txt
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == 0.20.0 ]]
+          codesign --verify --deep --strict "$app"
+          set +e
+          /usr/sbin/spctl --assess --type execute --verbose=4 "$app" >evidence/assessment.txt 2>&1
+          assessment=$?
+          open -n -g "$app" >evidence/launch.txt 2>&1
+          launch=$?
+          set -e
+          cat evidence/assessment.txt evidence/launch.txt
+          printf 'assessment exit: %s\nopen exit: %s\n' "$assessment" "$launch" >> evidence/launch.txt
+          sleep 8
+          if ps -axww -o command= | awk -v exe="$app/Contents/MacOS/vidp" '$0 == exe || index($0, exe " ") == 1 { found=1 } END { exit(!found) }'; then
+            echo "::error::The verified quarantined app started without a manual exception."
+            exit 1
+          fi
+          if [[ "$assessment" == 0 ]]; then
+            echo "::error::Gatekeeper accepted the app assessment; the launch result is inconclusive."
+            exit 1
+          fi
+          echo "Quarantined browser download did not launch without approval; the manual Open Anyway step was not exercised." | tee -a evidence/launch.txt
+      - name: Retain Gatekeeper observations
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: vidp-playback-${{ matrix.os }}-${{ matrix.appearance }}-${{ matrix.treatment }}
-          path: ${{ runner.temp }}/vidp-exact-020/evidence
+          name: vidp-sequoia-browser-first-launch
+          path: ${{ runner.temp }}/vidp-browser-download/evidence
           retention-days: 7
-
