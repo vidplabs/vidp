@@ -60,21 +60,33 @@ jobs:
           xattr -p com.apple.quarantine "$app" | tee evidence/app-quarantine.txt
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == 0.20.0 ]]
           codesign --verify --deep --strict "$app"
-          set +e
-          /usr/sbin/spctl --assess --type execute --verbose=4 "$app" >evidence/assessment.txt 2>&1
-          assessment=$?
-          open -n -g "$app" >evidence/launch.txt 2>&1
-          launch=$?
-          set -e
+          python3 - "$app" <<'PYGATE'
+          import pathlib, subprocess, sys
+          app = sys.argv[1]
+          for name, args, timeout in [
+              ("assessment", ["/usr/sbin/spctl", "--assess", "--type", "execute", "--verbose=4", app], 25),
+              ("launch", ["/usr/bin/open", "-n", "-g", app], 25),
+          ]:
+              print("Starting " + name, flush=True)
+              with pathlib.Path(f"evidence/{name}.txt").open("w") as output:
+                  try:
+                      rc = subprocess.run(args, stdout=output, stderr=subprocess.STDOUT, timeout=timeout).returncode
+                  except subprocess.TimeoutExpired:
+                      output.write(f"Timed out after {timeout} seconds.\n")
+                      rc = 124
+              pathlib.Path(f"evidence/{name}.status").write_text(f"{rc}\n")
+              print(f"{name} exit: {rc}", flush=True)
+          PYGATE
           cat evidence/assessment.txt evidence/launch.txt
-          printf 'assessment exit: %s\nopen exit: %s\n' "$assessment" "$launch" >> evidence/launch.txt
+          assessment="$(cat evidence/assessment.status)"
+          launch="$(cat evidence/launch.status)"
           sleep 8
           if ps -axww -o command= | awk -v exe="$app/Contents/MacOS/vidp" '$0 == exe || index($0, exe " ") == 1 { found=1 } END { exit(!found) }'; then
             echo "::error::The verified quarantined app started without a manual exception."
             exit 1
           fi
-          if [[ "$assessment" == 0 ]]; then
-            echo "::error::Gatekeeper accepted the app assessment; the launch result is inconclusive."
+          if [[ "$assessment" == 0 || "$assessment" == 124 ]] || ! grep -Eiq "rejected|not notarized|not accepted" evidence/assessment.txt; then
+            echo "::error::Gatekeeper never returned an explicit rejection; the launch result is inconclusive."
             exit 1
           fi
           echo "Quarantined browser download did not launch without approval; the manual Open Anyway step was not exercised." | tee -a evidence/launch.txt
