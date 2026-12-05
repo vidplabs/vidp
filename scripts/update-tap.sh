@@ -31,7 +31,6 @@ if [ "$MODE" != --checksum-only ]; then
     esac
 fi
 
-# A bare symbol is an exact match in older supported Homebrew versions.
 CASK=$(cat <<EOF
 # frozen_string_literal: true
 
@@ -51,7 +50,8 @@ cask "vidp" do
 
   auto_updates true
   depends_on arch: :arm64
-  depends_on macos: ">= :${CASK_MACOS:-}"
+  # Older Homebrew matches bare macOS symbols exactly.
+  depends_on macos: (MacOSRequirement.respond_to?(:parse) ? :${CASK_MACOS:-} : ">= :${CASK_MACOS:-}")
 
   app "vidp.app"
 
