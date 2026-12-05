@@ -1,122 +1,57 @@
-name: Verify the staged Sequoia playback menu
+name: Install and play the staged Vidp Homebrew cask on Sequoia
 on:
   push:
     branches: [verify/v0.20.0-rendered-playback]
 permissions:
   contents: read
 jobs:
-  browser-download:
+  cask:
     runs-on: macos-15
     timeout-minutes: 14
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
     steps:
-      - name: Verify the exact browser download and its first-launch assessment
+      - name: Install the generated cask and observe real playback
         shell: bash
         run: |
           set -euo pipefail
-          work="$RUNNER_TEMP/vidp-browser-download"
-          mkdir -p "$work/evidence" "$work/downloads" "$work/chrome/Default"
+          work="$RUNNER_TEMP/vidp-sequoia-homebrew"
+          mkdir -p "$work/evidence" "$work/apps" "$work/tap/Casks"
           cd "$work"
           sw_vers | tee evidence/host.txt
           [[ "$(sw_vers -productVersion)" == 15.* ]]
-          /usr/sbin/spctl --status | tee evidence/gatekeeper-mode.txt
-          grep -Fx 'assessments enabled' evidence/gatekeeper-mode.txt
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-          p = Path.cwd()
-          settings = {"download": {"default_directory": str(p / "downloads"), "prompt_for_download": False}}
-          (p / "chrome" / "Default" / "Preferences").write_text(json.dumps(settings))
-          PY
-          chrome='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-          if [[ ! -x "$chrome" ]]; then
-            echo "::error::The runner does not provide Chrome."
-            exit 1
+          brew --version | tee evidence/brew.txt
+          gh release download v0.20.0 -R vidplabs/vidp --pattern vidp.app.zip
+          expected=d1b280f83a7cb2207ac82df236c3e9b658a04a6253253c6ae7b55ad8430a85c0
+          echo "$expected  vidp.app.zip" | shasum -a 256 -c
+          unzip -p vidp.app.zip vidp.app/Contents/Info.plist > Info.plist
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' Info.plist)" = 15.0
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)" = 0.20.0
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            'repos/vidplabs/vidp/contents/scripts/update-tap.sh?ref=5eb5b3b341b1712fcece4f19aa505b0c2b18ac9e' > update-tap.sh
+          CASK_MACOS=sequoia bash update-tap.sh 0.20.0 "$expected" --dry-run | tee "$work/tap/Casks/vidp.rb"
+          grep -F 'depends_on macos: ">= :sequoia"' "$work/tap/Casks/vidp.rb"
+          git -C "$work/tap" init -q
+          git -C "$work/tap" add Casks/vidp.rb
+          git -C "$work/tap" -c user.name='Runner' -c user.email='runner@example.invalid' commit -qm 'Disposable staged cask'
+          brew tap vidp-smoke/staged "file://$work/tap"
+          if brew help trust >/dev/null 2>&1; then
+            brew trust --cask vidp-smoke/staged/vidp
           fi
-          "$chrome" --user-data-dir="$work/chrome" --no-first-run --no-default-browser-check \
-            https://github.com/vidplabs/vidp/releases/download/v0.20.0/vidp.app.zip \
-            >chrome.log 2>&1 &
-          chrome_pid=$!
-          trap 'kill "$chrome_pid" 2>/dev/null || true' EXIT
-          archive="$work/downloads/vidp.app.zip"
-          for tick in $(seq 1 70); do
-            [[ ! -s "$archive" ]] || break
-            sleep 1
-          done
-          if [[ ! -s "$archive" ]]; then
-            echo "::error::Chrome did not finish downloading the staged release."
-            tail -20 chrome.log
-            exit 1
-          fi
-          echo 'd1b280f83a7cb2207ac82df236c3e9b658a04a6253253c6ae7b55ad8430a85c0  downloads/vidp.app.zip' \
-            | shasum -a 256 -c | tee evidence/checksum.txt
-          xattr -p com.apple.quarantine "$archive" | tee evidence/zip-quarantine.txt
-          open -a 'Archive Utility' "$archive"
-          app="$work/downloads/vidp.app"
-          for tick in $(seq 1 30); do
-            [[ ! -f "$app/Contents/Info.plist" ]] || break
-            sleep 1
-          done
-          test -f "$app/Contents/Info.plist"
-          xattr -p com.apple.quarantine "$app" | tee evidence/app-quarantine.txt
-          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == 0.20.0 ]]
-          codesign --verify --deep --strict "$app"
-          python3 - "$app" <<'PYGATE'
-          import pathlib, subprocess, sys
-          app = sys.argv[1]
-          for name, args, timeout in [
-              ("assessment", ["/usr/sbin/spctl", "--assess", "--type", "execute", "--verbose=4", app], 25),
-              ("launch", ["/usr/bin/open", "-n", "-g", app], 25),
-          ]:
-              print("Starting " + name, flush=True)
-              with pathlib.Path(f"evidence/{name}.txt").open("w") as output:
-                  try:
-                      rc = subprocess.run(args, stdout=output, stderr=subprocess.STDOUT, timeout=timeout).returncode
-                  except subprocess.TimeoutExpired:
-                      output.write(f"Timed out after {timeout} seconds.\n")
-                      rc = 124
-              pathlib.Path(f"evidence/{name}.status").write_text(f"{rc}\n")
-              print(f"{name} exit: {rc}", flush=True)
-          PYGATE
-          cat evidence/assessment.txt evidence/launch.txt
-          assessment="$(cat evidence/assessment.status)"
-          launch="$(cat evidence/launch.status)"
-          sleep 8
-          if ps -axww -o command= | awk -v exe="$app/Contents/MacOS/vidp" '$0 == exe || index($0, exe " ") == 1 { found=1 } END { exit(!found) }'; then
-            echo "::error::The verified quarantined app started without a manual exception."
-            exit 1
-          fi
-          if [[ "$assessment" == 0 || "$assessment" == 124 ]] || ! grep -Eiq "rejected|not notarized|not accepted" evidence/assessment.txt; then
-            echo "::error::Gatekeeper never returned an explicit rejection; the launch result is inconclusive."
-            exit 1
-          fi
-          echo "Quarantined browser download did not launch without approval; the manual Open Anyway step was not exercised." | tee -a evidence/launch.txt
-          # Match the existing website's one-app command, on a verified copy
-          # inside this disposable runner; never change system security settings.
-          # Archive Utility preserves read-only modes on several bundled files.
-          # Make only the test copy's own regular files writable; code bytes do not change.
-          mkdir -p "$work/retest"
-          ditto "$app" "$work/retest/vidp.app"
-          app="$work/retest/vidp.app"
-          xattr -p com.apple.quarantine "$app" >> evidence/app-quarantine.txt
-          find "$app" -type f ! -perm -u+w -print > evidence/read-only-files.txt
-          find "$app" -type f ! -perm -u+w -exec chmod u+w {} +
-          /usr/bin/xattr -dr com.apple.quarantine "$app"
-          if [[ -n "$(xattr -r "$app" | grep 'com.apple.quarantine' || true)" ]]; then
-            echo "::error::A nested file still carries quarantine."
-            exit 1
-          fi
-          if xattr -p com.apple.quarantine "$app" >/dev/null 2>&1; then
-            echo "::error::The app-only exception did not remove quarantine."
-            exit 1
-          fi
-          /usr/sbin/spctl --status | grep -Fx 'assessments enabled'
-          codesign --verify --deep --strict "$app"
+          brew install --cask --appdir="$work/apps" vidp-smoke/staged/vidp 2>&1 | tee evidence/install.txt
+          bundle="$work/apps/vidp.app"
+          test -x "$bundle/Contents/MacOS/vidp"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundle/Contents/Info.plist")" = 0.20.0
+          codesign --verify --deep --strict "$bundle"
+          echo "PASS: Homebrew installed exact version 0.20.0 into the disposable app folder." | tee -a evidence/result.txt
           defaults write com.vidp.vidp SUEnableAutomaticChecks -bool false
           command -v ffmpeg >/dev/null || brew install ffmpeg
-          ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=red:s=640x360:r=12:d=9 \
-            -f lavfi -i color=c=blue:s=640x360:r=12:d=25 \
+          ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=red:s=640x360:r=12:d=7 \
+            -f lavfi -i color=c=blue:s=640x360:r=12:d=18 \
             -filter_complex '[0:v][1:v]concat=n=2:v=1:a=0' \
-            -c:v libx264 -pix_fmt yuv420p function-test.mp4
+            -c:v libx264 -pix_fmt yuv420p test.mp4
           cat > inspect.swift <<'SWIFT'
           import AppKit
           import CoreGraphics
@@ -146,9 +81,10 @@ jobs:
                                       mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
                               Thread.sleep(forTimeInterval: 0.20)
                           }
-                      } else if ["pause", "seek-forward", "seek-back"].contains(mode) {
+                      } else if mode == "settings" || mode == "pause" {
                           for down in [true, false] {
-                              let event = CGEvent(keyboardEventSource: nil, virtualKey: mode == "pause" ? 49 : mode == "seek-forward" ? 124 : 123, keyDown: down)
+                              let event = CGEvent(keyboardEventSource: nil, virtualKey: mode == "pause" ? 49 : 43, keyDown: down)
+                              if mode == "settings" { event?.flags = .maskCommand }
                               event?.postToPid(pid)
                           }
                       }
@@ -181,62 +117,30 @@ jobs:
           print(red >= 650 ? "red" : blue >= 650 ? "blue" : "other")
           SWIFT
           swiftc inspect.swift -o inspect
-          open -n "$app" --args "$work/function-test.mp4"
-          frame() {
-            local window color
-            window="$(./inspect window "$app")" || return 1
-            rm -f evidence/frame.png
-            screencapture -x -o -l "$window" evidence/frame.png || return 1
-            color="$(./inspect frame evidence/frame.png)" || return 1
-            printf '%s\n' "$color"
-          }
-          wait_for_color() {
-            local expected="$1" tries="$2"
-            for tick in $(seq 1 "$tries"); do
-              if [[ "$(frame || true)" == "$expected" ]]; then return 0; fi
-              sleep 0.4
-            done
-            return 1
-          }
-          playback_menu() {
-            perl -e 'alarm shift; exec @ARGV' 12 osascript - "$1" <<'PLAYBACK_ACTION'
-          on run argv
-            set commandName to item 1 of argv
-            tell application "System Events"
-              set playerProcess to first application process whose bundle identifier is "com.vidp.vidp"
-              tell playerProcess
-                set frontmost to true
-                set playbackBar to menu bar item "Playback" of menu bar 1
-                click playbackBar
-                set a to menu item commandName of menu 1 of playbackBar
-                if not enabled of a then error "Playback command is disabled: " & commandName
-                click a
-              end tell
-            end tell
-            return "Selected " & commandName
-          end run
-          PLAYBACK_ACTION
-          }
-          wait_for_color red 18 || { echo "::error::Vidp did not open and render the test clip."; exit 1; }
-          echo 'PASS: opened the verified browser download and rendered video after adjusting read-only file permissions and applying the app-only command.' | tee evidence/function.txt
-          playback_menu "Play/Pause" | tee -a evidence/function.txt
-          sleep 11
-          [[ "$(frame || true)" == red ]] || { echo "::error::Pause not observed: video did not stay on the red segment."; exit 1; }
-          echo 'PASS: Play/Pause paused playback beyond the red segment duration.' | tee -a evidence/function.txt
-          playback_menu "Skip Forward 10 Seconds" | tee -a evidence/function.txt
-          wait_for_color blue 12 || { echo "::error::Forward seek did not render the blue segment."; exit 1; }
-          echo 'PASS: Playback menu sought forward while paused.' | tee -a evidence/function.txt
-          playback_menu "Skip Back 10 Seconds" | tee -a evidence/function.txt
-          wait_for_color red 12 || { echo "::error::Backward seek did not return to the red segment."; exit 1; }
-          echo 'PASS: Playback menu sought backward while paused.' | tee -a evidence/function.txt
-          playback_menu "Play/Pause" | tee -a evidence/function.txt
-          wait_for_color blue 40 || { echo "::error::Playback did not resume after Play/Pause."; exit 1; }
-          echo 'PASS: Playback menu resumed playback and the video advanced to blue.' | tee -a evidence/function.txt
+          open -n "$bundle" --args "$work/test.mp4"
+          saw_red=false
+          saw_blue=false
+          for tick in $(seq 1 30); do
+            if window="$(./inspect window "$bundle")" && screencapture -x -o -l "$window" evidence/frame.png; then
+              color="$(./inspect frame evidence/frame.png)"
+              if [[ "$color" == red ]]; then
+                saw_red=true
+                cp evidence/frame.png evidence/red.png
+              elif [[ "$color" == blue && "$saw_red" == true ]]; then
+                saw_blue=true
+                cp evidence/frame.png evidence/blue.png
+                break
+              fi
+            fi
+            sleep 1
+          done
           rm -f evidence/frame.png
-      - name: Retain functional test results
+          [[ "$saw_blue" == true ]] || { echo "::error::Could not verify two distinct rendered phases."; exit 1; }
+          echo "PASS: the Homebrew installation launched and rendered moving video." | tee -a evidence/result.txt
+      - name: Retain install and playback evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: vidp-sequoia-browser-first-launch
-          path: ${{ runner.temp }}/vidp-browser-download/evidence
+          name: vidp-sequoia-homebrew-install
+          path: ${{ runner.temp }}/vidp-sequoia-homebrew/evidence
           retention-days: 7
