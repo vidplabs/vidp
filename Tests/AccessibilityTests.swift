@@ -110,6 +110,7 @@ final class AccessibilityTests: XCTestCase {
         _ = NSApplication.shared
         let button = PlayerControlButton(title: "Test", target: nil, action: nil)
         let surface = HUDOverlayView.HUDControlSurface(button: button, width: 56, height: 40)
+        XCTAssertEqual(button.contentTintColor, .labelColor)
         if #available(macOS 26, *) {
             XCTAssertTrue(surface.view is NSGlassEffectView)
             XCTAssertFalse(button.usesHUDVibrancy)
@@ -119,11 +120,13 @@ final class AccessibilityTests: XCTestCase {
         }
 
         surface.updateAccessibility(reduceTransparency: true, increaseContrast: true)
+        XCTAssertEqual(button.contentTintColor, .white)
         XCTAssertEqual(surface.view.layer?.backgroundColor, NSColor.black.cgColor)
         XCTAssertEqual(surface.view.layer?.cornerRadius, 20)
         XCTAssertEqual(surface.view.layer?.borderWidth, 2)
 
         surface.updateAccessibility(reduceTransparency: false, increaseContrast: false)
+        XCTAssertEqual(button.contentTintColor, .labelColor)
         XCTAssertNil(surface.view.layer?.backgroundColor)
         XCTAssertEqual(surface.view.layer?.borderWidth, 0)
     }
