@@ -83,10 +83,6 @@ jobs:
           find "$RES" -type f | LC_ALL=C sort > bundle-licence-files.txt
           cat "$RES/SOURCES.txt"
 
-      - name: Verify bundled binaries and launch on macOS 15
-        if: matrix.runner == 'macos-15'
-        run: bash scripts/smoke-macos15-bundle.sh vidp.app
-
       - name: Retain bundle licence audit evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -98,6 +94,10 @@ jobs:
             vidp.app/Contents/Resources/licenses/vingine/
             bundle-licence-files.txt
           if-no-files-found: error
+
+      - name: Verify bundled binaries and launch on macOS 15
+        if: matrix.runner == 'macos-15'
+        run: bash scripts/smoke-macos15-bundle.sh vidp.app
 
 
   # Preserve the existing required check name while requiring both runners.

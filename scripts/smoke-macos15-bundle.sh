@@ -48,18 +48,45 @@ while IFS= read -r -d '' binary; do
 done < "$inventory"
 [[ "$checked" -gt 0 && "$incompatible" -eq 0 ]]
 
-# Start the bundled executable on the hosted GUI session. This exercises
-# dyld and initial AppKit setup; it does not stand in for a playback test.
-launch_log=$(mktemp)
-"$executable" > "$launch_log" 2>&1 &
-pid=$!
-trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -f "$inventory" "$launch_log"' EXIT
+# Open the bundle through Launch Services, like opening it in Finder.
+# Match the exact executable path so an unrelated Vidp process cannot pass.
+find_bundle_pid() {
+    ps -ww -ax -o pid= -o command= | awk -v exe="$executable" '
+        { pid = $1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "") }
+        $0 == exe || index($0, exe " ") == 1 { if (!found++) print pid }
+    '
+}
+
+if [[ -n "$(find_bundle_pid)" ]]; then
+    echo "::error::The smoke-test bundle is already running"
+    exit 1
+fi
+pid=''
+cleanup() {
+    if [[ -n "$pid" && "$(find_bundle_pid)" == "$pid" ]]; then
+        kill "$pid" 2>/dev/null || true
+    fi
+    rm -f "$inventory"
+}
+trap cleanup EXIT
+if ! /usr/bin/open -n -g "$app"; then
+    echo "::error::Launch Services could not open Vidp on macOS $host"
+    exit 1
+fi
+for (( tick = 0; tick < 15; tick++ )); do
+    pid=$(find_bundle_pid)
+    [[ -z "$pid" ]] || break
+    sleep 1
+done
+if [[ -z "$pid" ]]; then
+    echo "::error::Launch Services did not start the expected Vidp bundle on macOS $host"
+    exit 1
+fi
 for (( tick = 0; tick < 8; tick++ )); do
     sleep 1
-    if ! kill -0 "$pid" 2>/dev/null; then
-        cat "$launch_log"
+    if [[ "$(find_bundle_pid)" != "$pid" ]]; then
         echo "::error::Vidp exited during launch on macOS $host"
         exit 1
     fi
 done
-echo "Vidp stayed running for 8 seconds on macOS $host after checking $checked Mach-O files."
+echo "Launch Services opened Vidp (PID $pid), which stayed running for 8 seconds on macOS $host after checking $checked Mach-O files."
