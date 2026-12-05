@@ -1,0 +1,175 @@
+name: Verify held volume keys on the staged Vidp patch
+on:
+  push:
+    branches: [verify/v0.20.1-volume-smoke]
+permissions:
+  contents: read
+  attestations: read
+jobs:
+  hold:
+    runs-on: macos-26
+    timeout-minutes: 14
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Compare stable and candidate archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          sw_vers
+          [[ "$(gh release view -R vidplabs/vidp --json tagName --jq .tagName)" == v0.20.0 ]]
+          [[ "$(gh release view v0.20.1 -R vidplabs/vidp --json isPrerelease,isDraft --jq '.isPrerelease and (.isDraft|not)')" == true ]]
+          cat > hold.swift <<'SWIFT'
+          import AppKit
+          import CoreGraphics
+          import CoreMedia
+          import CoreVideo
+          import ScreenCaptureKit
+
+          final class Frames: NSObject, SCStreamOutput, @unchecked Sendable {
+              var times: [Double] = []
+              var last: [UInt8] = []
+              func stream(_ stream: SCStream, didOutputSampleBuffer s: CMSampleBuffer, of type: SCStreamOutputType) {
+                  guard type == .screen, let b = s.imageBuffer else { return }
+                  CVPixelBufferLockBaseAddress(b, .readOnly)
+                  defer { CVPixelBufferUnlockBaseAddress(b, .readOnly) }
+                  guard let ptr = CVPixelBufferGetBaseAddress(b)?.assumingMemoryBound(to: UInt8.self) else { return }
+                  let h = CVPixelBufferGetHeight(b), w = CVPixelBufferGetWidth(b), stride = CVPixelBufferGetBytesPerRow(b)
+                  var sample: [UInt8] = []
+                  for y in strideRange(h * 3 / 10, h * 6 / 10, 5) {
+                      for x in strideRange(w / 10, w / 3, 5) { sample.append(ptr[y * stride + 4 * x + 1] / 8) }
+                  }
+                  if sample != last {
+                      times.append(CMSampleBufferGetPresentationTimeStamp(s).seconds)
+                      last = sample
+                  }
+              }
+
+              private func strideRange(_ start: Int, _ end: Int, _ step: Int) -> StrideTo<Int> {
+                  stride(from: start, to: end, by: step)
+              }
+          }
+
+          @main struct Run {
+              static func now() -> Double { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
+              static func sleep(_ ms: Int) async throws { try await Task.sleep(for: .milliseconds(ms)) }
+              static func event(_ key: CGKeyCode, _ down: Bool, _ pid: pid_t, repeatKey: Bool = false) {
+                  let e = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down)!
+                  if repeatKey { e.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+                  e.postToPid(pid)
+              }
+              @MainActor static func measure(_ mode: String, _ pid: pid_t, _ p: Frames, _ q: DispatchQueue) async throws {
+                  let direction = CommandLine.arguments[2]
+                  let key: CGKeyCode = direction == "up" ? 126 : 125
+                  let repeatCount = direction == "up" ? 14 : 13
+                  func send(_ pressed: Bool, _ repeated: Bool = false) throws {
+                      guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                          throw NSError(domain: "Isolated Vidp lost keyboard focus", code: 4)
+                      }
+                      let e = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: pressed)!
+                      if repeated { e.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+                      e.post(tap: .cghidEventTap)
+                  }
+                  func report(_ label: String, _ a: Double, _ b: Double) {
+                      let raw = q.sync { p.times }
+                      let bounds = [a] + raw.filter { $0 >= a && $0 <= b } + [b]
+                      let gaps = zip(bounds, bounds.dropFirst()).map { ($1 - $0) * 1000 }.sorted()
+                      let p95 = gaps[Int(Double(gaps.count - 1) * 0.95)]
+                      print("\(mode) \(direction) \(label) frames=\(bounds.count - 2) p95=\(Int(p95))ms max=\(Int(gaps.last!))ms gaps75=\(gaps.filter { $0 > 75 }.count)")
+                      fflush(stdout)
+                  }
+                  try await sleep(1700)
+                  let a=now()
+                  try await sleep(1350)
+                  let b=now()
+                  try send(true)
+                  defer { try? send(false) }
+                  try await sleep(550)
+                  let c=now()
+                  for _ in 0..<repeatCount {
+                      try send(true, true)
+                      try await sleep(57)
+                  }
+                  let d=now()
+                  try send(false)
+                  try await sleep(150)
+                  report("baseline", a, b)
+                  report("initial press", b, c)
+                  report("held repeats", c, d)
+              }
+              @MainActor static func main() async throws {
+                  _ = NSApplication.shared
+                  _ = CGMainDisplayID()
+                  _ = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
+                  print("post-event=\(CGPreflightPostEventAccess()) capture=\(CGPreflightScreenCaptureAccess())")
+                  if CommandLine.arguments.count == 1 { return }
+                  let bid = CommandLine.arguments[1]
+                  guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first else {
+                      throw NSError(domain: "Isolated Vidp app did not launch", code: 1)
+                  }
+                  defer { _ = app.terminate() }
+                  let pid = app.processIdentifier
+                  _ = app.activate()
+                  let queue = DispatchQueue(label: "cadence")
+                  let probe = Frames()
+                  let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                  guard let window = content.windows.first(where: { $0.owningApplication?.processID == pid && $0.windowLayer == 0 && $0.frame.width > 350 }) else {
+                      throw NSError(domain: "Isolated Vidp window missing from capture", code: 2)
+                  }
+                  let c = SCStreamConfiguration()
+                  c.width = 480
+                  c.height = 270
+                  c.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+                  c.pixelFormat = kCVPixelFormatType_32BGRA
+                  c.showsCursor = false
+                  let stream = SCStream(filter: SCContentFilter(desktopIndependentWindow: window), configuration: c, delegate: nil)
+                  try stream.addStreamOutput(probe, type: .screen, sampleHandlerQueue: queue)
+                  try await stream.startCapture()
+                  try await measure("window", pid, probe, queue)
+                  event(3, true, pid)
+                  event(3, false, pid)
+                  try await sleep(1700)
+                  let after = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                  let maxWidth = after.windows.filter { $0.owningApplication?.processID == pid && $0.windowLayer == 0 }.map(\.frame.width).max() ?? 0
+                  print("window width: \(window.frame.width) -> \(maxWidth)")
+                  if maxWidth > window.frame.width * 1.1 { try await measure("fullscreen", pid, probe, queue) }
+                  try await stream.stopCapture()
+              }
+          }
+
+          SWIFT
+          swiftc -parse-as-library hold.swift -o hold
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          ffmpeg -hide_banner -loglevel error -f lavfi -i 'testsrc2=s=960x540:r=30:d=75,scroll=horizontal=0.012' \
+            -f lavfi -i 'sine=frequency=440:sample_rate=48000:duration=75' \
+            -af volume=0.04 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac pulse.mp4
+          bid=com.vidp.vidp
+          defaults write "$bid" SUEnableAutomaticChecks -bool false
+          for tag in v0.20.0 v0.20.1; do
+            mkdir "$tag"
+            gh release download "$tag" -R vidplabs/vidp -p vidp.app.zip -p vidp.app.zip.sha256 -D "$tag"
+            app="$RUNNER_TEMP/$tag/unpacked/vidp.app"
+            (cd "$tag"; shasum -a 256 -c vidp.app.zip.sha256; gh attestation verify vidp.app.zip --repo vidplabs/vidp --signer-workflow vidplabs/vidp/.github/workflows/release.yml; ditto -x -k vidp.app.zip unpacked)
+            codesign --verify --deep --strict "$app"
+            [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == "${tag#v}" ]]
+            for direction in up down; do
+              echo "::group::$tag held $direction"
+              cp pulse.mp4 "$tag/$direction.mp4"
+              defaults write "$bid" volume -int 50
+              open -n "$app" --args "$RUNNER_TEMP/$tag/$direction.mp4"
+              sleep 4
+              ./hold "$bid" "$direction" > "$tag/$direction.log" 2>&1 || { cat "$tag/$direction.log"; exit 1; }
+              cat "$tag/$direction.log"
+              sleep 1
+              volume=$(defaults read "$bid" volume)
+              echo "Saved volume $volume"
+              if [[ "$direction" == up ]]; then
+                [[ "$volume" == 65 || "$volume" == 80 ]]
+              else
+                [[ "$volume" == 36 || "$volume" == 22 ]]
+              fi
+              echo "::endgroup::"
+            done
+          done
+
