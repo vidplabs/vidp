@@ -211,7 +211,6 @@ final class HUDOverlayView: NSView {
         speedButton.focusRingType = .exterior
         speedButton.setAccessibilityLabel("Playback speed")
         speedButton.setAccessibilityHelp("Activate to cycle through playback speeds.")
-        speedButton.contentTintColor = .white
         speedButton.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
         speedButton.alignment = .center
         speedButton.translatesAutoresizingMaskIntoConstraints = false
@@ -455,11 +454,15 @@ final class HUDOverlayView: NSView {
 
         init(button: PlayerControlButton, width: CGFloat, height: CGFloat) {
             self.button = button
+            // Let AppKit resolve foreground contrast for the surface appearance.
+            button.contentTintColor = .labelColor
             radius = min(width, height) / 2
 
             if #available(macOS 26, *) {
                 let glass = NSGlassEffectView()
                 glass.style = .regular
+                // Keep the media controls legible independent of the window appearance.
+                glass.appearance = NSAppearance(named: .darkAqua)
                 glass.cornerRadius = radius
                 glass.contentView = button
                 view = glass
@@ -470,7 +473,6 @@ final class HUDOverlayView: NSView {
                 material.state = .active
                 material.appearance = NSAppearance(named: .vibrantDark)
                 button.usesHUDVibrancy = true
-                button.contentTintColor = .labelColor
                 button.translatesAutoresizingMaskIntoConstraints = false
                 material.addSubview(button)
                 NSLayoutConstraint.activate([
@@ -494,6 +496,7 @@ final class HUDOverlayView: NSView {
             let needsOverride = reduceTransparency || increaseContrast
             guard isLegacy || needsOverride || appliedAccessibilityAppearance else { return }
             appliedAccessibilityAppearance = needsOverride
+            button.contentTintColor = reduceTransparency ? .white : .labelColor
             // AppKit renders both native effects. Add an opaque backing when
             // requested so no video shows through, and an edge for contrast.
             if isLegacy || needsOverride {
@@ -547,7 +550,6 @@ final class HUDOverlayView: NSView {
         button.toolTip = label
         button.focusRingType = .exterior
         button.isBordered = false
-        button.contentTintColor = .white
         button.wantsLayer = true
 
         return makeControlSurface(button: button, width: diameter, height: diameter)
