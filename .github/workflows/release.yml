@@ -15,6 +15,7 @@ on:
       - 'Package.swift'
       - 'Package.resolved'
       - 'scripts/build.sh'
+      - 'scripts/smoke-macos15-bundle.sh'
       - 'scripts/check-sparkle-release-bundle.sh'
       - 'scripts/component_sources.py'
       - 'scripts/mpv-pkg-config-path.sh'
@@ -66,12 +67,16 @@ permissions:
 jobs:
   preflight:
     if: github.event_name == 'pull_request' || inputs.dry_run
-    runs-on: macos-26
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify the macOS 15 toolchain
+        run: xcodebuild -version
       - name: Verify release source packaging without publication
         run: |
           set -euo pipefail
@@ -82,6 +87,8 @@ jobs:
           test -s "$RES/COMPONENT-SOURCES.md"
           unzip -tq "$RES/SOURCE-RECIPES.zip"
           codesign --verify --deep --strict vidp.app
+      - name: Launch the packaged app and verify its macOS 15 floor
+        run: bash scripts/smoke-macos15-bundle.sh vidp.app
       - name: Check the real Sparkle bundle on release-bump PRs
         if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/v')
         run: |
@@ -175,13 +182,12 @@ jobs:
   prepare:
     needs: release-readiness
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.operation == 'stage'
-    # Build and bundle dependencies on the supported minimum OS so Homebrew
-    # does not silently raise the release's minimum when macos-latest advances.
     runs-on: macos-26
     timeout-minutes: 60
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       build_commit: ${{ steps.checkout.outputs.build_commit }}
+      build_runner: ${{ steps.checkout.outputs.build_runner }}
       legacy_manifest: ${{ steps.resume.outputs.legacy_manifest }}
       legacy_source_index: ${{ steps.resume.outputs.legacy_source_index }}
       legacy_updater: ${{ steps.resume.outputs.legacy_updater }}
@@ -405,13 +411,22 @@ jobs:
 
           pin_bump_commit "$PR_URL"
 
-      - name: Record the exact source commit
+      - name: Record the exact source commit and its build runner
         id: checkout
-        run: echo "build_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          echo "build_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          # Recovery of an older tag keeps the historical macOS 26 runner.
+          minimum=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' Info.plist)
+          if [ "$minimum" = 15.0 ]; then
+            echo "build_runner=macos-15" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_runner=macos-26" >> "$GITHUB_OUTPUT"
+          fi
 
   build:
     needs: prepare
-    runs-on: macos-26
+    runs-on: ${{ needs.prepare.outputs.build_runner }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -427,6 +442,13 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.build_commit }}
           persist-credentials: false
+      - name: Select Xcode 26.3 on macOS 15
+        if: needs.prepare.outputs.build_runner == 'macos-15'
+        run: |
+          set -euo pipefail
+          export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+          xcodebuild -version
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
       # Unlike QuickTodo's SwiftPM build, build.sh links libmpv: the bundle is
       # only self-contained because it copies the dylib closure out of the
       # Cellar, so the runner needs mpv installed before it can build.
@@ -443,6 +465,7 @@ jobs:
           LEGACY_MANIFEST: ${{ needs.prepare.outputs.legacy_manifest }}
           LEGACY_SOURCE_INDEX: ${{ needs.prepare.outputs.legacy_source_index }}
           LEGACY_UPDATER: ${{ needs.prepare.outputs.legacy_updater }}
+          BUILD_RUNNER: ${{ needs.prepare.outputs.build_runner }}
         run: |
           set -euo pipefail
           BUNDLE=vidp.app
@@ -462,6 +485,10 @@ jobs:
             -c "Print :CFBundleShortVersionString" "$BUNDLE/Contents/Info.plist")
           if [ "$BUILT" != "$VERSION" ]; then
             echo "::error::built bundle reports $BUILT but the release is v$VERSION"; exit 1
+          fi
+
+          if [ "$BUILD_RUNNER" = macos-15 ]; then
+            bash scripts/smoke-macos15-bundle.sh "$BUNDLE"
           fi
 
           [ -s "$SOURCE_NOTES" ] || {
@@ -840,6 +867,7 @@ jobs:
           VERSION: ${{ inputs.version }}
           SHA: ${{ steps.promote.outputs.sha }}
           DECISION: ${{ steps.promote.outputs.tap }}
+          CASK_MACOS: ${{ steps.promote.outputs.cask_macos }}
         run: |
           set -euo pipefail
           export TAP_DIR=vidplabs/homebrew-vidp

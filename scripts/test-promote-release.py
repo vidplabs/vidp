@@ -97,7 +97,13 @@ grep -q fixture-signed "$1"
         self.promotion = root / SCRIPT.name
         self.promotion.write_text(SCRIPT.read_text().replace("/usr/libexec/PlistBuddy", "fixture-plist"))
         shutil.copy(SCRIPT.with_name("release-version.sh"), root)
-        self.stub("fixture-plist", "#!/bin/bash\nprintf '%s\\n' fixture-public-key\n")
+        self.stub("fixture-plist", """#!/bin/bash
+if [ "$2" = 'Print :LSMinimumSystemVersion' ]; then
+    echo "${FIXTURE_MINIMUM:-26.0}"
+else
+    echo fixture-public-key
+fi
+""")
 
         assets = root / "assets"
         assets.mkdir()
@@ -160,6 +166,22 @@ grep -q fixture-signed "$1"
         self.assertIn("PATCH", log)
         self.assertIn("/latest", log.split("PATCH")[1])
         self.assertIn("tap=advance", self.output.read_text())
+
+    def test_verified_macos_minimum_drives_cask(self):
+        for minimum, cask in (("15.0", "sequoia"), ("26.0", "tahoe")):
+            with self.subTest(minimum=minimum):
+                result = self.promote(FIXTURE_MINIMUM=minimum)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"cask_macos={cask}\n", self.output.read_text())
+                generated = subprocess.run(
+                    ["bash", str(SCRIPT.with_name("update-tap.sh")), TAG[1:], self.digest, "--dry-run"],
+                    env=dict(os.environ, CASK_MACOS=cask), check=True,
+                    capture_output=True, text=True,
+                )
+                self.assertIn(f'depends_on macos: ">= :{cask}"\n', generated.stdout)
+
+    def test_unsupported_bundle_macos_minimum_blocks_promotion(self):
+        self.assert_blocked(self.promote(FIXTURE_MINIMUM="15.1"), "Unsupported macOS minimum")
 
     def test_mismatching_smoke_checksum(self):
         self.assert_blocked(self.promote(TESTED_SHA="b" * 64), "tested checksum")

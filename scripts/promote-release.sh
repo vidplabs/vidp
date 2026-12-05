@@ -95,6 +95,15 @@ PUBLIC_KEY=$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' Info.plist)
 "$VERIFIER" "$WORK/appcast.xml" "$WORK/$ZIP" "$ROOT/download/$TAG/$ZIP" \
     "$VERSION" "$WORK/Info.plist" "$ROOT/latest/download/appcast.xml"
 
+# The release archive has already passed checksum and signature validation.
+MINIMUM=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$WORK/Info.plist") ||
+    fail "The staged ZIP does not declare a minimum macOS version."
+case "$MINIMUM" in
+    15.0) CASK_MACOS=sequoia ;;
+    26.0) CASK_MACOS=tahoe ;;
+    *) fail "Unsupported macOS minimum for the Homebrew cask: $MINIMUM." ;;
+esac
+
 # Compare numeric versions against all stable releases, not their dates or
 # string order. Do not let a backfill replace a newer feed or tap.
 STABLE=$(gh api --paginate "$API?per_page=100" \
@@ -173,3 +182,4 @@ AFTER=$(release)
     [ "$(jq -r '.draft' <<< "$AFTER")" = false ] &&
     [ "$(tag_commit)" = "$BUILD_SHA" ] || fail "Latest does not match the tested release."
 printf 'tap=%s\nsha=%s\ntap_base=%s\n' "$DECISION" "$TESTED_SHA" "$TAP_BASE" >> "$GITHUB_OUTPUT"
+printf 'cask_macos=%s\n' "$CASK_MACOS" >> "$GITHUB_OUTPUT"

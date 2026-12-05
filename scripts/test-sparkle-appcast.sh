@@ -41,6 +41,14 @@ ditto -c -k --keepParent "$WORK/vidp.app" "$ZIP"
 rm -f "$WORK/key"
 "$VERIFIER" "$APPCAST" "$ZIP" "${PREFIX}vidp.app.zip" "$VERSION" "$PLIST" "$FEED"
 
+MINIMUM=$(plutil -extract LSMinimumSystemVersion raw "$PLIST")
+plutil -replace LSMinimumSystemVersion -string 99.0 "$PLIST"
+if "$VERIFIER" "$APPCAST" "$ZIP" "${PREFIX}vidp.app.zip" "$VERSION" "$PLIST" "$FEED" 2>/dev/null; then
+    echo "error: appcast verifier accepted a mismatched minimum macOS version" >&2
+    exit 1
+fi
+plutil -replace LSMinimumSystemVersion -string "$MINIMUM" "$PLIST"
+
 cp "$ZIP" "$WORK/tampered.zip"
 printf 'X' | dd of="$WORK/tampered.zip" bs=1 seek=0 conv=notrunc 2>/dev/null
 if "$VERIFIER" "$APPCAST" "$WORK/tampered.zip" "${PREFIX}vidp.app.zip" "$VERSION" "$PLIST" "$FEED" 2>/dev/null; then
