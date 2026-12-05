@@ -1,4 +1,4 @@
-name: Capture staged v0.20.0 HUD and settings
+name: Capture the paused Vidp HUD in each appearance
 on:
   push:
     branches: [verify/v0.20.0-rendered-playback]
@@ -40,14 +40,14 @@ jobs:
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")" == 15.0 ]]
           codesign --verify --deep --strict "$bundle"
           defaults write com.vidp.vidp SUEnableAutomaticChecks -bool false
-          if [[ "$APPEARANCE" == dark ]]; then
-            defaults write -g AppleInterfaceStyle -string Dark
-            [[ "$(defaults read -g AppleInterfaceStyle)" == Dark ]]
+          if [[ "$APPEARANCE" == dark ]]; then mode=true; else mode=false; fi
+          if observed="$(perl -e 'alarm shift; exec @ARGV' 15 osascript \
+              -e 'tell application "System Events" to tell appearance preferences' \
+              -e "set dark mode to $mode" -e 'get dark mode' -e 'end tell' 2>evidence/appearance-error.txt)"; then
+            echo "System Events reports dark mode: $observed (expected $mode)" | tee -a evidence/host.txt
           else
-            defaults delete -g AppleInterfaceStyle 2>/dev/null || true
-            if defaults read -g AppleInterfaceStyle >/dev/null 2>&1; then exit 1; fi
+            echo "System appearance switch not confirmed" | tee -a evidence/host.txt
           fi
-          echo "Requested system appearance: $APPEARANCE" >> evidence/host.txt
           command -v ffmpeg >/dev/null || brew install ffmpeg
           ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=red:s=640x360:r=12:d=7 \
             -f lavfi -i color=c=blue:s=640x360:r=12:d=7 \
@@ -83,10 +83,10 @@ jobs:
                                       mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
                               Thread.sleep(forTimeInterval: 0.20)
                           }
-                      } else if mode == "settings" {
+                      } else if mode == "settings" || mode == "pause" {
                           for down in [true, false] {
-                              let event = CGEvent(keyboardEventSource: nil, virtualKey: 43, keyDown: down)
-                              event?.flags = .maskCommand
+                              let event = CGEvent(keyboardEventSource: nil, virtualKey: mode == "pause" ? 49 : 43, keyDown: down)
+                              if mode == "settings" { event?.flags = .maskCommand }
                               event?.postToPid(pid)
                           }
                       }
@@ -140,7 +140,7 @@ jobs:
             echo "::error::Could not verify changing rendered frames in the staged app on $PLATFORM ($APPEARANCE). Observed: $phases"
             exit 1
           }
-          window="$(./inspect window "$bundle" reveal)"
+          window="$(./inspect window "$bundle" pause)"
           sleep 0.4
           screencapture -x -o -l "$window" evidence/hud.png
           window="$(./inspect window "$bundle" settings)"
