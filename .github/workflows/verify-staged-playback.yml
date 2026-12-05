@@ -1,4 +1,4 @@
-name: Compare native Tahoe playback contrast approaches
+name: Compare Regular and Clear Vidp playback glass
 on:
   push:
     branches: [verify/v0.20.0-rendered-playback]
@@ -14,7 +14,7 @@ jobs:
       matrix:
         os: [macos-26]
         appearance: [light, dark]
-        treatment: [automatic, dark-glass]
+        treatment: [regular, clear]
     env:
       GH_TOKEN: ${{ github.token }}
       APPEARANCE: ${{ matrix.appearance }}
@@ -24,24 +24,21 @@ jobs:
       - name: Check out the exact proposed fix
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: c776268ec4719791c9277261284736ee8785acce
+          ref: a5d2fcf7fc4ab7e84e99762727d8dcbb8585630e
           persist-credentials: false
       - name: Build the test-only bundle
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = c776268ec4719791c9277261284736ee8785acce
+          test "$(git rev-parse HEAD)" = a5d2fcf7fc4ab7e84e99762727d8dcbb8585630e
           python3 - <<'PYFIX'
           import os
           from pathlib import Path
           p = Path('Sources/HUDOverlay.swift')
           s = p.read_text()
-          if os.environ['TREATMENT'] == 'automatic':
-              s = s.replace('button.contentTintColor = .labelColor', 'button.contentTintColor = nil', 1)
-              s = s.replace('reduceTransparency ? .white : .labelColor', 'reduceTransparency ? .white : (isLegacy ? .labelColor : nil)')
-              s = s.replace('button.usesHUDVibrancy = true', 'button.usesHUDVibrancy = true\n                button.contentTintColor = .labelColor')
-          else:
-              s = s.replace('glass.style = .regular', 'glass.style = .regular\n                glass.appearance = NSAppearance(named: .darkAqua)')
+          if os.environ['TREATMENT'] == 'clear':
+              assert s.count('glass.style = .regular') == 1
+              s = s.replace('glass.style = .regular', 'glass.style = .clear')
           p.write_text(s)
           PYFIX
           brew install mpv
@@ -57,8 +54,9 @@ jobs:
           sw_vers | tee evidence/host.txt
           [[ "$(sw_vers -productVersion)" == "${PLATFORM#macos-}."* ]]
           bundle="$RUNNER_TEMP/vidp-fixed.app"
-          echo "Source commit: c776268ec4719791c9277261284736ee8785acce" | tee -a evidence/host.txt
+          echo "Source commit: a5d2fcf7fc4ab7e84e99762727d8dcbb8585630e" | tee -a evidence/host.txt
           echo "Treatment: $TREATMENT" | tee -a evidence/host.txt
+          swift -e 'import AppKit; print("Reduce Transparency:", NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency, "Increase Contrast:", NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)' >> evidence/host.txt
           codesign --verify --deep --strict "$bundle"
           defaults write com.vidp.vidp SUEnableAutomaticChecks -bool false
           if [[ "$APPEARANCE" == dark ]]; then mode=true; else mode=false; fi
@@ -73,7 +71,7 @@ jobs:
           ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=red:s=640x360:r=12:d=7 \
             -f lavfi -i color=c=blue:s=640x360:r=12:d=7 \
             -f lavfi -i color=c=red:s=640x360:r=12:d=25 \
-            -filter_complex '[0:v][1:v][2:v]concat=n=3:v=1:a=0' \
+            -filter_complex '[0:v][1:v][2:v]concat=n=3:v=1:a=0,drawgrid=w=38:h=38:t=4:c=white@0.9' \
             -c:v libx264 -pix_fmt yuv420p playback-test.mp4
           cat > inspect.swift <<'SWIFT'
           import AppKit
