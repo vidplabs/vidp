@@ -52,8 +52,9 @@ reinstalling a current copy. If Homebrew skips the cask, use **Check for
 Updates…** or explicitly name it with `brew upgrade --cask vidp` after checking
 the tap version.
 
-> **Apple Silicon only.** Releases are arm64, so the prebuilt binary won't run on
-> Intel. Build from source below if you need x86_64.
+> **Apple Silicon only.** Current prebuilt releases require macOS 15 or later.
+> Older downloads may require a newer macOS version. Build from source below
+> if you need x86_64.
 >
 > Because libmpv and FFmpeg are bundled, an update ships a new copy of them —
 > expect a ~25 MB download per upgrade.
@@ -265,7 +266,8 @@ previous fork build without replacing the official Vidp app.
 
 ## Requirements
 
-- macOS 26+ (Apple Silicon for prebuilt releases; Intel can build from source)
+- macOS 15 (Sequoia) or later for current prebuilt releases
+- Apple Silicon for prebuilt releases; Intel can build from source
 
 Building from source additionally needs [Homebrew](https://brew.sh), the Xcode
 Command Line Tools, libmpv, and pkg-config (`brew install mpv pkg-config`). Release builds bundle
@@ -300,10 +302,12 @@ Future platform shells are planned around the same engine boundary. See the
 
 ## Notes
 
-- The app is ad-hoc signed, not notarized. Cask installs strip the quarantine
-  attribute automatically, so they open normally; a `.zip` you download and
-  unzip by hand needs `xattr -dr com.apple.quarantine /Applications/vidp.app`
-  (or right-click → Open) on first launch.
+- Vidp is ad-hoc signed, not notarized. Homebrew installs handle quarantine.
+  For an official GitHub download, verify the ZIP's SHA-256 before opening it.
+  If macOS blocks first launch because it cannot verify Vidp, try opening the
+  app once, then follow [Apple's Open Anyway steps](https://support.apple.com/en-us/102445)
+  in **System Settings → Privacy & Security**. Do not override a warning that
+  says the app is damaged or contains malware.
 - macOS asks for permission the first time you open a video from **Desktop**,
   **Documents** or **Downloads**. Choose **Allow**, or playback will silently
   sit there doing nothing until you do. Files elsewhere aren't affected.
