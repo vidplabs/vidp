@@ -1,4 +1,4 @@
-name: Capture the paused Vidp HUD in each appearance
+name: Compare stable Tahoe contrast and staged Sequoia dark HUD
 on:
   push:
     branches: [verify/v0.20.0-rendered-playback]
@@ -12,12 +12,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
-        appearance: [light, dark]
+        include:
+          - os: macos-26
+            appearance: light
+            version: 0.19.1
+            floor: "26.0"
+          - os: macos-15
+            appearance: dark
+            version: 0.20.0
+            floor: "15.0"
     env:
       GH_TOKEN: ${{ github.token }}
       APPEARANCE: ${{ matrix.appearance }}
       PLATFORM: ${{ matrix.os }}
+      VERSION: ${{ matrix.version }}
+      FLOOR: ${{ matrix.floor }}
     steps:
       - name: Verify, launch, and record the staged app
         shell: bash
@@ -28,16 +37,21 @@ jobs:
           cd "$work"
           sw_vers | tee evidence/host.txt
           [[ "$(sw_vers -productVersion)" == "${PLATFORM#macos-}."* ]]
-          gh release view v0.20.0 -R vidplabs/vidp --json isPrerelease,isDraft \
-            --jq 'select(.isPrerelease and (.isDraft|not)) | .isPrerelease' | grep -x true
-          gh release download v0.20.0 -R vidplabs/vidp --pattern vidp.app.zip --pattern vidp.app.zip.sha256
+          gh release view "v$VERSION" -R vidplabs/vidp --json isPrerelease,isDraft \
+            --jq 'select(.isDraft|not) | .isPrerelease' | tee evidence/prerelease.txt
+          if [[ "$VERSION" == 0.20.0 ]]; then
+            grep -x true evidence/prerelease.txt
+          else
+            grep -x false evidence/prerelease.txt
+          fi
+          gh release download "v$VERSION" -R vidplabs/vidp --pattern vidp.app.zip --pattern vidp.app.zip.sha256
           shasum -a 256 -c vidp.app.zip.sha256 | tee evidence/checksum.txt
           gh attestation verify vidp.app.zip --repo vidplabs/vidp --signer-workflow vidplabs/vidp/.github/workflows/release.yml
           ditto -x -k vidp.app.zip app
           bundle="$work/app/vidp.app"
           plist="$bundle/Contents/Info.plist"
-          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" == 0.20.0 ]]
-          [[ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")" == 15.0 ]]
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" == "$VERSION" ]]
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")" == "$FLOOR" ]]
           codesign --verify --deep --strict "$bundle"
           defaults write com.vidp.vidp SUEnableAutomaticChecks -bool false
           if [[ "$APPEARANCE" == dark ]]; then mode=true; else mode=false; fi
@@ -51,7 +65,7 @@ jobs:
           command -v ffmpeg >/dev/null || brew install ffmpeg
           ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=red:s=640x360:r=12:d=7 \
             -f lavfi -i color=c=blue:s=640x360:r=12:d=7 \
-            -f lavfi -i color=c=red:s=640x360:r=12:d=10 \
+            -f lavfi -i color=c=red:s=640x360:r=12:d=25 \
             -filter_complex '[0:v][1:v][2:v]concat=n=3:v=1:a=0' \
             -c:v libx264 -pix_fmt yuv420p playback-test.mp4
           cat > inspect.swift <<'SWIFT'
@@ -140,8 +154,10 @@ jobs:
             echo "::error::Could not verify changing rendered frames in the staged app on $PLATFORM ($APPEARANCE). Observed: $phases"
             exit 1
           }
+          open -a "$bundle"
+          sleep 0.6
           window="$(./inspect window "$bundle" pause)"
-          sleep 0.4
+          sleep 1.2
           screencapture -x -o -l "$window" evidence/hud.png
           window="$(./inspect window "$bundle" settings)"
           sleep 0.8
