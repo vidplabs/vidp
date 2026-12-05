@@ -1,4 +1,4 @@
-name: Verify staged v0.20.0 playback
+name: Capture staged v0.20.0 HUD and settings
 on:
   push:
     branches: [verify/v0.20.0-rendered-playback]
@@ -71,6 +71,26 @@ jobs:
                       let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
                       (bounds["Width"] ?? 0) >= 250, (bounds["Height"] ?? 0) >= 180,
                       let number = window[kCGWindowNumber as String] as? Int else { continue }
+                  if CommandLine.arguments.count > 3 {
+                      let mode = CommandLine.arguments[3]
+                      if mode == "reveal", let x = bounds["X"], let y = bounds["Y"],
+                         let width = bounds["Width"], let height = bounds["Height"] {
+                          let outside = CGPoint(x: max(0, x - 4), y: max(0, y - 4))
+                          let inside = CGPoint(x: x + width * 0.45, y: y + height * 0.42)
+                          for point in [outside, inside] {
+                              CGWarpMouseCursorPosition(point)
+                              CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                                      mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
+                              Thread.sleep(forTimeInterval: 0.20)
+                          }
+                      } else if mode == "settings" {
+                          for down in [true, false] {
+                              let event = CGEvent(keyboardEventSource: nil, virtualKey: 43, keyDown: down)
+                              event?.flags = .maskCommand
+                              event?.postToPid(pid)
+                          }
+                      }
+                  }
                   print(number)
                   exit(0)
               }
@@ -120,6 +140,12 @@ jobs:
             echo "::error::Could not verify changing rendered frames in the staged app on $PLATFORM ($APPEARANCE). Observed: $phases"
             exit 1
           }
+          window="$(./inspect window "$bundle" reveal)"
+          sleep 0.4
+          screencapture -x -o -l "$window" evidence/hud.png
+          window="$(./inspect window "$bundle" settings)"
+          sleep 0.8
+          screencapture -x -o -l "$window" evidence/settings.png
       - name: Retain only the synthetic playback evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
