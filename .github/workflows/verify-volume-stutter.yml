@@ -1,0 +1,129 @@
+name: Compare volume-key playback cadence
+on:
+  push:
+    branches: [verify/volume-stutter-ab]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: macos-26
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Measure video cadence while changing volume
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          sw_vers
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          ffmpeg -hide_banner -loglevel error -f lavfi -i 'nullsrc=size=640x360:rate=30:duration=35,geq=lum=if(mod(N\,2)\,142\,102):cb=128:cr=128' \
+            -f lavfi -i 'sine=frequency=440:sample_rate=48000:duration=35' -c:v libx264 -pix_fmt yuv420p -c:a aac pulse.mp4
+          defaults write com.vidp.vidp SUEnableAutomaticChecks -bool false
+          cat > probe.swift <<'SWIFT'
+          import AppKit
+          import CoreGraphics
+          import CoreMedia
+          import CoreVideo
+          import ScreenCaptureKit
+
+          final class Probe: NSObject, SCStreamOutput, @unchecked Sendable {
+              var flips: [Double] = []
+              var light: Bool?
+              func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+                  guard type == .screen, let buffer = sample.imageBuffer else { return }
+                  CVPixelBufferLockBaseAddress(buffer, .readOnly)
+                  defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+                  guard let base = CVPixelBufferGetBaseAddress(buffer)?.assumingMemoryBound(to: UInt8.self) else { return }
+                  let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
+                  let stride = CVPixelBufferGetBytesPerRow(buffer)
+                  let isLight = base[h * 4 / 10 * stride + w / 4 * 4 + 1] >= 124
+                  if light != isLight {
+                      flips.append(CMSampleBufferGetPresentationTimeStamp(sample).seconds)
+                      light = isLight
+                  }
+              }
+          }
+
+          @main struct Main {
+              static func report(_ name: String, _ times: [Double], _ start: Double, _ end: Double) {
+                  let bounds = [start] + times.filter { $0 >= start && $0 <= end } + [end]
+                  let gaps = zip(bounds, bounds.dropFirst()).map { ($1 - $0) * 1000 }.sorted()
+                  print("\(name): intervals=\(gaps.count) p95_ms=\(gaps[Int(Double(gaps.count - 1) * 0.95)]) max_ms=\(gaps.last!) gaps_over_100ms=\(gaps.filter { $0 > 100 }.count)")
+              }
+
+              static func main() async throws {
+                  let pid = Int32(CommandLine.arguments[1])!
+                  let queue = DispatchQueue(label: "frames")
+                  let probe = Probe()
+                  var selected: SCWindow?
+                  for _ in 0..<24 {
+                      let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                      if let window = content.windows.first(where: {
+                          $0.owningApplication?.processID == pid && $0.windowLayer == 0 &&
+                          $0.frame.width > 250 && $0.frame.height > 180
+                      }) {
+                          selected = window
+                          break
+                      }
+                      try await Task.sleep(for: .milliseconds(250))
+                  }
+                  guard let selected else { throw NSError(domain: "Vidp window not found", code: 1) }
+                  let conf = SCStreamConfiguration()
+                  conf.width = 320
+                  conf.height = 200
+                  conf.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+                  conf.pixelFormat = kCVPixelFormatType_32BGRA
+                  conf.showsCursor = false
+                  let stream = SCStream(filter: SCContentFilter(desktopIndependentWindow: selected), configuration: conf, delegate: nil)
+                  try stream.addStreamOutput(probe, type: .screen, sampleHandlerQueue: queue)
+                  try await stream.startCapture()
+                  let now = { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
+                  try await Task.sleep(for: .seconds(2))
+                  let a = now()
+                  try await Task.sleep(for: .seconds(3))
+                  let b = now()
+                  for i in 0..<75 {
+                      let code: CGKeyCode = i % 10 < 5 ? 125 : 126
+                      guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+                            let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
+                          throw NSError(domain: "Could not create events", code: 2)
+                      }
+                      down.postToPid(pid)
+                      up.postToPid(pid)
+                      try await Task.sleep(for: .milliseconds(40))
+                  }
+                  let c = now()
+                  try await Task.sleep(for: .seconds(2))
+                  let d = now()
+                  try await Task.sleep(for: .seconds(3))
+                  let e = now()
+                  try await stream.stopCapture()
+                  let flips = queue.sync { probe.flips }
+                  report("baseline", flips, a, b)
+                  report("volume keys", flips, b, c)
+                  report("recovery", flips, d, e)
+                  guard flips.filter({ $0 >= a && $0 <= b }).count >= 20 else {
+                      throw NSError(domain: "Capture did not confirm baseline playback", code: 3)
+                  }
+              }
+          }
+          SWIFT
+          swiftc -parse-as-library probe.swift -o probe
+          failed=0
+          for tag in v0.18.3 v0.19.0 v0.20.0; do
+            echo "::group::$tag"
+            mkdir -p "$tag"
+            gh release download "$tag" -R vidplabs/vidp -p vidp.app.zip -p vidp.app.zip.sha256 -D "$tag"
+            (cd "$tag"; shasum -a 256 -c vidp.app.zip.sha256; ditto -x -k vidp.app.zip unpacked)
+            cp pulse.mp4 "$tag/pulse.mp4"
+            "$RUNNER_TEMP/$tag/unpacked/vidp.app/Contents/MacOS/vidp" "$RUNNER_TEMP/$tag/pulse.mp4" > "$tag/app.log" 2>&1 &
+            pid=$!
+            if ./probe "$pid"; then :; else tail -30 "$tag/app.log"; failed=1; fi
+            kill -TERM "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            echo "::endgroup::"
+          done
+          exit "$failed"
+
