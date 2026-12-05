@@ -13,16 +13,27 @@ jobs:
     if: github.event_name == 'pull_request'
     uses: vidplabs/.github/.github/workflows/dco.yml@f2f3b77a62c29fe4c23a0a16081a48e44b3b79bb
 
-  test:
-    # The release workflow's own bump PR shows a red X: GitHub runs no jobs
-    # for GITHUB_TOKEN events.
+  test-matrix:
     if: github.actor != 'github-actions[bot]'
-    runs-on: macos-latest
+    name: macOS checks (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Select Xcode 26.3 on macOS 15
+        if: matrix.runner == 'macos-15'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test -d /Applications/Xcode_26.3.app/Contents/Developer
+          echo DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer >> "$GITHUB_ENV"
+
       # The parser's standalone checks do not need libmpv installed.
       - run: ./scripts/test-parser.sh
 
@@ -44,8 +55,9 @@ jobs:
           brew install mpv pkg-config
           # Homebrew keeps keg-only dependencies (libarchive) off the
           # pkg-config path, which pkgconf 3.0.11+ needs to resolve mpv.pc.
-          echo "PKG_CONFIG_PATH=$(./scripts/mpv-pkg-config-path.sh)" >> "$GITHUB_ENV"
-          export PKG_CONFIG_PATH="$(./scripts/mpv-pkg-config-path.sh)"
+          PKG_CONFIG_PATH="$(./scripts/mpv-pkg-config-path.sh)"
+          export PKG_CONFIG_PATH
+          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
           pkg-config --cflags --libs mpv
           swift build -c debug
 
@@ -54,6 +66,13 @@ jobs:
 
       - name: Audit the bundled libraries and notices
         run: |
+          if [[ "${{ matrix.runner }}" == macos-15 ]]; then
+            saved_plist=$(mktemp)
+            cp Info.plist "$saved_plist"
+            trap 'cp "$saved_plist" Info.plist; rm -f "$saved_plist"' EXIT
+            # Test the candidate floor without changing the plist in main.
+            /usr/libexec/PlistBuddy -c 'Set :LSMinimumSystemVersion 15.0' Info.plist
+          fi
           VIDP_WRITE_SOURCE_MANIFEST=1 ./scripts/build.sh
           RES=vidp.app/Contents/Resources
           test -s "$RES/licenses/vingine/LICENSE"
@@ -67,7 +86,7 @@ jobs:
       - name: Retain bundle licence audit evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bundle-licence-audit
+          name: bundle-licence-audit-${{ matrix.runner }}
           path: |
             vidp.app/Contents/Resources/SOURCES.txt
             vidp.app/Contents/Resources/LICENSES.md
@@ -75,3 +94,19 @@ jobs:
             vidp.app/Contents/Resources/licenses/vingine/
             bundle-licence-files.txt
           if-no-files-found: error
+
+      - name: Verify bundled binaries and launch on macOS 15
+        if: matrix.runner == 'macos-15'
+        run: bash scripts/smoke-macos15-bundle.sh vidp.app
+
+
+  # Preserve the existing required check name while requiring both runners.
+  test:
+    if: always() && github.actor != 'github-actions[bot]'
+    needs: test-matrix
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both macOS checks
+        env:
+          MATRIX_RESULT: ${{ needs.test-matrix.result }}
+        run: test "$MATRIX_RESULT" = success
