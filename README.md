@@ -52,8 +52,9 @@ reinstalling a current copy. If Homebrew skips the cask, use **Check for
 Updates…** or explicitly name it with `brew upgrade --cask vidp` after checking
 the tap version.
 
-> **Apple Silicon only.** Releases are arm64, so the prebuilt binary won't run on
-> Intel. Build from source below if you need x86_64.
+> **Apple Silicon only.** Current prebuilt releases require macOS 15 or later.
+> Older downloads may require a newer macOS version. Build from source below
+> if you need x86_64.
 >
 > Because libmpv and FFmpeg are bundled, an update ships a new copy of them —
 > expect a ~25 MB download per upgrade.
@@ -265,7 +266,8 @@ previous fork build without replacing the official Vidp app.
 
 ## Requirements
 
-- macOS 26+ (Apple Silicon for prebuilt releases; Intel can build from source)
+- macOS 15 (Sequoia) or later for both current prebuilt releases and source builds
+- Apple Silicon is required for prebuilt releases; Intel users can build from source
 
 Building from source additionally needs [Homebrew](https://brew.sh), the Xcode
 Command Line Tools, libmpv, and pkg-config (`brew install mpv pkg-config`). Release builds bundle
@@ -300,10 +302,25 @@ Future platform shells are planned around the same engine boundary. See the
 
 ## Notes
 
-- The app is ad-hoc signed, not notarized. Cask installs strip the quarantine
-  attribute automatically, so they open normally; a `.zip` you download and
-  unzip by hand needs `xattr -dr com.apple.quarantine /Applications/vidp.app`
-  (or right-click → Open) on first launch.
+- Vidp is ad-hoc signed, not notarized. For a direct download, get the ZIP and
+  its SHA-256 checksum from the official GitHub release and verify that they
+  match before opening the app. If macOS says it cannot verify Vidp, you can
+  follow [Apple's Open Anyway steps](https://support.apple.com/en-us/102445).
+  Do not override a warning that says the app is damaged or contains malware.
+- For the Terminal alternative, create a **new, empty** folder named
+  `Vidp-Install` in **Downloads**. Put only the verified ZIP there and unzip it
+  in that folder. Confirm that the extracted `vidp.app` is beside the ZIP. The
+  commands make read-only files writable and clear quarantine from that copy
+  only. Once they finish without errors, move that copy to **Applications**
+  and open it.
+
+  ```sh
+  app="$HOME/Downloads/Vidp-Install/vidp.app"
+  test -d "$app/Contents" &&
+    find "$app" -type f ! -perm -u+w -exec chmod u+w {} + &&
+    /usr/bin/xattr -dr com.apple.quarantine "$app"
+  ```
+
 - macOS asks for permission the first time you open a video from **Desktop**,
   **Documents** or **Downloads**. Choose **Allow**, or playback will silently
   sit there doing nothing until you do. Files elsewhere aren't affected.
