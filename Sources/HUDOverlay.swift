@@ -82,15 +82,15 @@ final class HUDOverlayView: NSView {
     private var controlViews: [NSView] = []
     private var isPausedTitleVisible = false
 
-    private var playGlass: NSGlassEffectView!
-    private var rewindGlass: NSGlassEffectView!
-    private var forwardGlass: NSGlassEffectView!
-    private var settingsGlass: NSGlassEffectView!
-    private var nextGlass: NSGlassEffectView!
-    private var muteGlass: NSGlassEffectView!
-    private var audioGlass: NSGlassEffectView!
-    private var subsGlass: NSGlassEffectView!
-    private var speedGlass: NSGlassEffectView!
+    private var playGlass: HUDControlSurface!
+    private var rewindGlass: HUDControlSurface!
+    private var forwardGlass: HUDControlSurface!
+    private var settingsGlass: HUDControlSurface!
+    private var nextGlass: HUDControlSurface!
+    private var muteGlass: HUDControlSurface!
+    private var audioGlass: HUDControlSurface!
+    private var subsGlass: HUDControlSurface!
+    private var speedGlass: HUDControlSurface!
     private var speedButton: NSButton!
     var transportStack: NSStackView!
     var onSettingsToggle: (() -> Void)?
@@ -160,7 +160,7 @@ final class HUDOverlayView: NSView {
             symbol: "goforward.10", label: "Forward 10 seconds", pointSize: 28, diameter: 60,
             action: #selector(forwardTapped))
 
-        transportStack = NSStackView(views: [rewindGlass, playGlass, forwardGlass])
+        transportStack = NSStackView(views: [rewindGlass.view, playGlass.view, forwardGlass.view])
         transportStack.spacing = 44
         transportStack.alignment = .centerY
         transportStack.translatesAutoresizingMaskIntoConstraints = false
@@ -178,8 +178,8 @@ final class HUDOverlayView: NSView {
         let supportGlass = makeTransportButton(
             symbol: "heart", label: "Support Vidp — Buy Me a Coffee", pointSize: 15, diameter: Self.topControlDiameter,
             action: #selector(supportTapped))
-        (supportGlass.contentView as? NSButton)?.toolTip = "Support Vidp — Buy Me a Coffee"
-        let topLeftRow = NSStackView(views: [backGlass, supportGlass])
+        supportGlass.button.toolTip = "Support Vidp — Buy Me a Coffee"
+        let topLeftRow = NSStackView(views: [backGlass.view, supportGlass.view])
         topLeftRow.spacing = 12
         topLeftRow.alignment = .centerY
         topLeftRow.translatesAutoresizingMaskIntoConstraints = false
@@ -211,20 +211,12 @@ final class HUDOverlayView: NSView {
         speedButton.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
         speedButton.alignment = .center
         speedButton.translatesAutoresizingMaskIntoConstraints = false
-        speedGlass = NSGlassEffectView()
-        speedGlass.style = .regular
-        speedGlass.cornerRadius = 20
-        speedGlass.contentView = speedButton
-        speedGlass.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            speedGlass.widthAnchor.constraint(equalToConstant: 56),
-            speedGlass.heightAnchor.constraint(equalToConstant: 40),
-        ])
+        speedGlass = HUDControlSurface(button: speedButton, width: 56, height: 40)
         speedButton.toolTip = "Playback speed"
         let pipGlass = makeTransportButton(
             symbol: "pip.enter", label: "Toggle Picture in Picture", pointSize: 15, diameter: Self.topControlDiameter,
             action: #selector(pipTapped))
-        let topRow = NSStackView(views: [muteGlass, audioGlass, subsGlass, speedGlass, pipGlass])
+        let topRow = NSStackView(views: [muteGlass.view, audioGlass.view, subsGlass.view, speedGlass.view, pipGlass.view])
         topRow.spacing = 12
         topRow.alignment = .centerY
         topRow.translatesAutoresizingMaskIntoConstraints = false
@@ -360,14 +352,14 @@ final class HUDOverlayView: NSView {
         nextGlass = makeTransportButton(
             symbol: "chevron.right.2", label: "Next video", pointSize: 15, diameter: 40,
             action: #selector(nextTapped))
-        nextGlass.isHidden = true
+        nextGlass.view.isHidden = true
         settingsGlass = makeTransportButton(
             symbol: "gearshape", label: "Settings", pointSize: 15, diameter: 40,
             action: #selector(settingsTapped))
         let fullscreenGlass = makeTransportButton(
             symbol: "arrow.up.left.and.arrow.down.right", label: "Toggle full screen", pointSize: 15, diameter: 40,
             action: #selector(fullscreenTapped))
-        let bottomRightRow = NSStackView(views: [nextGlass, settingsGlass, fullscreenGlass])
+        let bottomRightRow = NSStackView(views: [nextGlass.view, settingsGlass.view, fullscreenGlass.view])
         bottomRightRow.spacing = 12
         bottomRightRow.alignment = .centerY
         bottomRightRow.translatesAutoresizingMaskIntoConstraints = false
@@ -444,12 +436,54 @@ final class HUDOverlayView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
+    // Keep the native macOS 26 surface and its original view hierarchy.
+    private struct HUDControlSurface {
+        let view: NSView
+        let button: NSButton
+
+        init(button: NSButton, width: CGFloat, height: CGFloat) {
+            self.button = button
+            let radius = min(width, height) / 2
+
+            if #available(macOS 26, *) {
+                let glass = NSGlassEffectView()
+                glass.style = .regular
+                glass.cornerRadius = radius
+                glass.contentView = button
+                view = glass
+            } else {
+                let material = NSVisualEffectView()
+                material.material = .hudWindow
+                material.blendingMode = .withinWindow
+                material.state = .active
+                material.wantsLayer = true
+                material.layer?.cornerRadius = radius
+                material.layer?.masksToBounds = true
+                button.translatesAutoresizingMaskIntoConstraints = false
+                material.addSubview(button)
+                NSLayoutConstraint.activate([
+                    button.leadingAnchor.constraint(equalTo: material.leadingAnchor),
+                    button.trailingAnchor.constraint(equalTo: material.trailingAnchor),
+                    button.topAnchor.constraint(equalTo: material.topAnchor),
+                    button.bottomAnchor.constraint(equalTo: material.bottomAnchor),
+                ])
+                view = material
+            }
+
+            view.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                view.widthAnchor.constraint(equalToConstant: width),
+                view.heightAnchor.constraint(equalToConstant: height),
+            ])
+        }
+    }
+
     // MARK: - Transport buttons
 
     private func makeTransportButton(
         symbol: String, label: String, pointSize: CGFloat,
         diameter: CGFloat, action: Selector
-    ) -> NSGlassEffectView {
+    ) -> HUDControlSurface {
         let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
         let img =
             NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
@@ -464,17 +498,7 @@ final class HUDOverlayView: NSView {
         button.contentTintColor = .white
         button.wantsLayer = true
 
-        let glass = NSGlassEffectView()
-        glass.style = .regular
-        glass.cornerRadius = diameter / 2
-        glass.contentView = button
-        glass.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            glass.widthAnchor.constraint(equalToConstant: diameter),
-            glass.heightAnchor.constraint(equalToConstant: diameter),
-        ])
-
-        return glass
+        return HUDControlSurface(button: button, width: diameter, height: diameter)
     }
 
     @objc private func rewindTapped() {
@@ -570,11 +594,11 @@ final class HUDOverlayView: NSView {
 
     func updateMuteIcon(muted: Bool) {
         let label = muted ? "Unmute" : "Mute"
-        (muteGlass.contentView as? NSButton)?.setAccessibilityLabel(label)
-        (muteGlass.contentView as? NSButton)?.toolTip = label
+        muteGlass.button.setAccessibilityLabel(label)
+        muteGlass.button.toolTip = label
         let name = muted ? "speaker.slash.fill" : "speaker.wave.2"
         let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
-        (muteGlass.contentView as? NSButton)?.image =
+        muteGlass.button.image =
             NSImage(systemSymbolName: name, accessibilityDescription: nil)?
             .withSymbolConfiguration(config)
     }
@@ -606,7 +630,7 @@ final class HUDOverlayView: NSView {
     }
 
     func refreshNextButton() {
-        nextGlass.isHidden = !(playerView?.delegate?.playerHasNext() ?? false)
+        nextGlass.view.isHidden = !(playerView?.delegate?.playerHasNext() ?? false)
     }
 
     @objc private func subtitleTapped(_ sender: NSButton) {
@@ -622,8 +646,8 @@ final class HUDOverlayView: NSView {
         let tracks = pv.trackList()
         let audioCount = tracks.filter { ($0["type"] as? String) == "audio" }.count
         let subCount = tracks.filter { ($0["type"] as? String) == "sub" }.count
-        audioGlass.isHidden = audioCount <= 1
-        subsGlass.isHidden = subCount == 0
+        audioGlass.view.isHidden = audioCount <= 1
+        subsGlass.view.isHidden = subCount == 0
         refreshNextButton()
     }
 
@@ -747,11 +771,11 @@ final class HUDOverlayView: NSView {
 
     func updatePlayIcon(paused: Bool) {
         let label = paused ? "Play" : "Pause"
-        (playGlass.contentView as? NSButton)?.setAccessibilityLabel(label)
-        (playGlass.contentView as? NSButton)?.toolTip = label
+        playGlass.button.setAccessibilityLabel(label)
+        playGlass.button.toolTip = label
         let name = paused ? "play.fill" : "pause.fill"
         let config = NSImage.SymbolConfiguration(pointSize: 42, weight: .medium)
-        (playGlass.contentView as? NSButton)?.image =
+        playGlass.button.image =
             NSImage(systemSymbolName: name, accessibilityDescription: nil)?
             .withSymbolConfiguration(config)
     }
@@ -1019,9 +1043,9 @@ final class HUDOverlayView: NSView {
             }
             titleCardView.alphaValue = 0
             titleCardView.isHidden = true
-            audioGlass.isHidden = true
-            subsGlass.isHidden = true
-            nextGlass.isHidden = true
+            audioGlass.view.isHidden = true
+            subsGlass.view.isHidden = true
+            nextGlass.view.isHidden = true
         }
     }
 
