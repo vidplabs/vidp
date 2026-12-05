@@ -1,4 +1,4 @@
-name: Validate proposed Tahoe HUD contrast
+name: Compare native Tahoe playback contrast approaches
 on:
   push:
     branches: [verify/v0.20.0-rendered-playback]
@@ -14,10 +14,12 @@ jobs:
       matrix:
         os: [macos-26]
         appearance: [light, dark]
+        treatment: [automatic, dark-glass]
     env:
       GH_TOKEN: ${{ github.token }}
       APPEARANCE: ${{ matrix.appearance }}
       PLATFORM: ${{ matrix.os }}
+      TREATMENT: ${{ matrix.treatment }}
     steps:
       - name: Check out the exact proposed fix
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -29,6 +31,19 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = c776268ec4719791c9277261284736ee8785acce
+          python3 - <<'PYFIX'
+          import os
+          from pathlib import Path
+          p = Path('Sources/HUDOverlay.swift')
+          s = p.read_text()
+          if os.environ['TREATMENT'] == 'automatic':
+              s = s.replace('button.contentTintColor = .labelColor', 'button.contentTintColor = nil', 1)
+              s = s.replace('reduceTransparency ? .white : .labelColor', 'reduceTransparency ? .white : (isLegacy ? .labelColor : nil)')
+              s = s.replace('button.usesHUDVibrancy = true', 'button.usesHUDVibrancy = true\n                button.contentTintColor = .labelColor')
+          else:
+              s = s.replace('glass.style = .regular', 'glass.style = .regular\n                glass.appearance = NSAppearance(named: .darkAqua)')
+          p.write_text(s)
+          PYFIX
           brew install mpv
           VIDP_APP_BUNDLE=vidp-fixed.app bash scripts/build.sh
           mv vidp-fixed.app "$RUNNER_TEMP/vidp-fixed.app"
@@ -43,6 +58,7 @@ jobs:
           [[ "$(sw_vers -productVersion)" == "${PLATFORM#macos-}."* ]]
           bundle="$RUNNER_TEMP/vidp-fixed.app"
           echo "Source commit: c776268ec4719791c9277261284736ee8785acce" | tee -a evidence/host.txt
+          echo "Treatment: $TREATMENT" | tee -a evidence/host.txt
           codesign --verify --deep --strict "$bundle"
           defaults write com.vidp.vidp SUEnableAutomaticChecks -bool false
           if [[ "$APPEARANCE" == dark ]]; then mode=true; else mode=false; fi
@@ -157,7 +173,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: vidp-playback-${{ matrix.os }}-${{ matrix.appearance }}
+          name: vidp-playback-${{ matrix.os }}-${{ matrix.appearance }}-${{ matrix.treatment }}
           path: ${{ runner.temp }}/vidp-exact-020/evidence
           retention-days: 7
 
