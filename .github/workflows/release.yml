@@ -867,6 +867,7 @@ jobs:
           VERSION: ${{ inputs.version }}
           SHA: ${{ steps.promote.outputs.sha }}
           DECISION: ${{ steps.promote.outputs.tap }}
+          CASK_MACOS: ${{ steps.promote.outputs.cask_macos }}
         run: |
           set -euo pipefail
           export TAP_DIR=vidplabs/homebrew-vidp

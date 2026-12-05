@@ -8,6 +8,7 @@
 #   scripts/update-tap.sh <version> <sha256> --dry-run
 #   scripts/update-tap.sh <version> <sha256> --checksum-only
 #
+# Set CASK_MACOS to the minimum derived from the verified bundle (sequoia or tahoe).
 # --dry-run prints the cask to stdout and touches no git, so the generated
 # file can be diffed against the live one.
 #
@@ -22,6 +23,13 @@ TAP=vidplabs/homebrew-vidp   # tap repo containing Casks/vidp.rb
 VERSION=${1:?usage: update-tap.sh <version> <sha256> [--dry-run]}
 SHA256=${2:?usage: update-tap.sh <version> <sha256> [--dry-run]}
 MODE=${3:-}
+
+if [ "$MODE" != --checksum-only ]; then
+    case "${CASK_MACOS:-}" in
+        sequoia|tahoe) ;;
+        *) echo "error: a verified cask minimum (sequoia or tahoe) is required." >&2; exit 1 ;;
+    esac
+fi
 
 CASK=$(cat <<EOF
 # frozen_string_literal: true
@@ -42,7 +50,7 @@ cask "vidp" do
 
   auto_updates true
   depends_on arch: :arm64
-  depends_on macos: :tahoe
+  depends_on macos: :${CASK_MACOS:-}
 
   app "vidp.app"
 
