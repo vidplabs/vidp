@@ -50,6 +50,9 @@ final class ScrubSlider: NSSlider {
 /// Reveal controls before AppKit moves keyboard focus into them.
 final class PlayerControlButton: NSButton {
     var onFocus: (() -> Void)?
+    var usesHUDVibrancy = false
+
+    override var allowsVibrancy: Bool { usesHUDVibrancy || super.allowsVibrancy }
 
     override func becomeFirstResponder() -> Bool {
         onFocus?()
@@ -91,7 +94,7 @@ final class HUDOverlayView: NSView {
     private var audioGlass: HUDControlSurface!
     private var subsGlass: HUDControlSurface!
     private var speedGlass: HUDControlSurface!
-    private var speedButton: NSButton!
+    private var speedButton: PlayerControlButton!
     var transportStack: NSStackView!
     var onSettingsToggle: (() -> Void)?
     var onPiPToggle: (() -> Void)?
@@ -109,6 +112,7 @@ final class HUDOverlayView: NSView {
     private var titleStack: NSStackView!
     private var titleAccentView: ClickThroughStackView!
     private var pausedTitleAccentView: ClickThroughStackView!
+    private var controlSurfaces: [HUDControlSurface] = []
     private var titleLabel: NSTextField!
     private var metaLabel: NSTextField!
     private var pausedTitleLabel: NSTextField!
@@ -211,7 +215,7 @@ final class HUDOverlayView: NSView {
         speedButton.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
         speedButton.alignment = .center
         speedButton.translatesAutoresizingMaskIntoConstraints = false
-        speedGlass = HUDControlSurface(button: speedButton, width: 56, height: 40)
+        speedGlass = makeControlSurface(button: speedButton, width: 56, height: 40)
         speedButton.toolTip = "Playback speed"
         let pipGlass = makeTransportButton(
             symbol: "pip.enter", label: "Toggle Picture in Picture", pointSize: 15, diameter: Self.topControlDiameter,
@@ -364,6 +368,12 @@ final class HUDOverlayView: NSView {
         bottomRightRow.alignment = .centerY
         bottomRightRow.translatesAutoresizingMaskIntoConstraints = false
         addSubview(bottomRightRow)
+        updateControlAccessibility()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(accessibilityDisplayOptionsChanged(_:)),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: NSWorkspace.shared)
+
 
         NSLayoutConstraint.activate([
             titleCardView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -437,13 +447,15 @@ final class HUDOverlayView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     // Keep the native macOS 26 surface and its original view hierarchy.
-    private struct HUDControlSurface {
+    final class HUDControlSurface {
         let view: NSView
         let button: NSButton
+        let radius: CGFloat
+        private var appliedAccessibilityAppearance = false
 
-        init(button: NSButton, width: CGFloat, height: CGFloat) {
+        init(button: PlayerControlButton, width: CGFloat, height: CGFloat) {
             self.button = button
-            let radius = min(width, height) / 2
+            radius = min(width, height) / 2
 
             if #available(macOS 26, *) {
                 let glass = NSGlassEffectView()
@@ -456,9 +468,9 @@ final class HUDOverlayView: NSView {
                 material.material = .hudWindow
                 material.blendingMode = .withinWindow
                 material.state = .active
-                material.wantsLayer = true
-                material.layer?.cornerRadius = radius
-                material.layer?.masksToBounds = true
+                material.appearance = NSAppearance(named: .vibrantDark)
+                button.usesHUDVibrancy = true
+                button.contentTintColor = .labelColor
                 button.translatesAutoresizingMaskIntoConstraints = false
                 material.addSubview(button)
                 NSLayoutConstraint.activate([
@@ -475,6 +487,46 @@ final class HUDOverlayView: NSView {
                 view.widthAnchor.constraint(equalToConstant: width),
                 view.heightAnchor.constraint(equalToConstant: height),
             ])
+        }
+
+        func updateAccessibility(reduceTransparency: Bool, increaseContrast: Bool) {
+            let isLegacy = view is NSVisualEffectView
+            let needsOverride = reduceTransparency || increaseContrast
+            guard isLegacy || needsOverride || appliedAccessibilityAppearance else { return }
+            appliedAccessibilityAppearance = needsOverride
+            // AppKit renders both native effects. Add an opaque backing when
+            // requested so no video shows through, and an edge for contrast.
+            if isLegacy || needsOverride {
+                view.wantsLayer = true
+                view.layer?.cornerRadius = radius
+            }
+            if isLegacy {
+                view.layer?.masksToBounds = true
+            }
+            view.layer?.backgroundColor = reduceTransparency ? NSColor.black.cgColor : nil
+            view.layer?.borderWidth = increaseContrast ? 2 : 0
+            view.layer?.borderColor = increaseContrast ? NSColor.white.cgColor : nil
+        }
+    }
+
+    private func makeControlSurface(
+        button: PlayerControlButton, width: CGFloat, height: CGFloat
+    ) -> HUDControlSurface {
+        let surface = HUDControlSurface(button: button, width: width, height: height)
+        controlSurfaces.append(surface)
+        return surface
+    }
+
+    @objc private func accessibilityDisplayOptionsChanged(_ notification: Notification) {
+        updateControlAccessibility()
+    }
+
+    private func updateControlAccessibility() {
+        let workspace = NSWorkspace.shared
+        for surface in controlSurfaces {
+            surface.updateAccessibility(
+                reduceTransparency: workspace.accessibilityDisplayShouldReduceTransparency,
+                increaseContrast: workspace.accessibilityDisplayShouldIncreaseContrast)
         }
     }
 
@@ -498,7 +550,7 @@ final class HUDOverlayView: NSView {
         button.contentTintColor = .white
         button.wantsLayer = true
 
-        return HUDControlSurface(button: button, width: diameter, height: diameter)
+        return makeControlSurface(button: button, width: diameter, height: diameter)
     }
 
     @objc private func rewindTapped() {

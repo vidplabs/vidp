@@ -39,7 +39,7 @@ enum AppSettings {
             K.hudBold: true,
             K.hudItalic: false,
             K.hudBorderSize: 0.0,
-            K.progressColor: "1.0/1.0/1.0/1.0",
+            K.progressColor: defaultProgressColor,
             K.subFontName: "",
             K.subBold: true,
             K.subItalic: true,
@@ -50,6 +50,11 @@ enum AppSettings {
             K.subShadowOffset: 0.0,
             K.subOverrideASS: true,
         ])
+    }
+
+    private static var defaultProgressColor: String {
+        if #available(macOS 26, *) { return "1.0/1.0/1.0/1.0" }
+        return "" // An unset track fill uses AppKit's system accent.
     }
 
     // MARK: - Read
