@@ -266,8 +266,8 @@ previous fork build without replacing the official Vidp app.
 
 ## Requirements
 
-- macOS 15 (Sequoia) or later for current prebuilt releases
-- Apple Silicon for prebuilt releases; Intel can build from source
+- macOS 15 (Sequoia) or later for both current prebuilt releases and source builds
+- Apple Silicon is required for prebuilt releases; Intel users can build from source
 
 Building from source additionally needs [Homebrew](https://brew.sh), the Xcode
 Command Line Tools, libmpv, and pkg-config (`brew install mpv pkg-config`). Release builds bundle
@@ -307,14 +307,18 @@ Future platform shells are planned around the same engine boundary. See the
   match before opening the app. If macOS says it cannot verify Vidp, you can
   follow [Apple's Open Anyway steps](https://support.apple.com/en-us/102445).
   Do not override a warning that says the app is damaged or contains malware.
-- For the Terminal alternative, unzip the verified ZIP in **Downloads** and
-  leave `vidp.app` there until these commands finish. The first makes any
-  read-only files in that copy writable; the second clears quarantine from
-  that copy only. Then move Vidp to **Applications** and open it.
+- For the Terminal alternative, create a **new, empty** folder named
+  `Vidp-Install` in **Downloads**. Put only the verified ZIP there and unzip it
+  in that folder. Confirm that the extracted `vidp.app` is beside the ZIP. The
+  commands make read-only files writable and clear quarantine from that copy
+  only. Once they finish without errors, move that copy to **Applications**
+  and open it.
 
   ```sh
-  find "$HOME/Downloads/vidp.app" -type f ! -perm -u+w -exec chmod u+w {} + &&
-  /usr/bin/xattr -dr com.apple.quarantine "$HOME/Downloads/vidp.app"
+  app="$HOME/Downloads/Vidp-Install/vidp.app"
+  test -d "$app/Contents" &&
+    find "$app" -type f ! -perm -u+w -exec chmod u+w {} + &&
+    /usr/bin/xattr -dr com.apple.quarantine "$app"
   ```
 
 - macOS asks for permission the first time you open a video from **Desktop**,
