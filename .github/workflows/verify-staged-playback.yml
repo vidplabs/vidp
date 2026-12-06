@@ -1,7 +1,7 @@
-name: Capture the paused Vidp HUD in each appearance
+name: Verify packaged Vidp controls on macOS 15
 on:
   push:
-    branches: [verify/v0.20.0-rendered-playback]
+    branches: [verify/v0.20.0-sequoia-controls]
 permissions:
   contents: read
   attestations: read
@@ -12,14 +12,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        os: [macos-15]
         appearance: [light, dark]
     env:
       GH_TOKEN: ${{ github.token }}
       APPEARANCE: ${{ matrix.appearance }}
       PLATFORM: ${{ matrix.os }}
     steps:
-      - name: Verify, launch, and record the staged app
+      - name: Verify, launch, and record the exact stable app
         shell: bash
         run: |
           set -euo pipefail
@@ -29,7 +29,7 @@ jobs:
           sw_vers | tee evidence/host.txt
           [[ "$(sw_vers -productVersion)" == "${PLATFORM#macos-}."* ]]
           gh release view v0.20.0 -R vidplabs/vidp --json isPrerelease,isDraft \
-            --jq 'select(.isPrerelease and (.isDraft|not)) | .isPrerelease' | grep -x true
+            --jq 'select((.isPrerelease|not) and (.isDraft|not)) | true' | grep -x true
           gh release download v0.20.0 -R vidplabs/vidp --pattern vidp.app.zip --pattern vidp.app.zip.sha256
           shasum -a 256 -c vidp.app.zip.sha256 | tee evidence/checksum.txt
           gh attestation verify vidp.app.zip --repo vidplabs/vidp --signer-workflow vidplabs/vidp/.github/workflows/release.yml
@@ -45,13 +45,15 @@ jobs:
               -e 'tell application "System Events" to tell appearance preferences' \
               -e "set dark mode to $mode" -e 'get dark mode' -e 'end tell' 2>evidence/appearance-error.txt)"; then
             echo "System Events reports dark mode: $observed (expected $mode)" | tee -a evidence/host.txt
+            [[ "$observed" == "$mode" ]]
           else
             echo "System appearance switch not confirmed" | tee -a evidence/host.txt
+            exit 1
           fi
           command -v ffmpeg >/dev/null || brew install ffmpeg
           ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=red:s=640x360:r=12:d=7 \
             -f lavfi -i color=c=blue:s=640x360:r=12:d=7 \
-            -f lavfi -i color=c=red:s=640x360:r=12:d=10 \
+            -f lavfi -i color=c=red:s=640x360:r=12:d=32 \
             -filter_complex '[0:v][1:v][2:v]concat=n=3:v=1:a=0' \
             -c:v libx264 -pix_fmt yuv420p playback-test.mp4
           cat > inspect.swift <<'SWIFT'
@@ -73,19 +75,25 @@ jobs:
                       let number = window[kCGWindowNumber as String] as? Int else { continue }
                   if CommandLine.arguments.count > 3 {
                       let mode = CommandLine.arguments[3]
-                      if mode == "reveal", let x = bounds["X"], let y = bounds["Y"],
+                      if ["reveal","gear"].contains(mode), let x = bounds["X"], let y = bounds["Y"],
                          let width = bounds["Width"], let height = bounds["Height"] {
                           let outside = CGPoint(x: max(0, x - 4), y: max(0, y - 4))
                           let inside = CGPoint(x: x + width * 0.45, y: y + height * 0.42)
+                          if mode == "gear" {
+                              let button = CGPoint(x: x + width - 82, y: y + height - 110)
+                              for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+                                  CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: button, mouseButton: .left)?.post(tap: .cghidEventTap)
+                              }
+                          }
                           for point in [outside, inside] {
                               CGWarpMouseCursorPosition(point)
                               CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
                                       mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
                               Thread.sleep(forTimeInterval: 0.20)
                           }
-                      } else if mode == "settings" || mode == "pause" {
+                      } else if mode == "settings" || mode == "pause" || mode == "seek" {
                           for down in [true, false] {
-                              let event = CGEvent(keyboardEventSource: nil, virtualKey: mode == "pause" ? 49 : 43, keyDown: down)
+                              let event = CGEvent(keyboardEventSource: nil, virtualKey: mode == "pause" ? 49 : (mode == "seek" ? 123 : 43), keyDown: down)
                               if mode == "settings" { event?.flags = .maskCommand }
                               event?.postToPid(pid)
                           }
@@ -140,17 +148,30 @@ jobs:
             echo "::error::Could not verify changing rendered frames in the staged app on $PLATFORM ($APPEARANCE). Observed: $phases"
             exit 1
           }
-          window="$(./inspect window "$bundle" pause)"
-          sleep 0.4
-          screencapture -x -o -l "$window" evidence/hud.png
-          window="$(./inspect window "$bundle" settings)"
-          sleep 0.8
-          screencapture -x -o -l "$window" evidence/settings.png
+          snap() {
+            local window
+            window="$(./inspect window "$bundle" "${2:-none}")"
+            sleep 0.7
+            screencapture -x -o -l "$window" "evidence/$1.png"
+          }
+          # Foreground the exact bundle before shortcuts and reveal the HUD.
+          open -a "$bundle"
+          snap 01-playing reveal
+          snap 02-pause pause
+          snap 03-pause-later reveal
+          snap 04-seek-back seek
+          snap 05-resume pause
+          snap 06-resume-later reveal
+          snap 07-settings-shortcut settings
+          snap 08-settings-followup
+          # Preserve AX menu evidence if System Events has permission on this runner.
+          perl -e 'alarm shift; exec @ARGV' 10 osascript \
+            -e 'tell application "System Events" to tell first application process whose bundle identifier is "com.vidp.vidp" to get name of every menu bar item of menu bar 1' \
+            >evidence/menus.txt 2>evidence/menus-error.txt || true
       - name: Retain only the synthetic playback evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: vidp-playback-${{ matrix.os }}-${{ matrix.appearance }}
+          name: vidp-sequoia-controls-${{ matrix.appearance }}
           path: ${{ runner.temp }}/vidp-exact-020/evidence
           retention-days: 7
-
