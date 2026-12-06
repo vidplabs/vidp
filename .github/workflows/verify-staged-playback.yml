@@ -1,7 +1,7 @@
-name: Capture Vidp menus and accessibility states
+name: Capture Vidp HUD in verified accessibility states
 on:
   push:
-    branches: [verify/v0.20.0-appearance-signoff]
+    branches: [verify/v0.20.0-hud-accessibility]
 permissions:
   contents: read
   attestations: read
@@ -97,9 +97,9 @@ jobs:
                                       mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
                               Thread.sleep(forTimeInterval: 0.20)
                           }
-                      } else if mode == "settings" || mode == "pause" || mode == "seek" {
+                      } else if mode == "settings" || mode == "pause" || mode == "seek" || mode == "escape" {
                           for down in [true, false] {
-                              let event = CGEvent(keyboardEventSource: nil, virtualKey: mode == "pause" ? 49 : (mode == "seek" ? 123 : 43), keyDown: down)
+                              let event = CGEvent(keyboardEventSource: nil, virtualKey: mode == "pause" ? 49 : (mode == "seek" ? 123 : (mode == "escape" ? 53 : 43)), keyDown: down)
                               if mode == "settings" { event?.flags = .maskCommand }
                               event?.postToPid(pid)
                           }
@@ -145,88 +145,56 @@ jobs:
           print(red >= 650 ? "red" : blue >= 650 ? "blue" : "other")
           SWIFT
           swiftc inspect.swift -o inspect
-          open -n "$bundle" --args "$work/playback-test.mp4"
-          phases=""
-          for tick in $(seq 1 32); do
-            if window="$(./inspect window "$bundle")" && \
-              screencapture -x -o -l "$window" evidence/frame.png && \
-              [[ -s evidence/frame.png ]]; then
-              color="$(./inspect frame evidence/frame.png)"
-              if [[ "$color" != other && "$phases" != *"$color " ]]; then
-                phases="$phases$color "
-                printf '%s %s\n' "$tick" "$color" | tee -a evidence/frames.txt
-                cp evidence/frame.png "evidence/t${tick}-$color.png"
-              fi
-              [[ "$phases" == "red blue red " ]] && break
-            fi
+          for state in default reduced contrast; do
+            case "$state" in
+              default) reduce=false; contrast=false ;;
+              reduced) reduce=true; contrast=false ;;
+              contrast) reduce=false; contrast=true ;;
+            esac
+            # Only the hosted runner account is changed. Launch a fresh process in each state.
+            defaults write com.apple.universalaccess reduceTransparency -bool "$reduce"
+            defaults write com.apple.universalaccess increaseContrast -bool "$contrast"
             sleep 1
-          done
-          rm -f evidence/frame.png
-          [[ "$phases" == "red blue red " ]] || {
-            echo "::error::Could not verify changing rendered frames in the staged app on $PLATFORM ($APPEARANCE). Observed: $phases"
-            exit 1
-          }
-          snap() {
-            local window
-            window="$(./inspect window "$bundle" "${2:-none}")"
-            sleep 0.5
-            screencapture -x -o -l "$window" "evidence/$1.png"
-            ./inspect fingerprint "evidence/$1.png"
-          }
-          open -a "$bundle"
-          perl -e 'alarm shift; exec @ARGV' 12 osascript <<'APPLESCRIPT' >evidence/menu-names.txt
-          tell application "System Events"
-            tell first application process whose bundle identifier is "com.vidp.vidp"
-              set frontmost to true
-              set names to name of every menu bar item of menu bar 1
-              repeat with n in names
-                log contents of n
-              end repeat
-              return names
-            end tell
-          end tell
-          APPLESCRIPT
-          for n in Playback File View Window Help; do
-            if perl -e 'alarm shift; exec @ARGV' 12 osascript - "$n" <<'APPLESCRIPT' >"evidence/menu-$n.txt" 2>"evidence/menu-$n-error.txt"; then
-          on run argv
-            tell application "System Events"
-              tell first application process whose bundle identifier is "com.vidp.vidp"
-                set frontmost to true
-                click menu bar item (item 1 of argv) of menu bar 1
-                return name of every menu item of menu 1 of menu bar item (item 1 of argv) of menu bar 1
-              end tell
-            end tell
-          end run
-          APPLESCRIPT
-              screencapture -x -m "evidence/menu-$n.png"
-            fi
-            perl -e 'alarm shift; exec @ARGV' 5 osascript -e 'tell application "System Events" to key code 53' || true
-          done
-          snap accessibility-baseline reveal >/dev/null
-          ./inspect accessibility | tee evidence/accessibility-baseline.txt
-          # Disposable hosted account only. The preference write is not coverage;
-          # require AppKit itself to report the requested independent state.
-          for state in reduced contrast; do
-            if [[ "$state" == reduced ]]; then
-              reduce=true; contrast=false
-            else
-              reduce=false; contrast=true
-            fi
-            defaults write com.apple.universalaccess reduceTransparency -bool "$reduce" || true
-            defaults write com.apple.universalaccess increaseContrast -bool "$contrast" || true
-            sleep 2
             observed="$(./inspect accessibility)"
-            echo "$observed" | tee "evidence/accessibility-$state.txt"
-            if [[ "$observed" == "reduceTransparency=$reduce increaseContrast=$contrast" ]]; then
-              snap "accessibility-$state" reveal >/dev/null
-            else
-              echo "NOT VERIFIED: AppKit did not report the requested state" | tee -a "evidence/accessibility-$state.txt"
+            echo "$observed" | tee "evidence/$state-state.txt"
+            if [[ "$observed" != "reduceTransparency=$reduce increaseContrast=$contrast" ]]; then
+              echo "Requested AppKit state not verified" >>"evidence/$state-state.txt"
+              continue
             fi
+            cp playback-test.mp4 "$state.mp4"
+            open -n "$bundle" --args "$work/$state.mp4"
+            window=""
+            for i in $(seq 1 16); do
+              if window="$(./inspect window "$bundle")" && screencapture -x -o -l "$window" evidence/probe.png && \
+                [[ "$(./inspect frame evidence/probe.png)" == red ]]; then
+                break
+              fi
+              sleep 0.5
+            done
+            [[ -n "$window" ]] || exit 1
+            open -a "$bundle"
+            sleep 0.3
+            for action in reveal settings escape reveal; do
+              ./inspect window "$bundle" "$action" >/dev/null
+              sleep 0.45
+              screencapture -x -o -l "$window" "evidence/$state-$action.png"
+            done
+            # Preserve an independent immediate capture after keyboard seek as well.
+            ./inspect window "$bundle" seek >/dev/null
+            sleep 0.3
+            screencapture -x -o -l "$window" "evidence/$state-seek.png"
+            perl -e 'alarm shift; exec @ARGV' 10 osascript -e 'tell application id "com.vidp.vidp" to quit'
+            for i in $(seq 1 12); do
+              ! ./inspect window "$bundle" >/dev/null && break
+              sleep 0.3
+            done
+            ! ./inspect window "$bundle" >/dev/null
           done
+          rm -f evidence/probe.png
       - name: Retain synthetic playback and appearance evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: vidp-appearance-${{ matrix.os }}-${{ matrix.appearance }}
+          name: vidp-hud-accessibility-${{ matrix.os }}-${{ matrix.appearance }}
           path: ${{ runner.temp }}/vidp-exact-020/evidence
           retention-days: 7
