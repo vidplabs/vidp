@@ -1,7 +1,7 @@
-name: Verify packaged Vidp controls on macOS 15
+name: Measure Vidp pause and resume on macOS 15
 on:
   push:
-    branches: [verify/v0.20.0-sequoia-controls]
+    branches: [verify/v0.20.0-sequoia-resume]
 permissions:
   contents: read
   attestations: read
@@ -54,7 +54,8 @@ jobs:
           ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=red:s=640x360:r=12:d=7 \
             -f lavfi -i color=c=blue:s=640x360:r=12:d=7 \
             -f lavfi -i color=c=red:s=640x360:r=12:d=32 \
-            -filter_complex '[0:v][1:v][2:v]concat=n=3:v=1:a=0' \
+            -f lavfi -i testsrc2=size=120x96:rate=12:duration=46 \
+            -filter_complex '[0:v][1:v][2:v]concat=n=3:v=1:a=0[base];[base][3:v]overlay=x=128:y=84' \
             -c:v libx264 -pix_fmt yuv420p playback-test.mp4
           cat > inspect.swift <<'SWIFT'
           import AppKit
@@ -115,6 +116,18 @@ jobs:
                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { exit(1) }
               context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
           }
+          if CommandLine.arguments[1] == "fingerprint" {
+              // Hash only the interior of the moving test tile, away from the HUD.
+              var hash: UInt64 = 14695981039346656037
+              for y in 19..<28 {
+                  for x in 15..<22 {
+                      let i = (y * side + x) * 4
+                      for offset in 0..<3 { hash = (hash ^ UInt64(rgba[i + offset])) &* 1099511628211 }
+                  }
+              }
+              print(hash)
+              exit(0)
+          }
           var red = 0, blue = 0
           for y in 12..<52 {
               for x in 12..<52 {
@@ -151,23 +164,59 @@ jobs:
           snap() {
             local window
             window="$(./inspect window "$bundle" "${2:-none}")"
-            sleep 0.7
+            sleep 0.5
             screencapture -x -o -l "$window" "evidence/$1.png"
+            ./inspect fingerprint "evidence/$1.png"
           }
-          # Foreground the exact bundle before shortcuts and reveal the HUD.
+          menu() {
+            perl -e 'alarm shift; exec @ARGV' 12 osascript - "$1" <<'APPLESCRIPT'
+          on run argv
+            tell application "System Events"
+              tell first application process whose bundle identifier is "com.vidp.vidp"
+                set frontmost to true
+                if item 1 of argv is "open" then
+                  click menu bar item "Playback" of menu bar 1
+                  return name of every menu item of menu 1 of menu bar item "Playback" of menu bar 1
+                else
+                  click menu item "Play/Pause" of menu 1 of menu bar item "Playback" of menu bar 1
+                end if
+              end tell
+            end tell
+          end run
+          APPLESCRIPT
+          }
           open -a "$bundle"
-          snap 01-playing reveal
-          snap 02-pause pause
-          snap 03-pause-later reveal
-          snap 04-seek-back seek
-          snap 05-resume pause
-          snap 06-resume-later reveal
-          snap 07-settings-shortcut settings
-          snap 08-settings-followup
-          # Preserve AX menu evidence if System Events has permission on this runner.
-          perl -e 'alarm shift; exec @ARGV' 10 osascript \
-            -e 'tell application "System Events" to tell first application process whose bundle identifier is "com.vidp.vidp" to get name of every menu bar item of menu bar 1' \
-            >evidence/menus.txt 2>evidence/menus-error.txt || true
+          before_a="$(snap 01-playing)"
+          sleep 1.2
+          before_b="$(snap 02-playing)"
+          if menu open >evidence/playback-menu.txt 2>evidence/playback-menu-error.txt; then
+            screencapture -x -m evidence/playback-menu.png
+            if ! menu toggle >>evidence/playback-menu.txt 2>>evidence/playback-menu-error.txt; then
+              echo "Menu action not delivered; try the app shortcut" >>evidence/playback-menu-error.txt
+              ./inspect window "$bundle" pause >/dev/null
+            fi
+          else
+            ./inspect window "$bundle" pause >/dev/null
+          fi
+          p1="$(snap 03-pause)"
+          sleep 2
+          p2="$(snap 04-pause)"
+          # Only attempt resume after pause has been observed, without assuming shortcut success.
+          if [[ "$before_a" != "$before_b" && "$p1" == "$p2" ]]; then
+            echo "PAUSE VERIFIED: moving tile stopped across two seconds" | tee evidence/result.txt
+            ./inspect window "$bundle" pause >/dev/null
+            r1="$(snap 05-resume)"
+            sleep 2
+            r2="$(snap 06-resume)"
+            if [[ "$r1" != "$r2" ]]; then
+              echo "RESUME VERIFIED: moving tile advanced after resume" | tee -a evidence/result.txt
+            else
+              echo "RESUME NOT PROVEN" | tee -a evidence/result.txt
+            fi
+          else
+            echo "PAUSE NOT PROVEN" | tee evidence/result.txt
+          fi
+          printf 'playing %s %s\npause %s %s\nresume %s %s\n' "$before_a" "$before_b" "$p1" "$p2" "${r1:-n/a}" "${r2:-n/a}" >evidence/fingerprints.txt
       - name: Retain only the synthetic playback evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
