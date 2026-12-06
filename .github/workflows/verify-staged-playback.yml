@@ -1,18 +1,18 @@
-name: Measure Vidp pause and resume on macOS 15
+name: Capture Vidp menus and accessibility states
 on:
   push:
-    branches: [verify/v0.20.0-sequoia-resume]
+    branches: [verify/v0.20.0-appearance-signoff]
 permissions:
   contents: read
   attestations: read
 jobs:
   render:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 14
+    timeout-minutes: 16
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15]
+        os: [macos-15, macos-26]
         appearance: [light, dark]
     env:
       GH_TOKEN: ${{ github.token }}
@@ -62,6 +62,11 @@ jobs:
           import CoreGraphics
           import ImageIO
 
+          if CommandLine.arguments[1] == "accessibility" {
+              let w = NSWorkspace.shared
+              print("reduceTransparency=\(w.accessibilityDisplayShouldReduceTransparency) increaseContrast=\(w.accessibilityDisplayShouldIncreaseContrast)")
+              exit(0)
+          }
           if CommandLine.arguments[1] == "window" {
               let expected = URL(fileURLWithPath: CommandLine.arguments[2]).resolvingSymlinksInPath()
               let pids = NSRunningApplication.runningApplications(withBundleIdentifier: "com.vidp.vidp")
@@ -168,59 +173,60 @@ jobs:
             screencapture -x -o -l "$window" "evidence/$1.png"
             ./inspect fingerprint "evidence/$1.png"
           }
-          menu() {
-            perl -e 'alarm shift; exec @ARGV' 12 osascript - "$1" <<'APPLESCRIPT'
+          open -a "$bundle"
+          perl -e 'alarm shift; exec @ARGV' 12 osascript <<'APPLESCRIPT' >evidence/menu-names.txt
+          tell application "System Events"
+            tell first application process whose bundle identifier is "com.vidp.vidp"
+              set frontmost to true
+              set names to name of every menu bar item of menu bar 1
+              repeat with n in names
+                log contents of n
+              end repeat
+              return names
+            end tell
+          end tell
+          APPLESCRIPT
+          for n in Playback File View Window Help; do
+            if perl -e 'alarm shift; exec @ARGV' 12 osascript - "$n" <<'APPLESCRIPT' >"evidence/menu-$n.txt" 2>"evidence/menu-$n-error.txt"; then
           on run argv
             tell application "System Events"
               tell first application process whose bundle identifier is "com.vidp.vidp"
                 set frontmost to true
-                if item 1 of argv is "open" then
-                  click menu bar item "Playback" of menu bar 1
-                  return name of every menu item of menu 1 of menu bar item "Playback" of menu bar 1
-                else
-                  click menu item "Play/Pause" of menu 1 of menu bar item "Playback" of menu bar 1
-                end if
+                click menu bar item (item 1 of argv) of menu bar 1
+                return name of every menu item of menu 1 of menu bar item (item 1 of argv) of menu bar 1
               end tell
             end tell
           end run
           APPLESCRIPT
-          }
-          open -a "$bundle"
-          before_a="$(snap 01-playing)"
-          sleep 1.2
-          before_b="$(snap 02-playing)"
-          if menu open >evidence/playback-menu.txt 2>evidence/playback-menu-error.txt; then
-            screencapture -x -m evidence/playback-menu.png
-            if ! menu toggle >>evidence/playback-menu.txt 2>>evidence/playback-menu-error.txt; then
-              echo "Menu action not delivered; try the app shortcut" >>evidence/playback-menu-error.txt
-              ./inspect window "$bundle" pause >/dev/null
+              screencapture -x -m "evidence/menu-$n.png"
             fi
-          else
-            ./inspect window "$bundle" pause >/dev/null
-          fi
-          p1="$(snap 03-pause)"
-          sleep 2
-          p2="$(snap 04-pause)"
-          # Only attempt resume after pause has been observed, without assuming shortcut success.
-          if [[ "$before_a" != "$before_b" && "$p1" == "$p2" ]]; then
-            echo "PAUSE VERIFIED: moving tile stopped across two seconds" | tee evidence/result.txt
-            ./inspect window "$bundle" pause >/dev/null
-            r1="$(snap 05-resume)"
-            sleep 2
-            r2="$(snap 06-resume)"
-            if [[ "$r1" != "$r2" ]]; then
-              echo "RESUME VERIFIED: moving tile advanced after resume" | tee -a evidence/result.txt
+            perl -e 'alarm shift; exec @ARGV' 5 osascript -e 'tell application "System Events" to key code 53' || true
+          done
+          snap accessibility-baseline reveal >/dev/null
+          ./inspect accessibility | tee evidence/accessibility-baseline.txt
+          # Disposable hosted account only. The preference write is not coverage;
+          # require AppKit itself to report the requested independent state.
+          for state in reduced contrast; do
+            if [[ "$state" == reduced ]]; then
+              reduce=true; contrast=false
             else
-              echo "RESUME NOT PROVEN" | tee -a evidence/result.txt
+              reduce=false; contrast=true
             fi
-          else
-            echo "PAUSE NOT PROVEN" | tee evidence/result.txt
-          fi
-          printf 'playing %s %s\npause %s %s\nresume %s %s\n' "$before_a" "$before_b" "$p1" "$p2" "${r1:-n/a}" "${r2:-n/a}" >evidence/fingerprints.txt
-      - name: Retain only the synthetic playback evidence
+            defaults write com.apple.universalaccess reduceTransparency -bool "$reduce" || true
+            defaults write com.apple.universalaccess increaseContrast -bool "$contrast" || true
+            sleep 2
+            observed="$(./inspect accessibility)"
+            echo "$observed" | tee "evidence/accessibility-$state.txt"
+            if [[ "$observed" == "reduceTransparency=$reduce increaseContrast=$contrast" ]]; then
+              snap "accessibility-$state" reveal >/dev/null
+            else
+              echo "NOT VERIFIED: AppKit did not report the requested state" | tee -a "evidence/accessibility-$state.txt"
+            fi
+          done
+      - name: Retain synthetic playback and appearance evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: vidp-sequoia-controls-${{ matrix.appearance }}
+          name: vidp-appearance-${{ matrix.os }}-${{ matrix.appearance }}
           path: ${{ runner.temp }}/vidp-exact-020/evidence
           retention-days: 7
