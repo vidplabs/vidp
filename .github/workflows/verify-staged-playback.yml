@@ -1,7 +1,7 @@
-name: Capture Vidp HUD in verified accessibility states
+name: Complete missing Vidp HUD captures
 on:
   push:
-    branches: [verify/v0.20.0-hud-accessibility]
+    branches: [verify/v0.20.0-hud-pause-capture]
 permissions:
   contents: read
   attestations: read
@@ -174,6 +174,24 @@ jobs:
             [[ -n "$window" ]] || exit 1
             open -a "$bundle"
             sleep 0.3
+            # Pausing calls Vidp's HUD reveal path; record before sending any sidebar shortcut.
+            if perl -e 'alarm shift; exec @ARGV' 10 osascript <<'APPLESCRIPT' >"evidence/$state-pause-menu.txt" 2>&1; then
+          tell application "System Events"
+            tell first application process whose bundle identifier is "com.vidp.vidp"
+              set frontmost to true
+              click menu bar item "Playback" of menu bar 1
+              click menu item "Play/Pause" of menu 1 of menu bar item "Playback" of menu bar 1
+            end tell
+          end tell
+          APPLESCRIPT
+              sleep 0.4
+              screencapture -x -o -l "$window" "evidence/$state-paused.png"
+            else
+              ./inspect window "$bundle" escape >/dev/null
+              ./inspect window "$bundle" pause >/dev/null
+              sleep 0.35
+              screencapture -x -o -l "$window" "evidence/$state-paused.png"
+            fi
             for action in reveal settings escape reveal; do
               ./inspect window "$bundle" "$action" >/dev/null
               sleep 0.45
