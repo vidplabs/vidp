@@ -3,39 +3,39 @@
   "tasks": [
     {
       "label": "swift: Build Debug Vidp",
-      "type": "shell",
-      "command": "swift build -c debug",
-      "options": {
-        "cwd": "${workspaceFolder}"
-      },
-      "problemMatcher": ["$swiftc"]
+      "type": "swift",
+      "args": ["build", "--build-system", "native", "--scratch-path", ".build/vscode-native", "-c", "debug"],
+      "cwd": "${workspaceFolder}",
+      "problemMatcher": [
+        "$swiftc"
+      ]
     },
     {
       "label": "swift: Build Release Vidp",
-      "type": "shell",
-      "command": "swift build -c release",
-      "options": {
-        "cwd": "${workspaceFolder}"
-      },
-      "problemMatcher": ["$swiftc"]
+      "type": "swift",
+      "args": ["build", "--build-system", "native", "--scratch-path", ".build/vscode-native", "-c", "release"],
+      "cwd": "${workspaceFolder}",
+      "problemMatcher": [
+        "$swiftc"
+      ]
     },
     {
       "label": "swift: Build Debug Vidp (vidp)",
-      "type": "shell",
-      "command": "swift build -c debug",
-      "options": {
-        "cwd": "${workspaceFolder:vidp}"
-      },
-      "problemMatcher": ["$swiftc"]
+      "type": "swift",
+      "args": ["build", "--build-system", "native", "--scratch-path", ".build/vscode-native", "-c", "debug"],
+      "cwd": "${workspaceFolder:vidp}",
+      "problemMatcher": [
+        "$swiftc"
+      ]
     },
     {
       "label": "swift: Build Release Vidp (vidp)",
-      "type": "shell",
-      "command": "swift build -c release",
-      "options": {
-        "cwd": "${workspaceFolder:vidp}"
-      },
-      "problemMatcher": ["$swiftc"]
+      "type": "swift",
+      "args": ["build", "--build-system", "native", "--scratch-path", ".build/vscode-native", "-c", "release"],
+      "cwd": "${workspaceFolder:vidp}",
+      "problemMatcher": [
+        "$swiftc"
+      ]
     }
   ]
 }
