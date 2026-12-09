@@ -21,7 +21,8 @@ final class ScrubSlider: NSSlider {
 
     override func accessibilityValueDescription() -> String? {
         guard mediaDuration.isFinite, mediaDuration > 0 else { return "Unavailable" }
-        return "\(Self.spokenTime(doubleValue * mediaDuration)) of \(Self.spokenTime(mediaDuration))"
+        return
+            "\(Self.spokenTime(doubleValue * mediaDuration)) of \(Self.spokenTime(mediaDuration))"
     }
 
     /// Localized, pluralized time without zero units, e.g. "1 minute, 30 seconds".
@@ -177,10 +178,12 @@ final class HUDOverlayView: NSView {
 
         // Top-left: back + support buttons
         let backGlass = makeTransportButton(
-            symbol: "chevron.left", label: "Back to library", pointSize: 15, diameter: Self.topControlDiameter,
+            symbol: "chevron.left", label: "Back to library", pointSize: 15,
+            diameter: Self.topControlDiameter,
             action: #selector(backTapped))
         let supportGlass = makeTransportButton(
-            symbol: "heart", label: "Support Vidp — Buy Me a Coffee", pointSize: 15, diameter: Self.topControlDiameter,
+            symbol: "heart", label: "Support Vidp — Buy Me a Coffee", pointSize: 15,
+            diameter: Self.topControlDiameter,
             action: #selector(supportTapped))
         supportGlass.button.toolTip = "Support Vidp — Buy Me a Coffee"
         let topLeftRow = NSStackView(views: [backGlass.view, supportGlass.view])
@@ -196,15 +199,19 @@ final class HUDOverlayView: NSView {
 
         // Top-right: mute + audio + subtitles + speed + pip
         muteGlass = makeTransportButton(
-            symbol: "speaker.wave.2", label: "Mute", pointSize: 15, diameter: Self.topControlDiameter,
+            symbol: "speaker.wave.2", label: "Mute", pointSize: 15,
+            diameter: Self.topControlDiameter,
             action: #selector(muteTapped))
         audioGlass = makeTransportButton(
-            symbol: "waveform", label: "Audio tracks", pointSize: 15, diameter: Self.topControlDiameter,
+            symbol: "waveform", label: "Audio tracks", pointSize: 15,
+            diameter: Self.topControlDiameter,
             action: #selector(audioTapped(_:)))
         subsGlass = makeTransportButton(
-            symbol: "captions.bubble", label: "Subtitles", pointSize: 15, diameter: Self.topControlDiameter,
+            symbol: "captions.bubble", label: "Subtitles", pointSize: 15,
+            diameter: Self.topControlDiameter,
             action: #selector(subtitleTapped(_:)))
-        let speedControl = PlayerControlButton(title: "1x", target: self, action: #selector(speedTapped))
+        let speedControl = PlayerControlButton(
+            title: "1x", target: self, action: #selector(speedTapped))
         speedControl.onFocus = { [weak self] in self?.revealControls() }
         speedButton = speedControl
         speedButton.isBordered = false
@@ -218,9 +225,12 @@ final class HUDOverlayView: NSView {
         speedGlass = makeControlSurface(button: speedButton, width: 56, height: 40)
         speedButton.toolTip = "Playback speed"
         let pipGlass = makeTransportButton(
-            symbol: "pip.enter", label: "Toggle Picture in Picture", pointSize: 15, diameter: Self.topControlDiameter,
+            symbol: "pip.enter", label: "Toggle Picture in Picture", pointSize: 15,
+            diameter: Self.topControlDiameter,
             action: #selector(pipTapped))
-        let topRow = NSStackView(views: [muteGlass.view, audioGlass.view, subsGlass.view, speedGlass.view, pipGlass.view])
+        let topRow = NSStackView(views: [
+            muteGlass.view, audioGlass.view, subsGlass.view, speedGlass.view, pipGlass.view,
+        ])
         topRow.spacing = 12
         topRow.alignment = .centerY
         topRow.translatesAutoresizingMaskIntoConstraints = false
@@ -361,9 +371,12 @@ final class HUDOverlayView: NSView {
             symbol: "gearshape", label: "Settings", pointSize: 15, diameter: 40,
             action: #selector(settingsTapped))
         let fullscreenGlass = makeTransportButton(
-            symbol: "arrow.up.left.and.arrow.down.right", label: "Toggle full screen", pointSize: 15, diameter: 40,
+            symbol: "arrow.up.left.and.arrow.down.right", label: "Toggle full screen",
+            pointSize: 15, diameter: 40,
             action: #selector(fullscreenTapped))
-        let bottomRightRow = NSStackView(views: [nextGlass.view, settingsGlass.view, fullscreenGlass.view])
+        let bottomRightRow = NSStackView(views: [
+            nextGlass.view, settingsGlass.view, fullscreenGlass.view,
+        ])
         bottomRightRow.spacing = 12
         bottomRightRow.alignment = .centerY
         bottomRightRow.translatesAutoresizingMaskIntoConstraints = false
@@ -373,7 +386,6 @@ final class HUDOverlayView: NSView {
             self, selector: #selector(accessibilityDisplayOptionsChanged(_:)),
             name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             object: NSWorkspace.shared)
-
 
         NSLayoutConstraint.activate([
             titleCardView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -431,7 +443,8 @@ final class HUDOverlayView: NSView {
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsDidChange),
             name: .appSettingsDidChange, object: nil)
-        voiceOverObservation = NSWorkspace.shared.observe(\.isVoiceOverEnabled) { [weak self] _, _ in
+        voiceOverObservation = NSWorkspace.shared.observe(\.isVoiceOverEnabled) {
+            [weak self] _, _ in
             DispatchQueue.main.async { self?.revealControls() }
         }
     }
@@ -459,7 +472,7 @@ final class HUDOverlayView: NSView {
 
             if #available(macOS 26, *) {
                 let glass = NSGlassEffectView()
-                glass.style = .regular
+                glass.style = .clear
                 glass.cornerRadius = radius
                 glass.contentView = button
                 view = glass
@@ -906,7 +919,9 @@ final class HUDOverlayView: NSView {
     }
 
     private func showPausedTitleCard() {
-        guard isFileLoaded, isPaused, !isPausedTitleVisible, !shouldKeepControlsVisible else { return }
+        guard isFileLoaded, isPaused, !isPausedTitleVisible, !shouldKeepControlsVisible else {
+            return
+        }
         isPausedTitleVisible = true
         titleCardView.isHidden = false
         stopDisplayTimer()
