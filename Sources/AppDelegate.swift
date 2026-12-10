@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var settingsSplitItem: NSSplitViewItem!
     private var isSettingsOpen = false
     private var settingsMonitor: Any?
+    private var volumeShortcutMonitor: Any?
     private var isPaused = true
     private var currentFilePath: String?
     private var positionTimer: Timer?
@@ -196,6 +197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
         setupRemoteCommands()
         restoreVolume()
+        installVolumeShortcutMonitor()
 
         // Cold-start open: stay hidden until the first video-size event, so the
         // window appears once, directly at video size.
@@ -473,6 +475,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         guard let settingsMonitor else { return }
         NSEvent.removeMonitor(settingsMonitor)
         self.settingsMonitor = nil
+    }
+
+    private func installVolumeShortcutMonitor() {
+        // Keep the menu items and their advertised shortcuts, but handle these
+        // high-frequency keys before AppKit repeatedly activates the menu.
+        volumeShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, let window = self.window, NSApp.keyWindow === window,
+                  window.attachedSheet == nil, NSApp.modalWindow == nil, !self.isSettingsOpen,
+                  self.hudOverlay?.isFileLoaded == true, let playerView = self.playerView
+            else { return event }
+            return Self.routeVolumeShortcut(event, adjust: playerView.adjustVolume)
+        }
+    }
+
+    static func routeVolumeShortcut(_ event: NSEvent, adjust: (Int) -> Void) -> NSEvent? {
+        guard event.type == .keyDown,
+              event.modifierFlags.intersection([.command, .control, .option]).isEmpty
+        else { return event }
+        switch event.keyCode {
+        case 126: adjust(1)
+        case 125: adjust(-1)
+        default: return event
+        }
+        return nil
     }
 
     // MARK: - Playback menu actions (mirror PlayerView.keyDown)
@@ -923,6 +949,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let volumeShortcutMonitor {
+            NSEvent.removeMonitor(volumeShortcutMonitor)
+            self.volumeShortcutMonitor = nil
+        }
         positionTimer?.invalidate()
         savePosition()
         saveVolume()

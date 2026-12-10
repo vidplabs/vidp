@@ -174,11 +174,15 @@ fi
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f"cask_macos={cask}\n", self.output.read_text())
                 generated = subprocess.run(
-                    ["bash", str(SCRIPT.with_name("update-tap.sh")), TAG[1:], self.digest, "--dry-run"],
+                    [str(SCRIPT.with_name("update-tap.sh")), TAG[1:], self.digest, "--dry-run"],
                     env=dict(os.environ, CASK_MACOS=cask), check=True,
                     capture_output=True, text=True,
                 )
-                self.assertIn(f'depends_on macos: ">= :{cask}"\n', generated.stdout)
+                self.assertIn(
+                    f'depends_on macos: (MacOSRequirement.respond_to?(:parse)'
+                    f' ? :{cask} : ">= :{cask}")\n',
+                    generated.stdout,
+                )
 
     def test_unsupported_bundle_macos_minimum_blocks_promotion(self):
         self.assert_blocked(self.promote(FIXTURE_MINIMUM="15.1"), "Unsupported macOS minimum")

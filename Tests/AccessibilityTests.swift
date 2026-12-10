@@ -79,6 +79,28 @@ final class AccessibilityTests: XCTestCase {
     }
 
     @MainActor
+    func testVolumeShortcutRoutesSingleAndRepeatedArrowsExactlyOnce() {
+        func event(_ code: UInt16, repeated: Bool = false, type: NSEvent.EventType = .keyDown,
+                   modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.keyEvent(with: type, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                             windowNumber: 0, context: nil, characters: "",
+                             charactersIgnoringModifiers: "", isARepeat: repeated, keyCode: code)!
+        }
+
+        var deltas: [Int] = []
+        let adjust: (Int) -> Void = { deltas.append($0) }
+        XCTAssertNil(AppDelegate.routeVolumeShortcut(event(126), adjust: adjust))
+        XCTAssertNil(AppDelegate.routeVolumeShortcut(event(126, repeated: true), adjust: adjust))
+        XCTAssertNil(AppDelegate.routeVolumeShortcut(event(125, repeated: true), adjust: adjust))
+        XCTAssertNil(AppDelegate.routeVolumeShortcut(event(125, repeated: true, modifiers: .shift), adjust: adjust))
+        for untouched in [event(123), event(126, type: .keyUp), event(126, modifiers: .command),
+                          event(126, modifiers: .control), event(126, modifiers: .option)] {
+            XCTAssertTrue(AppDelegate.routeVolumeShortcut(untouched, adjust: adjust) === untouched)
+        }
+        XCTAssertEqual(deltas, [1, 1, -1, -1])
+    }
+
+    @MainActor
     private func descendants(of view: NSView) -> [NSView] {
         view.subviews.flatMap { [$0] + descendants(of: $0) }
     }
