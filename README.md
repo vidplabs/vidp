@@ -273,6 +273,15 @@ Building from source additionally needs [Homebrew](https://brew.sh), the Xcode
 Command Line Tools, libmpv, and pkg-config (`brew install mpv pkg-config`). Release builds bundle
 libmpv into the app itself, so end users need none of this.
 
+For a custom Homebrew setup, use the repository helper to discover mpv's
+pkg-config directories while keeping your existing search path. Run this from
+the Vidp repository root before building, or before launching a fresh VS Code
+process (quit any running VS Code instance first):
+
+```sh
+export PKG_CONFIG_PATH="$(scripts/mpv-pkg-config-path.sh)"
+```
+
 ## Features
 
 - Native AppKit UI rendering video via mpv/OpenGL

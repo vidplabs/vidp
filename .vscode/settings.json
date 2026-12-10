@@ -1,5 +1,14 @@
 {
   "files.associations": {
     "Sources/CPIP/include/PIP.h": "objective-c"
-  }
+  },
+  "swift.buildArguments": [
+    "--build-system",
+    "native",
+    "--pkg-config-path",
+    "/opt/homebrew/opt/libarchive/lib/pkgconfig",
+    "--pkg-config-path",
+    "/usr/local/opt/libarchive/lib/pkgconfig"
+  ],
+  "swift.buildPath": ".build/vscode-native"
 }
