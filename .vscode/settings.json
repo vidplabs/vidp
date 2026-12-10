@@ -4,10 +4,11 @@
   },
   "swift.buildArguments": [
     "--build-system",
-    "native"
+    "native",
+    "--pkg-config-path",
+    "/opt/homebrew/opt/libarchive/lib/pkgconfig",
+    "--pkg-config-path",
+    "/usr/local/opt/libarchive/lib/pkgconfig"
   ],
-  "swift.buildPath": ".build/vscode-native",
-  "swift.swiftEnvironmentVariables": {
-    "PKG_CONFIG_PATH": "/opt/homebrew/opt/libarchive/lib/pkgconfig:/usr/local/opt/libarchive/lib/pkgconfig"
-  }
+  "swift.buildPath": ".build/vscode-native"
 }

@@ -4,7 +4,7 @@
     {
       "label": "swift: Build Debug Vidp",
       "type": "swift",
-      "args": ["build", "--build-system", "native", "--scratch-path", ".build/vscode-native", "-c", "debug"],
+      "args": ["build", "--build-system", "native", "--scratch-path", ".build/vscode-native", "--pkg-config-path", "/opt/homebrew/opt/libarchive/lib/pkgconfig", "--pkg-config-path", "/usr/local/opt/libarchive/lib/pkgconfig", "-c", "debug"],
       "cwd": "${workspaceFolder}",
       "problemMatcher": [
         "$swiftc"
@@ -13,7 +13,7 @@
     {
       "label": "swift: Build Release Vidp",
       "type": "swift",
-      "args": ["build", "--build-system", "native", "--scratch-path", ".build/vscode-native", "-c", "release"],
+      "args": ["build", "--build-system", "native", "--scratch-path", ".build/vscode-native", "--pkg-config-path", "/opt/homebrew/opt/libarchive/lib/pkgconfig", "--pkg-config-path", "/usr/local/opt/libarchive/lib/pkgconfig", "-c", "release"],
       "cwd": "${workspaceFolder}",
       "problemMatcher": [
         "$swiftc"
@@ -22,7 +22,7 @@
     {
       "label": "swift: Build Debug Vidp (vidp)",
       "type": "swift",
-      "args": ["build", "--build-system", "native", "--scratch-path", ".build/vscode-native", "-c", "debug"],
+      "args": ["build", "--build-system", "native", "--scratch-path", ".build/vscode-native", "--pkg-config-path", "/opt/homebrew/opt/libarchive/lib/pkgconfig", "--pkg-config-path", "/usr/local/opt/libarchive/lib/pkgconfig", "-c", "debug"],
       "cwd": "${workspaceFolder:vidp}",
       "problemMatcher": [
         "$swiftc"
@@ -31,7 +31,7 @@
     {
       "label": "swift: Build Release Vidp (vidp)",
       "type": "swift",
-      "args": ["build", "--build-system", "native", "--scratch-path", ".build/vscode-native", "-c", "release"],
+      "args": ["build", "--build-system", "native", "--scratch-path", ".build/vscode-native", "--pkg-config-path", "/opt/homebrew/opt/libarchive/lib/pkgconfig", "--pkg-config-path", "/usr/local/opt/libarchive/lib/pkgconfig", "-c", "release"],
       "cwd": "${workspaceFolder:vidp}",
       "problemMatcher": [
         "$swiftc"
