@@ -12,6 +12,27 @@ final class AutoPiPSpaceTests: XCTestCase {
         XCTAssertEqual(space.update(isOnSpace: true, automaticPiPIsOpen: true, canOpen: false), .close)
     }
 
+    func testPlaylistAdvanceWhileAwayKeepsTheCurrentPiPSession() {
+        XCTAssertTrue(AutoPiPSpace.keepsPiPOpenForVideoChange(
+            advancingPlaylist: true, automaticPiPIsOpen: true, isOnFullscreenSpace: false
+        ))
+        // Coming back after the advance still returns playback to fullscreen.
+        var space = AutoPiPSpace(wasOnSpace: false)
+        XCTAssertEqual(space.update(isOnSpace: true, automaticPiPIsOpen: true, canOpen: false), .close)
+    }
+
+    func testExplicitOpenOrReturningToFullscreenDoesNotRetainAutoPiP() {
+        XCTAssertFalse(AutoPiPSpace.keepsPiPOpenForVideoChange(
+            advancingPlaylist: false, automaticPiPIsOpen: true, isOnFullscreenSpace: false
+        ))
+        XCTAssertFalse(AutoPiPSpace.keepsPiPOpenForVideoChange(
+            advancingPlaylist: true, automaticPiPIsOpen: true, isOnFullscreenSpace: true
+        ))
+        XCTAssertFalse(AutoPiPSpace.keepsPiPOpenForVideoChange(
+            advancingPlaylist: true, automaticPiPIsOpen: false, isOnFullscreenSpace: false
+        ))
+    }
+
     func testRemainingOnTheSameSpaceDoesNotOpen() {
         var space = AutoPiPSpace(wasOnSpace: true)
         XCTAssertEqual(space.update(isOnSpace: true, automaticPiPIsOpen: false, canOpen: true), .none)

@@ -8,6 +8,14 @@ struct AutoPiPSpace {
 
     var wasOnSpace = false
 
+    /// Retain the existing player and PiP window across adjacent playlist
+    /// items. Explicit file opens and returning to fullscreen use the player.
+    static func keepsPiPOpenForVideoChange(
+        advancingPlaylist: Bool, automaticPiPIsOpen: Bool, isOnFullscreenSpace: Bool
+    ) -> Bool {
+        advancingPlaylist && automaticPiPIsOpen && !isOnFullscreenSpace
+    }
+
     mutating func update(isOnSpace: Bool, automaticPiPIsOpen: Bool, canOpen: Bool) -> Action {
         let left = wasOnSpace && !isOnSpace
         wasOnSpace = isOnSpace

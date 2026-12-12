@@ -867,7 +867,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         open(path: path)
     }
 
-    private func open(path suppliedPath: String) {
+    @discardableResult
+    private func open(path suppliedPath: String, advancingPlaylist: Bool = false) -> Bool {
         // Use the same absolute path for mpv, position lookup and update relaunch.
         let path = UpdatePlaybackHandoff.absolutePath(for: suppliedPath)
         var isDir: ObjCBool = false
@@ -875,9 +876,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             NSLog("vidp: no such file: \(path)")
             // Cold-start with a bad path must still show the homepage.
             revealHomepage()
-            return
+            return false
         }
-        if isAutomaticPiP { exitPiP() }
+        let keepAutomaticPiP = AutoPiPSpace.keepsPiPOpenForVideoChange(
+            advancingPlaylist: advancingPlaylist,
+            automaticPiPIsOpen: isAutomaticPiP,
+            isOnFullscreenSpace: window.isOnActiveSpace
+        )
+        if isAutomaticPiP && !keepAutomaticPiP { exitPiP() }
         savePosition()
         // Capture the homepage size only when opening from it while windowed;
         // overwriting here with a video-sized or fullscreen frame is what leaked
@@ -897,13 +903,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         playerView.hideOverlay()
         // Deferred cold-start: the first video-size event shows the window at
         // video size (see playerDidUpdateVideoSize).
-        if hasShownWindow {
+        // Playlist transitions in Auto PiP must not raise the fullscreen
+        // window or pull the viewer out of their current Space.
+        if hasShownWindow && !keepAutomaticPiP {
             window.makeKeyAndOrderFront(nil)
         }
         currentFilePath = path
         homepageView.setPlaybackActive(true)
+        if advancingPlaylist { playerView.unpause() }
         playerView.load(path: path)
         startPositionTimer()
+        return true
     }
 
     private func closeCurrentVideo() {
@@ -1045,7 +1055,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         // Straggler mpv size events after back must never resize the homepage.
         guard currentFilePath != nil else { return }
         guard width > 0, height > 0 else { return }
-        currentVideoAspectRatio = CGFloat(width) / CGFloat(height)
+        let aspect = CGFloat(width) / CGFloat(height)
+        currentVideoAspectRatio = aspect
+        if isAutomaticPiP { pipController?.aspectRatio = NSSize(width: aspect, height: 1) }
         guard let screen = window.screen ?? NSScreen.main else { return }
         playerView.hideOverlay()
         // In fullscreen mpv letterboxes the new aspect ratio itself; resizing here
@@ -1056,7 +1068,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             : 0
         let maxW = max(320, screen.visibleFrame.width * 0.9 - sidebarWidth)
         let maxH = screen.visibleFrame.height * 0.9
-        let aspect = CGFloat(width) / CGFloat(height)
         var size = CGSize(width: maxW, height: maxW / aspect)
         if size.height > maxH {
             size = CGSize(width: maxH * aspect, height: maxH)
@@ -1113,6 +1124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     func playerDidEncounterError(_ message: String) {
         NSLog("vidp playback error: \(message)")
+        if isAutomaticPiP { exitPiP() }
         playerView.showOverlay()
         homepageView.setPlaybackActive(false)
         // Never leave a deferred cold-start open invisible.
@@ -1153,10 +1165,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
               files.indices.contains(idx + offset) else {
             return false
         }
-        playerView.unpause()
         let dir = (currentFilePath! as NSString).deletingLastPathComponent
-        open(path: dir + "/" + files[idx + offset])
-        return true
+        return open(path: dir + "/" + files[idx + offset], advancingPlaylist: true)
     }
 
     /// Current folder's video files (natural-sorted) plus the open file's index.
