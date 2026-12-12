@@ -269,6 +269,10 @@ final class PlayerView: NSView {
         delegate?.playerDidRequestPrev()
     }
 
+    func pause() {
+        try? playbackEngine.pause()
+    }
+
     func unpause() {
         try? playbackEngine.play()
     }

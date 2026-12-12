@@ -7,6 +7,7 @@ final class SettingsSidebarView: NSView {
     var onDone: (() -> Void)?
     var initialFocusView: NSView { hudSystemCheck }
 
+    private var autoPiPCheck: NSButton!
     private var hudFontPopup: NSPopUpButton!
     private var hudSystemCheck: NSButton!
     private var hudBoldCheck: NSButton!
@@ -52,6 +53,14 @@ final class SettingsSidebarView: NSView {
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 12, bottom: 16, right: 12)
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
+
+        autoPiPCheck = NSButton(checkboxWithTitle: "Auto Picture in Picture",
+                                target: self, action: #selector(autoPiPToggled))
+        autoPiPCheck.state = AppSettings.autoPictureInPicture ? .on : .off
+        autoPiPCheck.toolTip = "Keep playing in Picture in Picture when you leave the fullscreen Space."
+        stack.addArrangedSubview(makeSectionHeading("Playback"))
+        stack.addArrangedSubview(autoPiPCheck)
+        stack.addArrangedSubview(makeSeparator())
 
         // Each section owns a vertical stack.
         let osdRows = NSStackView()
@@ -334,6 +343,10 @@ final class SettingsSidebarView: NSView {
 
     // MARK: - Actions
 
+    @objc private func autoPiPToggled() {
+        AppSettings.setAutoPictureInPicture(autoPiPCheck.state == .on)
+    }
+
     @objc private func subFontChanged() {
         let name = subFontPopup.titleOfSelectedItem ?? ""
         AppSettings.setSubFontName(name)
@@ -403,6 +416,7 @@ final class SettingsSidebarView: NSView {
     }
 
     private func refreshControls() {
+        autoPiPCheck.state = AppSettings.autoPictureInPicture ? .on : .off
         let fonts = NSFontManager.shared.availableFontFamilies.sorted()
 
         // Title
