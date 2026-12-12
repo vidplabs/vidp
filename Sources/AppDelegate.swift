@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var isSettingsOpen = false
     private var settingsMonitor: Any?
     private var volumeShortcutMonitor: Any?
+    private var fullscreenClickMonitor: Any?
     private var isPaused = true
     private var currentFilePath: String?
     private var positionTimer: Timer?
@@ -206,6 +207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         setupRemoteCommands()
         restoreVolume()
         installVolumeShortcutMonitor()
+        installFullscreenClickMonitor()
 
         // Cold-start open: stay hidden until the first video-size event, so the
         // window appears once, directly at video size.
@@ -495,6 +497,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             else { return event }
             return Self.routeVolumeShortcut(event, adjust: playerView.adjustVolume)
         }
+    }
+
+    private func installFullscreenClickMonitor() {
+        fullscreenClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            guard let self, let window = self.window, event.window === window, window.isKeyWindow,
+                  window.attachedSheet == nil, NSApp.modalWindow == nil, !self.isPiPActive,
+                  self.hudOverlay.isFileLoaded,
+                  window.contentLayoutRect.contains(event.locationInWindow),
+                  let containerParent = self.playerContainer.superview
+            else { return event }
+
+            return Self.routeFullscreenDoubleClick(event, isOnVideo: {
+                let point = containerParent.convert(event.locationInWindow, from: nil)
+                guard let hit = self.playerContainer.hitTest(point) else { return false }
+                if hit === self.playerView { return true }
+                return self.hudOverlay.isVideoBackgroundHit(hit)
+            }, toggle: { window.toggleFullScreen(nil) })
+        }
+    }
+
+    static func routeFullscreenDoubleClick(
+        _ event: NSEvent, isOnVideo: () -> Bool, toggle: () -> Void
+    ) -> NSEvent? {
+        guard event.type == .leftMouseDown, event.clickCount == 2,
+              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+              isOnVideo()
+        else { return event }
+        toggle()
+        return nil
     }
 
     static func routeVolumeShortcut(_ event: NSEvent, adjust: (Int) -> Void) -> NSEvent? {
@@ -1043,6 +1074,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         if let volumeShortcutMonitor {
             NSEvent.removeMonitor(volumeShortcutMonitor)
             self.volumeShortcutMonitor = nil
+        }
+        if let fullscreenClickMonitor {
+            NSEvent.removeMonitor(fullscreenClickMonitor)
+            self.fullscreenClickMonitor = nil
         }
         positionTimer?.invalidate()
         savePosition()
