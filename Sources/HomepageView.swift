@@ -72,7 +72,7 @@ final class HomepageView: NSView {
     private let emptySubtitle = NSTextField(labelWithString: "")
     private var buttons: [NSButton] = []
     private var selectedSection = Section.home
-    private var isPlaybackActive = false
+    private(set) var isPlaybackActive = false
     private var sidebarContentConstraint: NSLayoutConstraint!
     private var playerContentConstraint: NSLayoutConstraint!
 

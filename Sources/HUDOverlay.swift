@@ -845,6 +845,19 @@ final class HUDOverlayView: NSView {
             .withSymbolConfiguration(config)
     }
 
+    /// The HUD covers the video. Ignore interactive controls and their
+    /// glass wrappers, but accept the display-only background and title.
+    func isVideoBackgroundHit(_ hit: NSView) -> Bool {
+        var view: NSView? = hit
+        while let current = view {
+            if current === self { return true }
+            if current is NSControl && !(current is NSTextField) { return false }
+            if controlSurfaces.contains(where: { $0.view === current }) { return false }
+            view = current.superview
+        }
+        return false
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard alphaValue > 0.01 else { return nil }
         return isPausedTitleVisible ? self : super.hitTest(point)
