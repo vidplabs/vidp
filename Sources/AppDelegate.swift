@@ -31,6 +31,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var updaterController: SPUStandardUpdaterController?
     private let vidExts: Set<String> = ["mp4", "mkv", "webm", "mov", "m4v", "avi"]
     private var isPiPActive = false
+    private var isAutomaticPiP = false
+    private var isFullscreenSettled = false
+    private var autoPiPSpace = AutoPiPSpace()
+    private var spaceChangeTimer: Timer?
     private var pipController: PIPViewController?
     private var pipVideo: NSViewController?
     private var savedWindowSize: NSSize?
@@ -94,6 +98,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         window.isOpaque = false
         window.backgroundColor = .clear
         window.delegate = self
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(activeSpaceDidChange),
+            name: NSWorkspace.activeSpaceDidChangeNotification, object: nil
+        )
 
         homepageView = HomepageView(playerContainer: playerContainer)
         let playerController = NSViewController()
@@ -524,15 +532,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     func togglePiP() {
         guard hudOverlay?.isFileLoaded ?? false else { return }
         if isPiPActive {
+            if isAutomaticPiP && !window.isOnActiveSpace { playerView.pause() }
             exitPiP()
         } else {
             enterPiP()
         }
     }
 
-    private func enterPiP() {
+    private func enterPiP(automatic: Bool = false) {
         guard !isPiPActive, pipController == nil else { return }
         isPiPActive = true
+        isAutomaticPiP = automatic
 
         let pip = PIPViewController()
         pip.delegate = self
@@ -547,24 +557,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         pipVideo = vc
 
         pip.presentAsPicture(inPicture: vc)
-        window.orderOut(nil)
+        // An ordered window keeps its fullscreen Space, and lets us see when
+        // that Space becomes active again. Manual PiP still hides the window.
+        if !automatic { window.orderOut(nil) }
+    }
+
+    @objc private func activeSpaceDidChange() {
+        guard isFullscreenSettled, isAutomaticPiP || !isPiPActive else { return }
+        scheduleSpaceCheck()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        // Occlusion alone (Mission Control, for instance) is not a Space
+        // change. Use it only to let an already-pending transition settle.
+        guard spaceChangeTimer != nil else { return }
+        scheduleSpaceCheck()
+    }
+
+    private func scheduleSpaceCheck() {
+        spaceChangeTimer?.invalidate()
+        spaceChangeTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.spaceChangeTimer = nil
+            self.checkFullscreenSpace()
+        }
+    }
+
+    private func checkFullscreenSpace() {
+        guard isFullscreenSettled, window.styleMask.contains(.fullScreen) else { return }
+        let canOpen = !isPiPActive && AppSettings.autoPictureInPicture
+            && hudOverlay.isFileLoaded && !isPaused
+        switch autoPiPSpace.update(isOnSpace: window.isOnActiveSpace,
+                                   automaticPiPIsOpen: isAutomaticPiP, canOpen: canOpen) {
+        case .open: enterPiP(automatic: true)
+        case .close: exitPiP()
+        case .none: break
+        }
     }
 
     private func exitPiP() {
         guard isPiPActive, let pip = pipController else { return }
-        isPiPActive = false
-
-        if let vc = pipVideo {
-            pip.dismiss(vc)
+        let automatic = isAutomaticPiP
+        let video = pipVideo
+        if !automatic || window.isOnActiveSpace {
+            pip.replacementWindow = window
+            pip.replacementRect = window.frame
         }
-        pipVideo = nil
-        pipController = nil
-        restoreWindowHierarchy()
+        clearPiPState()
+        if let video { pip.dismiss(video) }
+        restoreWindowHierarchy(bringForward: !automatic)
     }
 
-    /// Re-parents playerView / HUD / volume OSD back into the player column and
-    /// brings the window forward. Shared by exitPiP and pipDidClose.
-    private func restoreWindowHierarchy() {
+    private func clearPiPState() {
+        isPiPActive = false
+        isAutomaticPiP = false
+        pipVideo = nil
+        pipController = nil
+    }
+
+    /// Reparents the player without switching Spaces after automatic PiP.
+    private func restoreWindowHierarchy(bringForward: Bool) {
         playerView.translatesAutoresizingMaskIntoConstraints = false
         playerContainer.addSubview(playerView)
         NSLayoutConstraint.activate([
@@ -581,22 +633,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             volumeStack.alphaValue = 0
         }
 
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        if bringForward {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        }
     }
 
     // MARK: PIPViewControllerDelegate
 
     func pipWillClose(_ pip: PIPViewController) {
+        guard pip === pipController else { return }
+        // A user dismissal while away must not bring Vidp's Space forward.
+        if isAutomaticPiP && !window.isOnActiveSpace { return }
         pip.replacementWindow = window
         pip.replacementRect = window.frame
     }
 
     func pipDidClose(_ pip: PIPViewController) {
-        isPiPActive = false
-        pipVideo = nil
-        pipController = nil
-        restoreWindowHierarchy()
+        guard pip === pipController else { return }
+        let automatic = isAutomaticPiP
+        // Only a user/system close reaches this point. exitPiP() clears the
+        // controller before dismissing, so returning never pauses playback.
+        if automatic { playerView.pause() }
+        clearPiPState()
+        restoreWindowHierarchy(bringForward: !automatic)
     }
 
     func pipActionPlay(_ pip: PIPViewController) {
@@ -817,6 +877,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             revealHomepage()
             return
         }
+        if isAutomaticPiP { exitPiP() }
         savePosition()
         // Capture the homepage size only when opening from it while windowed;
         // overwriting here with a video-sized or fullscreen frame is what leaked
@@ -846,6 +907,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func closeCurrentVideo() {
+        if isAutomaticPiP { exitPiP() }
         savePosition()
         saveVolume()
         positionTimer?.invalidate()
@@ -872,6 +934,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         savedWindowSize = nil
     }
 
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        resumeTrackingFullscreenSpace()
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        isFullscreenSettled = false
+        spaceChangeTimer?.invalidate()
+        spaceChangeTimer = nil
+        if isAutomaticPiP { exitPiP() }
+    }
+
+    private func resumeTrackingFullscreenSpace() {
+        autoPiPSpace = AutoPiPSpace(wasOnSpace: window.isOnActiveSpace)
+        isFullscreenSettled = true
+    }
+
     func windowDidExitFullScreen(_ notification: Notification) {
         // Un-hide regardless of why we exited (alpha is 1 in normal paths).
         window.alphaValue = 1
@@ -885,6 +963,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     // Takes NSWindow, not Notification, or AppKit never calls it — and a mismatch
     // only warns. Kept in the class body so that warning stays the signal.
     func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        if window.styleMask.contains(.fullScreen) { resumeTrackingFullscreenSpace() }
         window.alphaValue = 1
     }
 
@@ -949,6 +1028,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        spaceChangeTimer?.invalidate()
         if let volumeShortcutMonitor {
             NSEvent.removeMonitor(volumeShortcutMonitor)
             self.volumeShortcutMonitor = nil

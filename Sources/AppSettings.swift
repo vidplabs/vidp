@@ -13,6 +13,7 @@ enum AppSettings {
 
     // MARK: - Keys
     private enum K {
+        static let autoPictureInPicture = "autoPictureInPicture"
         static let hudFontName = "hudFontName"
         static let hudBold = "hudBold"
         static let hudItalic = "hudItalic"
@@ -35,6 +36,7 @@ enum AppSettings {
     // main.swift, before anything reads a setting.
     static func registerDefaults() {
         d.register(defaults: [
+            K.autoPictureInPicture: true,
             K.hudFontName: "",
             K.hudBold: true,
             K.hudItalic: false,
@@ -58,6 +60,7 @@ enum AppSettings {
     }
 
     // MARK: - Read
+    static var autoPictureInPicture: Bool { d.bool(forKey: K.autoPictureInPicture) }
     static var hudFontName: String { d.string(forKey: K.hudFontName) ?? "" }
     static var hudBold: Bool { d.bool(forKey: K.hudBold) }
     static var hudItalic: Bool { d.bool(forKey: K.hudItalic) }
@@ -74,6 +77,7 @@ enum AppSettings {
     static var subOverrideASS: Bool { d.bool(forKey: K.subOverrideASS) }
 
     // MARK: - Write
+    static func setAutoPictureInPicture(_ v: Bool) { d.set(v, forKey: K.autoPictureInPicture); notify() }
     static func setHudFontName(_ v: String) { d.set(v, forKey: K.hudFontName); notify() }
     static func setHudBold(_ v: Bool) { d.set(v, forKey: K.hudBold); notify() }
     static func setHudItalic(_ v: Bool) { d.set(v, forKey: K.hudItalic); notify() }
@@ -91,7 +95,7 @@ enum AppSettings {
 
     // MARK: - Reset
     static func resetAll() {
-        for key in [K.hudFontName, K.hudBold, K.hudItalic, K.hudBorderSize, K.progressColor,
+        for key in [K.autoPictureInPicture, K.hudFontName, K.hudBold, K.hudItalic, K.hudBorderSize, K.progressColor,
                     K.subFontName, K.subBold, K.subItalic, K.subFontSize, K.subColor,
                     K.subBorderColor, K.subBorderSize, K.subShadowOffset, K.subOverrideASS] {
             d.removeObject(forKey: key)
