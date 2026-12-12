@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var settingsMonitor: Any?
     private var volumeShortcutMonitor: Any?
     private var fullscreenClickMonitor: Any?
+    private var fullscreenClicks = FullscreenClickSequence()
     private var isPaused = true
     private var currentFilePath: String?
     private var positionTimer: Timer?
@@ -501,31 +502,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     private func installFullscreenClickMonitor() {
         fullscreenClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-            guard let self, let window = self.window, event.window === window, window.isKeyWindow,
+            guard let self else { return event }
+            guard let window = self.window, event.window === window, window.isKeyWindow,
                   window.attachedSheet == nil, NSApp.modalWindow == nil, !self.isPiPActive,
-                  self.hudOverlay.isFileLoaded,
-                  window.contentLayoutRect.contains(event.locationInWindow),
-                  let containerParent = self.playerContainer.superview
-            else { return event }
+                  window.contentLayoutRect.contains(event.locationInWindow)
+            else {
+                self.fullscreenClicks.reset()
+                return event
+            }
 
-            return Self.routeFullscreenDoubleClick(event, isOnVideo: {
-                let point = containerParent.convert(event.locationInWindow, from: nil)
-                guard let hit = self.playerContainer.hitTest(point) else { return false }
-                if hit === self.playerView { return true }
-                return self.hudOverlay.isVideoBackgroundHit(hit)
-            }, toggle: { window.toggleFullScreen(nil) })
+            let isPlaybackActive = self.homepageView.isPlaybackActive && self.hudOverlay.isFileLoaded
+            let startsOnVideo = isPlaybackActive && event.clickCount == 1
+                && self.isVideoSurface(at: event.locationInWindow)
+            guard self.fullscreenClicks.shouldToggle(
+                for: event, isPlaybackActive: isPlaybackActive, startsOnVideo: startsOnVideo
+            ) else { return event }
+            window.toggleFullScreen(nil)
+            return nil
         }
     }
 
-    static func routeFullscreenDoubleClick(
-        _ event: NSEvent, isOnVideo: () -> Bool, toggle: () -> Void
-    ) -> NSEvent? {
-        guard event.type == .leftMouseDown, event.clickCount == 2,
-              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-              isOnVideo()
-        else { return event }
-        toggle()
-        return nil
+    private func isVideoSurface(at location: NSPoint) -> Bool {
+        guard let parent = playerContainer.superview,
+              let hit = playerContainer.hitTest(parent.convert(location, from: nil))
+        else { return false }
+        return hit === playerView || hudOverlay.isVideoBackgroundHit(hit)
     }
 
     static func routeVolumeShortcut(_ event: NSEvent, adjust: (Int) -> Void) -> NSEvent? {
@@ -1160,6 +1161,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     func playerDidEncounterError(_ message: String) {
         NSLog("vidp playback error: \(message)")
         if isAutomaticPiP { exitPiP() }
+        fullscreenClicks.reset()
+        hudOverlay.setFileLoaded(false)
         playerView.showOverlay()
         homepageView.setPlaybackActive(false)
         // Never leave a deferred cold-start open invisible.
@@ -1245,6 +1248,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     func playerDidToggleMute(_ muted: Bool) {
         hudOverlay.setMuted(muted)
+    }
+}
+
+/// Keep the first click's target even if that click reveals the HUD and
+/// places a playback control under the pointer before the second click.
+struct FullscreenClickSequence {
+    private var startedOnVideo = false
+
+    mutating func reset() {
+        startedOnVideo = false
+    }
+
+    mutating func shouldToggle(for event: NSEvent, isPlaybackActive: Bool, startsOnVideo: Bool) -> Bool {
+        guard isPlaybackActive, event.type == .leftMouseDown,
+              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
+        else {
+            reset()
+            return false
+        }
+        if event.clickCount == 1 {
+            startedOnVideo = startsOnVideo
+            return false
+        }
+        defer { reset() }
+        return event.clickCount == 2 && startedOnVideo
     }
 }
 
