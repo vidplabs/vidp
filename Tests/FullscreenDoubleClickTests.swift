@@ -7,53 +7,35 @@ import XCTest
 
 final class FullscreenDoubleClickTests: XCTestCase {
     @MainActor
-    private func click(_ count: Int, modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
-        try XCTUnwrap(NSEvent.mouseEvent(
-            with: .leftMouseDown, location: .zero, modifierFlags: modifiers,
-            timestamp: 0, windowNumber: 0, context: nil, eventNumber: count,
-            clickCount: count, pressure: 1
+    func testOnlyAnUnmodifiedDoubleClickOnVideoTogglesFullscreen() throws {
+        _ = NSApplication.shared
+        func click(_ count: Int, modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: .zero, modifierFlags: modifiers,
+                timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1,
+                clickCount: count, pressure: 1
+            ))
+        }
+
+        var toggles = 0
+        let single = try click(1)
+        let double = try click(2)
+        let triple = try click(3)
+        let modified = try click(2, modifiers: .control)
+        for event in [single, triple, modified] {
+            XCTAssertTrue(AppDelegate.routeFullscreenDoubleClick(
+                event, isOnVideo: { true }, toggle: { toggles += 1 }
+            ) === event)
+        }
+        XCTAssertTrue(AppDelegate.routeFullscreenDoubleClick(
+            double, isOnVideo: { false }, toggle: { toggles += 1 }
+        ) === double)
+        XCTAssertEqual(toggles, 0)
+
+        XCTAssertNil(AppDelegate.routeFullscreenDoubleClick(
+            double, isOnVideo: { true }, toggle: { toggles += 1 }
         ))
-    }
-
-    @MainActor
-    func testDoubleClickKeepsVideoTargetWhenFirstClickRevealsPlayButton() throws {
-        _ = NSApplication.shared
-        var sequence = FullscreenClickSequence()
-        XCTAssertFalse(sequence.shouldToggle(for: try click(1), isPlaybackActive: true, startsOnVideo: true))
-        // The first click passed through and revealed Play under the pointer.
-        // The next click is consumed by fullscreen, not delivered to Play.
-        XCTAssertTrue(sequence.shouldToggle(for: try click(2), isPlaybackActive: true, startsOnVideo: false))
-        XCTAssertFalse(sequence.shouldToggle(for: try click(3), isPlaybackActive: true, startsOnVideo: true))
-    }
-
-    @MainActor
-    func testDoubleClickStartingOnVisibleControlsDoesNotToggle() throws {
-        _ = NSApplication.shared
-        var sequence = FullscreenClickSequence()
-        XCTAssertFalse(sequence.shouldToggle(for: try click(1), isPlaybackActive: true, startsOnVideo: false))
-        XCTAssertFalse(sequence.shouldToggle(for: try click(2), isPlaybackActive: true, startsOnVideo: false))
-    }
-
-    @MainActor
-    func testReturningHomeBetweenClicksCancelsTheGesture() throws {
-        _ = NSApplication.shared
-        var sequence = FullscreenClickSequence()
-        XCTAssertFalse(sequence.shouldToggle(for: try click(1), isPlaybackActive: true, startsOnVideo: true))
-        XCTAssertFalse(sequence.shouldToggle(for: try click(2), isPlaybackActive: false, startsOnVideo: true))
-        XCTAssertFalse(sequence.shouldToggle(for: try click(2), isPlaybackActive: true, startsOnVideo: false))
-        XCTAssertFalse(sequence.shouldToggle(for: try click(1), isPlaybackActive: false, startsOnVideo: true))
-        XCTAssertFalse(sequence.shouldToggle(for: try click(2), isPlaybackActive: false, startsOnVideo: true))
-    }
-
-    @MainActor
-    func testModifiedClickCancelsTheGesture() throws {
-        _ = NSApplication.shared
-        var sequence = FullscreenClickSequence()
-        XCTAssertFalse(sequence.shouldToggle(for: try click(1), isPlaybackActive: true, startsOnVideo: true))
-        XCTAssertFalse(sequence.shouldToggle(
-            for: try click(2, modifiers: .control), isPlaybackActive: true, startsOnVideo: true
-        ))
-        XCTAssertFalse(sequence.shouldToggle(for: try click(2), isPlaybackActive: true, startsOnVideo: false))
+        XCTAssertEqual(toggles, 1)
     }
 
     @MainActor
