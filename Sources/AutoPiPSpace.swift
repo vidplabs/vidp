@@ -7,7 +7,7 @@ struct AutoPiPSpace {
     enum Action: Equatable { case open, close, none }
 
     var wasOnSpace = false
-    private var awaitingDeparture = false
+    private(set) var awaitingDeparture = false
     private var triedWhileOccluded = false
 
     init(wasOnSpace: Bool = false) {

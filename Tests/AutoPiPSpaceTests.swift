@@ -72,11 +72,12 @@ final class AutoPiPSpaceTests: XCTestCase {
         XCTAssertEqual(spaces.update(isOnSpace: true, automaticPiPIsOpen: true, canOpen: false), .close)
     }
 
-    func testUnconfirmedDepartureClosesAndDoesNotReopenUntilVisibleAgain() {
+    func testEndingPreparationDoesNotRetryUntilVisibleAgain() {
         var spaces = AutoPiPSpace(wasOnSpace: true)
         XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: true))
+        // Explicit dismissal clears preparation, but keeps the occlusion latch.
         spaces.endDeparturePreparation()
-        XCTAssertEqual(spaces.update(isOnSpace: true, automaticPiPIsOpen: true, canOpen: false), .close)
+        XCTAssertFalse(spaces.awaitingDeparture)
         XCTAssertFalse(spaces.observeVisibility(isVisible: false, canPrepare: true))
         XCTAssertFalse(spaces.observeVisibility(isVisible: true, canPrepare: true))
         XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: true))
@@ -88,10 +89,28 @@ final class AutoPiPSpaceTests: XCTestCase {
         XCTAssertEqual(spaces.update(isOnSpace: false, automaticPiPIsOpen: false, canOpen: true), .open)
     }
 
-    func testVisibilityReturningOnOriginalSpaceRestoresFullscreenBeforeExpiry() {
+    func testVisibilityReturningOnOriginalSpaceRestoresFullscreen() {
         var spaces = AutoPiPSpace(wasOnSpace: true)
         XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: true))
         XCTAssertFalse(spaces.observeVisibility(isVisible: true, canPrepare: false))
+        XCTAssertEqual(spaces.update(isOnSpace: true, isVisible: true,
+                                     automaticPiPIsOpen: true, canOpen: false), .close)
+    }
+
+    func testProvisionalPiPStaysOpenThroughDelayedDeparture() {
+        var spaces = AutoPiPSpace(wasOnSpace: true)
+        XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: true))
+
+        // Repeated settled checks while a swipe is held must not end preparation.
+        for _ in 0..<10 {
+            XCTAssertEqual(spaces.update(isOnSpace: true, isVisible: false,
+                                         automaticPiPIsOpen: true, canOpen: false), .none)
+            XCTAssertTrue(spaces.awaitingDeparture)
+        }
+
+        XCTAssertEqual(spaces.update(isOnSpace: false, isVisible: false,
+                                     automaticPiPIsOpen: true, canOpen: false), .none)
+        XCTAssertFalse(spaces.awaitingDeparture)
         XCTAssertEqual(spaces.update(isOnSpace: true, isVisible: true,
                                      automaticPiPIsOpen: true, canOpen: false), .close)
     }
