@@ -23,7 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var isSettingsOpen = false
     private var settingsMonitor: Any?
     private var volumeShortcutMonitor: Any?
-    private var fullscreenClickMonitor: Any?
+    private var playbackPointerMonitor: Any?
     private var isPaused = true
     private var currentFilePath: String?
     private var positionTimer: Timer?
@@ -148,6 +148,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         hudOverlay = HUDOverlayView(frame: .zero)
         hudOverlay.translatesAutoresizingMaskIntoConstraints = false
         hudOverlay.playerView = playerView
+        hudOverlay.onControlsLockToggle = { [weak self] in self?.toggleControlsLock() }
+        playerView.isVideoDropAllowed = { [weak self] in self?.hudOverlay?.controlsLocked != true }
         playerView.onRevealControls = { [weak self] in self?.hudOverlay.revealControls() }
         hudOverlay.onSettingsToggle = { [weak self] in self?.toggleSettingsSidebar() }
         hudOverlay.onPiPToggle = { [weak self] in self?.togglePiP() }
@@ -208,7 +210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         setupRemoteCommands()
         restoreVolume()
         installVolumeShortcutMonitor()
-        installFullscreenClickMonitor()
+        installPlaybackPointerMonitor()
 
         // Cold-start open: stay hidden until the first video-size event, so the
         // window appears once, directly at video size.
@@ -331,6 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         playbackMenu.addItem(playbackItem("Previous Video", "h", #selector(playPrev)))
         playbackMenu.addItem(playbackItem("Picture in Picture", "p", #selector(togglePiPFromMenu)))
         playbackMenu.addItem(.separator())
+        playbackMenu.addItem(playbackItem("Lock Controls", "l", #selector(toggleControlsLock), modifiers: .command))
         playbackMenu.addItem(playbackItem("Close Video", "w", #selector(closeVideo), modifiers: .command))
         playbackMenuItem.submenu = playbackMenu
         mainMenu.addItem(playbackMenuItem)
@@ -503,15 +506,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
     }
 
-    private func installFullscreenClickMonitor() {
-        fullscreenClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-            guard let self, let window = self.window, event.window === window, window.isKeyWindow,
+    private func installPlaybackPointerMonitor() {
+        let pointerEvents: NSEvent.EventTypeMask = [
+            .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+            .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+            .otherMouseDown, .otherMouseUp, .otherMouseDragged, .scrollWheel,
+        ]
+        playbackPointerMonitor = NSEvent.addLocalMonitorForEvents(matching: pointerEvents) { [weak self] event in
+            guard let self, let window = self.window, event.window === window,
                   window.attachedSheet == nil, NSApp.modalWindow == nil, !self.isPiPActive,
                   self.homepageView.isPlaybackActive, self.hudOverlay.isFileLoaded,
                   window.contentLayoutRect.contains(event.locationInWindow),
                   let containerParent = self.playerContainer.superview
             else { return event }
 
+            let playerPoint = self.playerContainer.convert(event.locationInWindow, from: nil)
+            if self.hudOverlay.controlsLocked && self.playerContainer.bounds.contains(playerPoint) {
+                return Self.routeLockedPlaybackPointer(
+                    event, onUnlock: self.hudOverlay.canClickUnlock(at: event.locationInWindow)
+                ) { self.hudOverlay.showLockedIcon(flash: true) }
+            }
+            guard window.isKeyWindow else { return event }
             return Self.routeFullscreenDoubleClick(event, isOnVideo: {
                 let point = containerParent.convert(event.locationInWindow, from: nil)
                 guard let hit = self.playerContainer.hitTest(point) else { return false }
@@ -519,6 +534,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                 return self.hudOverlay.isVideoBackgroundHit(hit)
             }, toggle: { window.toggleFullScreen(nil) })
         }
+    }
+
+    static func routeLockedPlaybackPointer(
+        _ event: NSEvent, onUnlock: Bool, flash: () -> Void
+    ) -> NSEvent? {
+        switch event.type {
+        case .leftMouseDown, .leftMouseUp, .leftMouseDragged:
+            if onUnlock { return event }
+        case .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+             .otherMouseDown, .otherMouseUp, .otherMouseDragged, .scrollWheel:
+            break
+        default:
+            return event
+        }
+        if [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type) {
+            flash()
+        }
+        return nil
     }
 
     static func routeFullscreenDoubleClick(
@@ -557,6 +590,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     @objc private func togglePiPFromMenu() { togglePiP() }
     @objc private func playNext() { playerDidRequestNext() }
     @objc private func playPrev() { playerDidRequestPrev() }
+    @objc private func toggleControlsLock() {
+        guard hudOverlay?.isFileLoaded == true, !isPiPActive else { return }
+        let locked = !hudOverlay.controlsLocked
+        if locked { closeSettingsSidebar() }
+        // Space and the arrow keys should go back to playback, not a HUD button.
+        window.makeFirstResponder(playerView)
+        hudOverlay.setControlsLocked(locked)
+    }
+
     @objc private func closeVideo() {
         guard window != nil, playerView != nil, hudOverlay != nil else { return }
         closeCurrentVideo()
@@ -763,6 +805,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         if menuItem.action == #selector(showSettings) {
             return window != nil && (hudOverlay?.isFileLoaded ?? false) && NSApp.modalWindow == nil
         }
+        if menuItem.action == #selector(toggleControlsLock) {
+            menuItem.title = hudOverlay?.controlsLocked == true ? "Unlock Controls" : "Lock Controls"
+            return hudOverlay?.isFileLoaded == true && !isPiPActive
+                && window?.attachedSheet == nil && NSApp.modalWindow == nil
+        }
         if menuItem.action == #selector(toggleMute) {
             menuItem.title = (playerView?.boolProperty("mute") ?? false) ? "Unmute" : "Mute"
         }
@@ -959,7 +1006,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                 ? (window.contentView?.bounds.size ?? Self.homepageContentSize)
                 : Self.homepageContentSize
         }
-        hudOverlay?.setFileLoaded(false)
+        hudOverlay?.setFileLoaded(false, preserveLock: advancingPlaylist)
         currentVideoAspectRatio = nil
         let filename = URL(fileURLWithPath: path).lastPathComponent
         let parsed = MediaNameParser.parse(filename: filename)
@@ -1110,9 +1157,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             NSEvent.removeMonitor(volumeShortcutMonitor)
             self.volumeShortcutMonitor = nil
         }
-        if let fullscreenClickMonitor {
-            NSEvent.removeMonitor(fullscreenClickMonitor)
-            self.fullscreenClickMonitor = nil
+        if let playbackPointerMonitor {
+            NSEvent.removeMonitor(playbackPointerMonitor)
+            self.playbackPointerMonitor = nil
         }
         positionTimer?.invalidate()
         savePosition()

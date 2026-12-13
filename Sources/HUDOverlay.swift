@@ -76,6 +76,10 @@ final class ClickThroughStackView: NSStackView {
 
 final class HUDOverlayView: NSView {
     private var hideTimer: Timer?
+    private var lockedIconTimer: Timer?
+    private(set) var controlsLocked = false
+    private var lockGlass: HUDControlSurface!
+    var onControlsLockToggle: (() -> Void)?
     private var displayTimer: Timer?
     private var voiceOverObservation: NSKeyValueObservation?
     private(set) var isPaused: Bool = false
@@ -197,7 +201,7 @@ final class HUDOverlayView: NSView {
                 equalTo: leadingAnchor, constant: Self.contentInset),
         ])
 
-        // Top-right: mute + audio + subtitles + speed + pip
+        // Top-right: mute + audio + subtitles + speed + PiP + lock
         muteGlass = makeTransportButton(
             symbol: "speaker.wave.2", label: "Mute", pointSize: 15,
             diameter: Self.topControlDiameter,
@@ -222,13 +226,20 @@ final class HUDOverlayView: NSView {
         let topRow = NSStackView(views: [
             muteGlass.view, audioGlass.view, subsGlass.view, speedGlass.view, pipGlass.view,
         ])
+        lockGlass = makeTransportButton(
+            symbol: "lock.open", label: "Lock Controls", pointSize: 15,
+            diameter: Self.topControlDiameter, action: #selector(lockTapped))
+        lockGlass.button.setAccessibilityValue("Unlocked")
+        addSubview(lockGlass.view)
         topRow.spacing = 12
         topRow.alignment = .centerY
         topRow.translatesAutoresizingMaskIntoConstraints = false
         addSubview(topRow)
         NSLayoutConstraint.activate([
             topRow.topAnchor.constraint(equalTo: topAnchor, constant: Self.topControlInset),
-            topRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.contentInset),
+            topRow.trailingAnchor.constraint(equalTo: lockGlass.view.leadingAnchor, constant: -12),
+            lockGlass.view.topAnchor.constraint(equalTo: topRow.topAnchor),
+            lockGlass.view.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.contentInset),
         ])
         updateSpeedButton()
 
@@ -867,6 +878,93 @@ final class HUDOverlayView: NSView {
             .withSymbolConfiguration(config)
     }
 
+    @objc private func lockTapped() {
+        // The second click of a double-click must not immediately lock again.
+        if let event = NSApp.currentEvent, event.type == .leftMouseUp, event.clickCount > 1 {
+            return
+        }
+        onControlsLockToggle?()
+    }
+
+    func setControlsLocked(_ locked: Bool) {
+        guard locked != controlsLocked else { return }
+        controlsLocked = locked
+        hideTimer?.invalidate()
+        lockedIconTimer?.invalidate()
+        let label = locked ? "Unlock Controls" : "Lock Controls"
+        lockGlass.button.image = NSImage(
+            systemSymbolName: locked ? "lock.fill" : "lock.open",
+            accessibilityDescription: nil
+        )?.withSymbolConfiguration(.init(pointSize: 15, weight: .medium))
+        lockGlass.button.setAccessibilityLabel(label)
+        lockGlass.button.setAccessibilityValue(locked ? "Locked" : "Unlocked")
+        lockGlass.button.toolTip = label
+        isPausedTitleVisible = false
+        titleCardView.alphaValue = 0
+        titleCardView.isHidden = true
+        controlViews.forEach {
+            $0.alphaValue = locked ? 0 : 1
+            $0.isHidden = locked
+        }
+        lockGlass.view.isHidden = !isFileLoaded
+        if locked {
+            stopDisplayTimer()
+            setSubPos(100)
+            // Keep the view live for pointer tracking, even after the icon hides.
+            alphaValue = isFileLoaded ? 1 : 0
+            showLockedIcon()
+        } else if isFileLoaded {
+            revealControls()
+        }
+    }
+
+    func showLockedIcon(flash: Bool = false) {
+        guard controlsLocked, isFileLoaded else { return }
+        lockGlass.view.isHidden = false
+        if flash && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            lockGlass.view.alphaValue = 0.4
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.18
+                lockGlass.view.animator().alphaValue = 1
+            }
+        } else {
+            lockGlass.view.alphaValue = 1
+        }
+        lockedIconTimer?.invalidate()
+        guard !NSWorkspace.shared.isVoiceOverEnabled else { return }
+        lockedIconTimer = Timer.scheduledTimer(withTimeInterval: hudHideDelay, repeats: false) {
+            [weak self] _ in
+            guard let self, !NSWorkspace.shared.isVoiceOverEnabled,
+                  self.window?.firstResponder !== self.lockGlass.button else { return }
+            self.expireLockedIcon(pointerInsidePlayer: self.isPointerOverActivePlayer)
+        }
+    }
+
+    private var isPointerOverActivePlayer: Bool {
+        guard let window, window.isKeyWindow, window.isOnActiveSpace,
+              window.occlusionState.contains(.visible), window.attachedSheet == nil else {
+            return false
+        }
+        let mouseInWindow = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        return window.contentLayoutRect.contains(mouseInWindow)
+            && visibleRect.contains(convert(mouseInWindow, from: nil))
+    }
+
+    func expireLockedIcon(
+        pointerInsidePlayer: Bool,
+        hideCursor: () -> Void = { NSCursor.setHiddenUntilMouseMoves(true) }
+    ) {
+        guard controlsLocked, isFileLoaded else { return }
+        lockGlass.view.isHidden = true
+        if pointerInsidePlayer { hideCursor() }
+    }
+
+    func canClickUnlock(at pointInWindow: NSPoint) -> Bool {
+        guard controlsLocked, isFileLoaded, !lockGlass.view.isHidden else { return false }
+        let local = lockGlass.view.convert(pointInWindow, from: nil)
+        return lockGlass.view.bounds.contains(local)
+    }
+
     /// The HUD covers the video. Ignore interactive controls and their
     /// glass wrappers, but accept the display-only background and title.
     func isVideoBackgroundHit(_ hit: NSView) -> Bool {
@@ -898,12 +996,16 @@ final class HUDOverlayView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         guard isFileLoaded else { return }
+        if controlsLocked {
+            showLockedIcon()
+            return
+        }
         showHUD()
         startHideTimer()
     }
 
     override func mouseExited(with event: NSEvent) {
-        guard isFileLoaded else { return }
+        guard isFileLoaded, !controlsLocked else { return }
         if isPaused {
             startHideTimer()
         } else {
@@ -921,7 +1023,9 @@ final class HUDOverlayView: NSView {
     }
 
     private func showHUD() {
-        guard isFileLoaded else { return }
+        guard isFileLoaded, !controlsLocked else { return }
+        lockGlass.view.isHidden = false
+        lockGlass.view.alphaValue = 1
         if isPausedTitleVisible {
             isPausedTitleVisible = false
             setControlsVisible(true)
@@ -941,7 +1045,7 @@ final class HUDOverlayView: NSView {
     }
 
     private func hideHUD() {
-        guard !isPaused, !shouldKeepControlsVisible else { return }
+        guard !controlsLocked, !isPaused, !shouldKeepControlsVisible else { return }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
             self.animator().alphaValue = 0.0
@@ -958,6 +1062,7 @@ final class HUDOverlayView: NSView {
             return
         }
         isPausedTitleVisible = true
+        lockGlass.view.isHidden = true
         titleCardView.isHidden = false
         stopDisplayTimer()
         setSubPos(100)
@@ -1041,7 +1146,7 @@ final class HUDOverlayView: NSView {
     }
 
     private func presentVolumeOSD() {
-        let hudVisible = alphaValue > 0.01
+        let hudVisible = !controlsLocked && alphaValue > 0.01
         volumeCenterY?.isActive = !hudVisible
         volumeAboveTransport?.isActive = hudVisible
         needsLayout = true
@@ -1064,11 +1169,12 @@ final class HUDOverlayView: NSView {
         playerView?.setProperty("sub-pos", String(pos))
     }
 
+    private var hudHideDelay: TimeInterval { isPaused ? pausedTitleDelay : hideDelay }
+
     private func startHideTimer() {
         hideTimer?.invalidate()
-        guard !isSpeedMenuOpen else { return }
-        let delay = isPaused ? pausedTitleDelay : hideDelay
-        hideTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+        guard !controlsLocked, !isSpeedMenuOpen else { return }
+        hideTimer = Timer.scheduledTimer(withTimeInterval: hudHideDelay, repeats: false) { [weak self] _ in
             guard let self, self.isFileLoaded else { return }
             // Focused or VoiceOver-driven controls stay up; check again later so
             // the HUD still hides once focus returns to the video.
@@ -1091,6 +1197,10 @@ final class HUDOverlayView: NSView {
     }
 
     func revealControls() {
+        if controlsLocked {
+            showLockedIcon()
+            return
+        }
         showHUD()
         resetHideTimer()
     }
@@ -1119,6 +1229,7 @@ final class HUDOverlayView: NSView {
             alphaValue = 0
             return
         }
+        guard !controlsLocked else { return }
         if paused {
             hideTimer?.invalidate()
             showHUD()
@@ -1129,23 +1240,31 @@ final class HUDOverlayView: NSView {
         }
     }
 
-    func setFileLoaded(_ loaded: Bool) {
+    func setFileLoaded(_ loaded: Bool, preserveLock: Bool = false) {
         isFileLoaded = loaded
+        if !loaded && !preserveLock { setControlsLocked(false) }
         isHidden = !loaded
         setAccessibilityHidden(!loaded)
         progressBar.isEnabled = false
         if loaded {
             updateSpeedButton(playerView?.doubleProperty("speed") ?? 1.0)
-            if NSWorkspace.shared.isVoiceOverEnabled { revealControls() }
+            if controlsLocked {
+                alphaValue = 1
+                showLockedIcon()
+            } else if NSWorkspace.shared.isVoiceOverEnabled {
+                revealControls()
+            }
         }
         if !loaded {
             hideTimer?.invalidate()
+            lockedIconTimer?.invalidate()
+            lockGlass.view.isHidden = true
             isPausedTitleVisible = false
             stopDisplayTimer()
             alphaValue = 0
             controlViews.forEach {
-                $0.isHidden = false
-                $0.alphaValue = 1
+                $0.isHidden = controlsLocked
+                $0.alphaValue = controlsLocked ? 0 : 1
             }
             titleCardView.alphaValue = 0
             titleCardView.isHidden = true

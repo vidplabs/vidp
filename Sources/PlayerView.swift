@@ -12,6 +12,7 @@ final class PlayerView: NSView {
     weak var delegate: PlayerDelegate?
     var onPiPToggle: (() -> Void)?
     var onRevealControls: (() -> Void)?
+    var isVideoDropAllowed: () -> Bool = { true }
     private(set) var fileLoaded = false
     private(set) var currentPath: String?
     private var currentMedia: MediaInfo?
@@ -132,6 +133,7 @@ final class PlayerView: NSView {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         overlayView.layer?.borderWidth = 0
+        guard isVideoDropAllowed() else { return false }
         let opts: [NSPasteboard.ReadingOptionKey: Any] = [
             .urlReadingContentsConformToTypes: ["public.movie"]
         ]
@@ -145,6 +147,7 @@ final class PlayerView: NSView {
     }
 
     private func hasValidFile(sender: NSDraggingInfo) -> Bool {
+        guard isVideoDropAllowed() else { return false }
         let opts: [NSPasteboard.ReadingOptionKey: Any] = [
             .urlReadingContentsConformToTypes: ["public.movie"]
         ]
