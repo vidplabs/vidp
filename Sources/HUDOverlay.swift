@@ -95,7 +95,7 @@ final class HUDOverlayView: NSView {
     private var audioGlass: HUDControlSurface!
     private var subsGlass: HUDControlSurface!
     private var speedGlass: HUDControlSurface!
-    private var speedButton: PlayerControlButton!
+    private(set) var isSpeedMenuOpen = false
     var transportStack: NSStackView!
     var onSettingsToggle: (() -> Void)?
     var onPiPToggle: (() -> Void)?
@@ -210,20 +210,11 @@ final class HUDOverlayView: NSView {
             symbol: "captions.bubble", label: "Subtitles", pointSize: 15,
             diameter: Self.topControlDiameter,
             action: #selector(subtitleTapped(_:)))
-        let speedControl = PlayerControlButton(
-            title: "1x", target: self, action: #selector(speedTapped))
-        speedControl.onFocus = { [weak self] in self?.revealControls() }
-        speedButton = speedControl
-        speedButton.isBordered = false
-        speedButton.focusRingType = .exterior
-        speedButton.setAccessibilityLabel("Playback speed")
-        speedButton.setAccessibilityHelp("Activate to cycle through playback speeds.")
-        speedButton.contentTintColor = .white
-        speedButton.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
-        speedButton.alignment = .center
-        speedButton.translatesAutoresizingMaskIntoConstraints = false
-        speedGlass = makeControlSurface(button: speedButton, width: 56, height: 40)
-        speedButton.toolTip = "Playback speed"
+        speedGlass = makeTransportButton(
+            symbol: "gauge.with.dots.needle.67percent", label: "Playback speed", pointSize: 15,
+            diameter: Self.topControlDiameter, action: #selector(speedTapped(_:)))
+        speedGlass.button.setAccessibilityRole(.menuButton)
+        speedGlass.button.setAccessibilityHelp("Opens the playback speed menu.")
         let pipGlass = makeTransportButton(
             symbol: "pip.enter", label: "Toggle Picture in Picture", pointSize: 15,
             diameter: Self.topControlDiameter,
@@ -616,10 +607,14 @@ final class HUDOverlayView: NSView {
             if (track["selected"] as? Int64) == 1 { item.state = .on }
             menu.addItem(item)
         }
+        showMenuBelowButton(menu, button: button)
+        resetHideTimer()
+    }
+
+    private func showMenuBelowButton(_ menu: NSMenu, button: NSView) {
         // Open just below the button; NSButton is flipped, so its bottom is maxY.
         let below = button.isFlipped ? button.bounds.maxY + 4 : button.bounds.minY - 4
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: below), in: button)
-        resetHideTimer()
+        menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: below), in: button)
     }
 
     @objc private func pipTapped() {
@@ -632,18 +627,45 @@ final class HUDOverlayView: NSView {
         resetHideTimer()
     }
 
-    @objc private func speedTapped() {
-        playerView?.cycleSpeed()
-        updateSpeedButton()
-        resetHideTimer()
+    static let playbackSpeeds = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+
+    @objc private func speedTapped(_ sender: NSButton) {
+        guard let playerView, isFileLoaded, !isSpeedMenuOpen else { return }
+        let speed = playerView.doubleProperty("speed") ?? 1.0
+        revealControls()
+        hideTimer?.invalidate()
+        isSpeedMenuOpen = true
+        defer {
+            isSpeedMenuOpen = false
+            resetHideTimer()
+        }
+        showMenuBelowButton(makeSpeedMenu(currentSpeed: speed), button: sender)
     }
 
-    func updateSpeedButton() {
-        let speed = playerView?.doubleProperty("speed") ?? 1.0
+    func makeSpeedMenu(currentSpeed: Double) -> NSMenu {
+        let menu = NSMenu(title: "Playback Speed")
+        for speed in Self.playbackSpeeds {
+            let formatted = formatSpeed(speed)
+            let item = NSMenuItem(
+                title: speed == 1 ? "\(formatted) (Normal)" : formatted,
+                action: #selector(speedMenuItemTapped(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = speed
+            item.state = abs(currentSpeed - speed) < 0.0001 ? .on : .off
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    @objc private func speedMenuItemTapped(_ sender: NSMenuItem) {
+        guard isFileLoaded, let speed = sender.representedObject as? Double else { return }
+        playerView?.setSpeed(speed)
+    }
+
+    func updateSpeedButton(_ speed: Double = 1.0) {
         let formatted = formatSpeed(speed)
-        speedButton?.title = formatted
-        speedButton?.toolTip = "Playback speed: \(formatted)"
-        speedButton?.setAccessibilityValue(formatted)
+        speedGlass.button.toolTip = "Speed: \(formatted)"
+        speedGlass.button.setAccessibilityValue(formatted)
     }
 
     private func formatSpeed(_ value: Double) -> String {
@@ -1044,6 +1066,7 @@ final class HUDOverlayView: NSView {
 
     private func startHideTimer() {
         hideTimer?.invalidate()
+        guard !isSpeedMenuOpen else { return }
         let delay = isPaused ? pausedTitleDelay : hideDelay
         hideTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             guard let self, self.isFileLoaded else { return }
@@ -1062,7 +1085,7 @@ final class HUDOverlayView: NSView {
     }
 
     private var shouldKeepControlsVisible: Bool {
-        if NSWorkspace.shared.isVoiceOverEnabled { return true }
+        if isSpeedMenuOpen || NSWorkspace.shared.isVoiceOverEnabled { return true }
         guard let focusedView = window?.firstResponder as? NSView else { return false }
         return focusedView.isDescendant(of: self)
     }
@@ -1111,7 +1134,10 @@ final class HUDOverlayView: NSView {
         isHidden = !loaded
         setAccessibilityHidden(!loaded)
         progressBar.isEnabled = false
-        if loaded, NSWorkspace.shared.isVoiceOverEnabled { revealControls() }
+        if loaded {
+            updateSpeedButton(playerView?.doubleProperty("speed") ?? 1.0)
+            if NSWorkspace.shared.isVoiceOverEnabled { revealControls() }
+        }
         if !loaded {
             hideTimer?.invalidate()
             isPausedTitleVisible = false

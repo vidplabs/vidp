@@ -295,7 +295,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
         let playbackMenuItem = NSMenuItem()
         let playbackMenu = PlaybackMenu(title: "Playback")
-        playbackMenu.settingsOpen = { [weak self] in self?.isSettingsOpen ?? false }
+        playbackMenu.settingsOpen = { [weak self] in
+            self?.isSettingsOpen == true || self?.hudOverlay?.isSpeedMenuOpen == true
+        }
         // Full Keyboard Access: Space activates the focused HUD button.
         playbackMenu.focusedButtonTakesSpace = { [weak self] in
             self?.window?.firstResponder is NSButton
@@ -494,7 +496,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         volumeShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, let window = self.window, NSApp.keyWindow === window,
                   window.attachedSheet == nil, NSApp.modalWindow == nil, !self.isSettingsOpen,
-                  self.hudOverlay?.isFileLoaded == true, let playerView = self.playerView
+                  self.hudOverlay?.isFileLoaded == true, self.hudOverlay?.isSpeedMenuOpen == false,
+                  let playerView = self.playerView
             else { return event }
             return Self.routeVolumeShortcut(event, adjust: playerView.adjustVolume)
         }
@@ -1165,6 +1168,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let center = MPNowPlayingInfoCenter.default()
         center.nowPlayingInfo = info
         center.playbackState = isPaused ? .paused : .playing
+    }
+
+    func playerDidChangeSpeed(_ speed: Double) {
+        hudOverlay.updateSpeedButton(speed)
     }
 
     func playerDidUpdatePlaybackState(isPaused: Bool) {
