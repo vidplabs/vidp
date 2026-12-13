@@ -30,3 +30,21 @@ Before a release, also exercise the app with a real video on macOS:
 
 Automated checks do not replace VoiceOver, focus traversal, or live playback
 verification.
+
+## Narrow player HUD
+
+Top-left and top-right controls share one width budget. The bottom-left title
+and bottom-right controls share another. Unavailable track and playlist controls
+do not consume space. Buttons keep their placement and return when the player
+widens. The title wraps within its remaining space before it is hidden.
+
+- **Top:** Support, PiP, Mute, then Back are hidden in that order. Their app-menu
+  commands or shortcuts remain available. Before hiding Speed, Audio, or
+  Subtitles, the row compresses its spacing and edges. At extreme widths those
+  three yield in that order. Lock and Unlock always keep the rightmost position.
+- **Bottom:** Next Video, title and metadata, Fullscreen, then Settings yield in
+  that order. The scrubber and playback feedback are separate.
+
+Register future corner buttons through `makeWidthManagedRow` with a width and
+an explicit hide priority. Prefer to hide controls with another way to invoke
+them; reserve emergency priorities for controls without a shortcut.

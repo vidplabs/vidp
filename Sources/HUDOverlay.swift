@@ -118,6 +118,28 @@ final class HUDOverlayView: NSView {
     private var titleAccentView: ClickThroughStackView!
     private var pausedTitleAccentView: ClickThroughStackView!
     private var controlSurfaces: [HUDControlSurface] = []
+
+    private enum WidthBand { case top, bottom }
+    private enum HUDItem: Hashable {
+        case back, support, mute, audio, subtitles, speed, pip, lock, next, settings, fullscreen, title
+    }
+    private struct WidthButton {
+        let id: HUDItem
+        let surface: HUDControlSurface
+        let hideOrder: Int?
+        var emergencyHideOrder: Int? = nil
+    }
+
+    private var widthButtons: [WidthBand: [WidthButton]] = [:]
+    private var unavailableWidthButtons: Set<HUDItem> = [.audio, .subtitles, .next]
+    private var topLeftInset: NSLayoutConstraint!
+    private var topRightInset: NSLayoutConstraint!
+    private var topRightLockGap: NSLayoutConstraint!
+    private var topHUDRows: [NSStackView] = []
+    private var titleWidthLimit: NSLayoutConstraint!
+    private var metaWidthLimit: NSLayoutConstraint!
+    private static let hudControlSpacing: CGFloat = 12
+    private static let minimumTitleWidth: CGFloat = 96
     private var titleLabel: NSTextField!
     private var metaLabel: NSTextField!
     private var pausedTitleLabel: NSTextField!
@@ -190,15 +212,15 @@ final class HUDOverlayView: NSView {
             diameter: Self.topControlDiameter,
             action: #selector(supportTapped))
         supportGlass.button.toolTip = "Support Vidp — Buy Me a Coffee"
-        let topLeftRow = NSStackView(views: [backGlass.view, supportGlass.view])
-        topLeftRow.spacing = 12
-        topLeftRow.alignment = .centerY
-        topLeftRow.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(topLeftRow)
+        let topLeftRow = makeWidthManagedRow(.top, [
+            WidthButton(id: .back, surface: backGlass, hideOrder: 40), // Close Video (⌘W)
+            WidthButton(id: .support, surface: supportGlass, hideOrder: 10), // App menu
+        ])
+        topLeftInset = topLeftRow.leadingAnchor.constraint(
+            equalTo: leadingAnchor, constant: Self.contentInset)
         NSLayoutConstraint.activate([
             topLeftRow.topAnchor.constraint(equalTo: topAnchor, constant: Self.topControlInset),
-            topLeftRow.leadingAnchor.constraint(
-                equalTo: leadingAnchor, constant: Self.contentInset),
+            topLeftInset,
         ])
 
         // Top-right: mute + audio + subtitles + speed + PiP + lock
@@ -223,23 +245,31 @@ final class HUDOverlayView: NSView {
             symbol: "pip.enter", label: "Toggle Picture in Picture", pointSize: 15,
             diameter: Self.topControlDiameter,
             action: #selector(pipTapped))
-        let topRow = NSStackView(views: [
-            muteGlass.view, audioGlass.view, subsGlass.view, speedGlass.view, pipGlass.view,
+        let topRow = makeWidthManagedRow(.top, [
+            WidthButton(id: .mute, surface: muteGlass, hideOrder: 30), // M
+            WidthButton(id: .audio, surface: audioGlass, hideOrder: nil, emergencyHideOrder: 20),
+            WidthButton(id: .subtitles, surface: subsGlass, hideOrder: nil, emergencyHideOrder: 30),
+            WidthButton(id: .speed, surface: speedGlass, hideOrder: nil, emergencyHideOrder: 10),
+            WidthButton(id: .pip, surface: pipGlass, hideOrder: 20), // P
         ])
         lockGlass = makeTransportButton(
             symbol: "lock.open", label: "Lock Controls", pointSize: 15,
             diameter: Self.topControlDiameter, action: #selector(lockTapped))
         lockGlass.button.setAccessibilityValue("Unlocked")
         addSubview(lockGlass.view)
-        topRow.spacing = 12
-        topRow.alignment = .centerY
-        topRow.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(topRow)
+        // Keep the lock separate from the hidden HUD groups so Unlock stays in place.
+        widthButtons[.top, default: []].append(
+            WidthButton(id: .lock, surface: lockGlass, hideOrder: nil))
+        topHUDRows = [topLeftRow, topRow]
+        topRightLockGap = topRow.trailingAnchor.constraint(
+            equalTo: lockGlass.view.leadingAnchor, constant: -Self.hudControlSpacing)
+        topRightInset = lockGlass.view.trailingAnchor.constraint(
+            equalTo: trailingAnchor, constant: -Self.contentInset)
         NSLayoutConstraint.activate([
             topRow.topAnchor.constraint(equalTo: topAnchor, constant: Self.topControlInset),
-            topRow.trailingAnchor.constraint(equalTo: lockGlass.view.leadingAnchor, constant: -12),
-            lockGlass.view.topAnchor.constraint(equalTo: topRow.topAnchor),
-            lockGlass.view.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.contentInset),
+            topRightLockGap,
+            lockGlass.view.topAnchor.constraint(equalTo: topAnchor, constant: Self.topControlInset),
+            topRightInset,
         ])
         updateSpeedButton()
 
@@ -376,13 +406,14 @@ final class HUDOverlayView: NSView {
             symbol: "arrow.up.left.and.arrow.down.right", label: "Toggle full screen",
             pointSize: 15, diameter: 40,
             action: #selector(fullscreenTapped))
-        let bottomRightRow = NSStackView(views: [
-            nextGlass.view, settingsGlass.view, fullscreenGlass.view,
+        let bottomRightRow = makeWidthManagedRow(.bottom, [
+            WidthButton(id: .next, surface: nextGlass, hideOrder: 10), // L
+            WidthButton(id: .settings, surface: settingsGlass, hideOrder: 40), // App menu
+            WidthButton(id: .fullscreen, surface: fullscreenGlass, hideOrder: 30), // F
         ])
-        bottomRightRow.spacing = 12
-        bottomRightRow.alignment = .centerY
-        bottomRightRow.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(bottomRightRow)
+        titleWidthLimit = titleLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 0)
+        metaWidthLimit = metaLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 0)
+        NSLayoutConstraint.activate([titleWidthLimit, metaWidthLimit])
         updateControlAccessibility()
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(accessibilityDisplayOptionsChanged(_:)),
@@ -420,9 +451,13 @@ final class HUDOverlayView: NSView {
             metaLabel.trailingAnchor.constraint(lessThanOrEqualTo: barRow.trailingAnchor),
             pausedTitleLabel.widthAnchor.constraint(equalTo: titleStack.widthAnchor),
             pausedMetaLabel.widthAnchor.constraint(equalTo: titleStack.widthAnchor),
-            elapsedLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
-            remainingLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
         ])
+        // The time labels may compress on exceptionally narrow portrait videos.
+        let preferredTimeWidths = [elapsedLabel, remainingLabel].compactMap { $0 }.map {
+            $0.widthAnchor.constraint(greaterThanOrEqualToConstant: 48)
+        }
+        preferredTimeWidths.forEach { $0.priority = .defaultHigh }
+        NSLayoutConstraint.activate(preferredTimeWidths)
 
         metaHeight = metaLabel.heightAnchor.constraint(equalToConstant: 0)
         metaHeight.isActive = true
@@ -452,10 +487,98 @@ final class HUDOverlayView: NSView {
     }
 
     override func layout() {
+        updateWidthManagedVisibility()
         super.layout()
-        let titleWidth = max(0, bounds.width - 2 * Self.contentInset - Self.titleTextInset)
-        titleLabel.preferredMaxLayoutWidth = titleWidth
-        pausedTitleLabel.preferredMaxLayoutWidth = titleWidth
+        pausedTitleLabel.preferredMaxLayoutWidth = max(
+            0, bounds.width - 2 * Self.contentInset - Self.titleTextInset)
+    }
+
+    /// Add controls through this helper so the view order and width policy are registered together.
+    private func makeWidthManagedRow(_ band: WidthBand, _ buttons: [WidthButton]) -> NSStackView {
+        widthButtons[band, default: []].append(contentsOf: buttons)
+        let row = NSStackView(views: buttons.map { $0.surface.view })
+        row.spacing = Self.hudControlSpacing
+        row.alignment = .centerY
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+        return row
+    }
+
+    private func updateWidthManagedVisibility() {
+        guard titleWidthLimit != nil else { return }
+        let normalControlsVisible = !controlsLocked && !isPausedTitleVisible
+        typealias Item = HUDWidthPolicy.Item<HUDItem>
+        let spacing = Self.hudControlSpacing
+        let usableWidth = max(0, bounds.width - 2 * Self.contentInset)
+        for band in [WidthBand.top, .bottom] {
+            // Keep the top-right anchor current on resize even if only Unlock is showing.
+            if band == .bottom && !normalControlsVisible { continue }
+            let buttons = widthButtons[band, default: []]
+            var items = buttons.filter { !unavailableWidthButtons.contains($0.id) }.map {
+                Item(id: $0.id, minimumWidth: $0.surface.width, hideOrder: $0.hideOrder)
+            }
+            if band == .bottom, !titleLabel.stringValue.isEmpty {
+                items.append(Item(id: .title, minimumWidth: Self.minimumTitleWidth, hideOrder: 20))
+            }
+            var visible = HUDWidthPolicy.fit(items, within: usableWidth, spacing: spacing)
+            if band == .top {
+                // At extreme widths, compact against the actual window before
+                // dropping buttons without shortcuts. Unlock never disappears.
+                let remaining = items.filter { visible.contains($0.id) }
+                if HUDWidthPolicy.widthUsed(remaining, spacing: 0) > bounds.width {
+                    let emergency = buttons.filter { visible.contains($0.id) }.map {
+                        Item(id: $0.id, minimumWidth: $0.surface.width, hideOrder: $0.emergencyHideOrder)
+                    }
+                    visible = HUDWidthPolicy.fit(emergency, within: bounds.width, spacing: 0)
+                }
+            }
+            for button in buttons where button.id != .lock {
+                let hidden = !visible.contains(button.id)
+                if button.surface.view.isHidden != hidden {
+                    if hidden, let focused = window?.firstResponder as? NSView,
+                       focused.isDescendant(of: button.surface.view) {
+                        window?.makeFirstResponder(playerView)
+                    }
+                    button.surface.view.isHidden = hidden
+                }
+            }
+            let visibleItems = items.filter { visible.contains($0.id) }
+            if band == .top {
+                // Compact the gaps and then the edge padding before displacing a protected control.
+                let buttonWidth = HUDWidthPolicy.widthUsed(visibleItems, spacing: 0)
+                let gapCount = CGFloat(max(1, visibleItems.count - 1))
+                let fittedInset = min(Self.contentInset, max(0, (bounds.width - buttonWidth) / 2))
+                let fittedSpacing = min(
+                    spacing, max(0, (bounds.width - 2 * fittedInset - buttonWidth) / gapCount))
+                for row in topHUDRows where row.spacing != fittedSpacing { row.spacing = fittedSpacing }
+                if topRightLockGap.constant != -fittedSpacing { topRightLockGap.constant = -fittedSpacing }
+                if topLeftInset.constant != fittedInset { topLeftInset.constant = fittedInset }
+                // Keep Unlock anchored at the same inset used by the normal HUD.
+                if topRightInset.constant != -fittedInset { topRightInset.constant = -fittedInset }
+            } else {
+                let buttonItems = visibleItems.filter { $0.id != .title }
+                let buttonWidth = HUDWidthPolicy.widthUsed(buttonItems, spacing: spacing)
+                let gap = buttonItems.isEmpty ? 0 : spacing
+                let width = max(0, usableWidth - buttonWidth - gap - Self.titleTextInset)
+                let titleHidden = !visible.contains(.title)
+                if titleWidthLimit.constant != width { titleWidthLimit.constant = width }
+                if metaWidthLimit.constant != width { metaWidthLimit.constant = width }
+                if titleLabel.preferredMaxLayoutWidth != width { titleLabel.preferredMaxLayoutWidth = width }
+                let metaHidden = titleHidden || metaLabel.stringValue.isEmpty
+                if titleLabel.isHidden != titleHidden { titleLabel.isHidden = titleHidden }
+                if titleAccentView.isHidden != titleHidden { titleAccentView.isHidden = titleHidden }
+                if metaLabel.isHidden != metaHidden { metaLabel.isHidden = metaHidden }
+                if metaHeight.isActive != metaHidden { metaHeight.isActive = metaHidden }
+            }
+        }
+    }
+
+    func updateAvailablePlaybackControls(audio: Bool, subtitles: Bool, next: Bool) {
+        for (id, available) in [(HUDItem.audio, audio), (.subtitles, subtitles), (.next, next)] {
+            if available { unavailableWidthButtons.remove(id) }
+            else { unavailableWidthButtons.insert(id) }
+        }
+        needsLayout = true
     }
 
     @available(*, unavailable)
@@ -466,10 +589,12 @@ final class HUDOverlayView: NSView {
         let view: NSView
         let button: NSButton
         let radius: CGFloat
+        let width: CGFloat
         private var appliedAccessibilityAppearance = false
 
         init(button: PlayerControlButton, width: CGFloat, height: CGFloat) {
             self.button = button
+            self.width = width
             radius = min(width, height) / 2
 
             if #available(macOS 26, *) {
@@ -728,7 +853,9 @@ final class HUDOverlayView: NSView {
     }
 
     func refreshNextButton() {
-        nextGlass.view.isHidden = !(playerView?.delegate?.playerHasNext() ?? false)
+        if playerView?.delegate?.playerHasNext() == true { unavailableWidthButtons.remove(.next) }
+        else { unavailableWidthButtons.insert(.next) }
+        needsLayout = true
     }
 
     @objc private func subtitleTapped(_ sender: NSButton) {
@@ -744,9 +871,8 @@ final class HUDOverlayView: NSView {
         let tracks = pv.trackList()
         let audioCount = tracks.filter { ($0["type"] as? String) == "audio" }.count
         let subCount = tracks.filter { ($0["type"] as? String) == "sub" }.count
-        audioGlass.view.isHidden = audioCount <= 1
-        subsGlass.view.isHidden = subCount == 0
-        refreshNextButton()
+        updateAvailablePlaybackControls(
+            audio: audioCount > 1, subtitles: subCount > 0, next: pv.delegate?.playerHasNext() == true)
     }
 
     @objc private func settingsTapped() {
@@ -907,6 +1033,7 @@ final class HUDOverlayView: NSView {
             $0.isHidden = locked
         }
         lockGlass.view.isHidden = !isFileLoaded
+        needsLayout = true
         if locked {
             stopDisplayTimer()
             setSubPos(100)
@@ -1085,6 +1212,7 @@ final class HUDOverlayView: NSView {
                 $0.isHidden = false
                 $0.alphaValue = 0
             }
+            updateWidthManagedVisibility()
         }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
@@ -1268,9 +1396,7 @@ final class HUDOverlayView: NSView {
             }
             titleCardView.alphaValue = 0
             titleCardView.isHidden = true
-            audioGlass.view.isHidden = true
-            subsGlass.view.isHidden = true
-            nextGlass.view.isHidden = true
+            updateAvailablePlaybackControls(audio: false, subtitles: false, next: false)
         }
     }
 
