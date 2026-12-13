@@ -6,6 +6,7 @@ import AppKit
 protocol PlayerDelegate: AnyObject {
     func playerDidUpdateVideoSize(width: Int64, height: Int64)
     func playerDidUpdatePlaybackState(isPaused: Bool)
+    func playerDidChangeSpeed(_ speed: Double)
     func playerDidEncounterError(_ message: String)
     func playerDidEndFile()
     func playerDidFileLoad()

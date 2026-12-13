@@ -326,13 +326,6 @@ final class PlayerView: NSView {
         }
     }
 
-    func cycleSpeed() {
-        let current = doubleProperty("speed") ?? 1.0
-        let choices = [0.5, 1.0, 1.5, 2.0]
-        let next = choices.first { $0 > current } ?? choices.first ?? 1.0
-        try? playbackEngine.setSpeed(next)
-    }
-
     func setSpeed(_ speed: Double) {
         try? playbackEngine.setSpeed(speed)
     }
@@ -422,6 +415,7 @@ final class PlayerView: NSView {
         mpv_observe_property(mpv, 0, "width", MPV_FORMAT_INT64)
         mpv_observe_property(mpv, 0, "height", MPV_FORMAT_INT64)
         mpv_observe_property(mpv, 0, "pause", MPV_FORMAT_FLAG)
+        mpv_observe_property(mpv, 0, "speed", MPV_FORMAT_DOUBLE)
         // Natural EOF never sends END_FILE under keep-open=always;
         // eof-reached flipping true is the real end-of-file signal.
         mpv_observe_property(mpv, 0, "eof-reached", MPV_FORMAT_FLAG)
@@ -577,6 +571,12 @@ final class PlayerView: NSView {
                                     .stateChanged(
                                         self?.playbackState(isPaused: paused)
                                             ?? PlaybackState(isPaused: paused)))
+                            }
+                        } else if name == "speed", prop.pointee.format == MPV_FORMAT_DOUBLE,
+                                  let data = prop.pointee.data {
+                            let speed = data.assumingMemoryBound(to: Double.self).pointee
+                            DispatchQueue.main.async { [weak self] in
+                                self?.delegate?.playerDidChangeSpeed(speed)
                             }
                         } else if name == "eof-reached" {
                             if self?.boolProperty("eof-reached") == true {

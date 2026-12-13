@@ -151,6 +151,31 @@ final class AccessibilityTests: XCTestCase {
     }
 
     @MainActor
+    func testPlaybackSpeedMenuAndControlReflectCurrentSpeed() {
+        _ = NSApplication.shared
+        let hud = HUDOverlayView(frame: .zero)
+        let button = descendants(of: hud).compactMap { $0 as? NSButton }
+            .first { $0.accessibilityLabel() == "Playback speed" }
+
+        XCTAssertNotNil(button?.image)
+        XCTAssertEqual(button?.accessibilityRole(), .menuButton)
+        XCTAssertEqual(button?.toolTip, "Speed: 1x")
+        hud.updateSpeedButton(1.75)
+        XCTAssertEqual(button?.toolTip, "Speed: 1.75x")
+        XCTAssertEqual(button?.accessibilityValue() as? String, "1.75x")
+
+        let menu = hud.makeSpeedMenu(currentSpeed: 1.75)
+        XCTAssertEqual(menu.items.map(\.title),
+                       ["0.5x", "0.75x", "1x (Normal)", "1.25x", "1.5x", "1.75x", "2x"])
+        XCTAssertEqual(menu.items.compactMap { $0.representedObject as? Double },
+                       [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0])
+        XCTAssertEqual(menu.items.filter { $0.state == .on }.map(\.title), ["1.75x"])
+        XCTAssertEqual(hud.makeSpeedMenu(currentSpeed: 1).items.filter { $0.state == .on }.map(\.title),
+                       ["1x (Normal)"])
+        XCTAssertFalse(hud.makeSpeedMenu(currentSpeed: 1.1).items.contains { $0.state == .on })
+    }
+
+    @MainActor
     func testUnloadedPlayerControlsAreHidden() {
         _ = NSApplication.shared
         let hud = HUDOverlayView(frame: .zero)
