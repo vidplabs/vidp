@@ -37,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var autoPiPSpace = AutoPiPSpace()
     private var spaceChangeTimer: Timer?
     private var pipController: PIPViewController?
+    private var pipDismissal = PiPNativeDismissal()
     private var pipVideo: NSViewController?
     private var savedWindowSize: NSSize?
     private var hasShownWindow = false
@@ -574,6 +575,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         guard !isPiPActive, pipController == nil else { return }
         isPiPActive = true
         isAutomaticPiP = automatic
+        pipDismissal = PiPNativeDismissal()
 
         let pip = PIPViewController()
         pip.delegate = self
@@ -674,20 +676,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     func pipWillClose(_ pip: PIPViewController) {
         guard pip === pipController else { return }
-        // A user dismissal while away must not bring Vidp's Space forward.
-        if isAutomaticPiP && !window.isOnActiveSpace { return }
-        pip.replacementWindow = window
-        pip.replacementRect = window.frame
+        // Only Return to Player should animate toward, and activate, Vidp.
+        if pipDismissal.returnsToPlayer {
+            pip.replacementWindow = window
+            pip.replacementRect = window.frame
+        } else {
+            pip.replacementWindow = nil
+        }
     }
 
     func pipDidClose(_ pip: PIPViewController) {
         guard pip === pipController else { return }
-        let automatic = isAutomaticPiP
-        // Only a user/system close reaches this point. exitPiP() clears the
-        // controller before dismissing, so returning never pauses playback.
-        if automatic { playerView.pause() }
+        let returnsToPlayer = pipDismissal.returnsToPlayer
+        let originalWindowWasHidden = !isAutomaticPiP
         clearPiPState()
-        restoreWindowHierarchy(bringForward: !automatic)
+        restoreWindowHierarchy(bringForward: returnsToPlayer)
+        if !returnsToPlayer && originalWindowWasHidden {
+            // Manual PiP ordered the player out. Put it back without making
+            // it key or activating Vidp from the user's current Space.
+            window.orderBack(nil)
+        }
     }
 
     func pipActionPlay(_ pip: PIPViewController) {
@@ -701,9 +709,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func pipActionStop(_ pip: PIPViewController) {
-        if !isPaused {
-            playerView.cyclePause()
-        }
+        guard pip === pipController else { return }
+        // The native × button sends Stop before its close animation. The
+        // Return to Player control closes without sending Stop.
+        pipDismissal.recordStop()
+        pip.replacementWindow = nil
+        playerView.pause()
     }
 
     func pipAction(_ pip: PIPViewController, skipInterval interval: TimeInterval) {
