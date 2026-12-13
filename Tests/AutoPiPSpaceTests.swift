@@ -87,4 +87,25 @@ final class AutoPiPSpaceTests: XCTestCase {
         XCTAssertFalse(spaces.observeVisibility(isVisible: false, canPrepare: false))
         XCTAssertEqual(spaces.update(isOnSpace: false, automaticPiPIsOpen: false, canOpen: true), .open)
     }
+
+    func testVisibilityReturningOnOriginalSpaceRestoresFullscreenBeforeExpiry() {
+        var spaces = AutoPiPSpace(wasOnSpace: true)
+        XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: true))
+        XCTAssertFalse(spaces.observeVisibility(isVisible: true, canPrepare: false))
+        XCTAssertEqual(spaces.update(isOnSpace: true, isVisible: true,
+                                     automaticPiPIsOpen: true, canOpen: false), .close)
+    }
+
+    func testFleetingVisibilityDoesNotDismissPiPWhenDepartureContinues() {
+        var spaces = AutoPiPSpace(wasOnSpace: true)
+        XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: true))
+        XCTAssertFalse(spaces.observeVisibility(isVisible: true, canPrepare: false))
+        XCTAssertFalse(spaces.observeVisibility(isVisible: false, canPrepare: false))
+        XCTAssertEqual(spaces.update(isOnSpace: true, isVisible: false,
+                                     automaticPiPIsOpen: true, canOpen: false), .none)
+        XCTAssertEqual(spaces.update(isOnSpace: false, isVisible: false,
+                                     automaticPiPIsOpen: true, canOpen: false), .none)
+        XCTAssertEqual(spaces.update(isOnSpace: true, isVisible: true,
+                                     automaticPiPIsOpen: true, canOpen: false), .close)
+    }
 }

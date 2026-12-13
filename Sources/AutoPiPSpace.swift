@@ -37,10 +37,11 @@ struct AutoPiPSpace {
         advancingPlaylist && automaticPiPIsOpen && !isOnFullscreenSpace
     }
 
-    mutating func update(isOnSpace: Bool, automaticPiPIsOpen: Bool, canOpen: Bool) -> Action {
+    mutating func update(isOnSpace: Bool, isVisible: Bool = false,
+                         automaticPiPIsOpen: Bool, canOpen: Bool) -> Action {
         let left = wasOnSpace && !isOnSpace
         wasOnSpace = isOnSpace
-        if !isOnSpace { endDeparturePreparation() }
+        if !isOnSpace || isVisible { endDeparturePreparation() }
         if automaticPiPIsOpen && awaitingDeparture { return .none }
         if automaticPiPIsOpen && isOnSpace { return .close }
         if !automaticPiPIsOpen && canOpen && left { return .open }

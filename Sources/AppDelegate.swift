@@ -603,11 +603,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
         guard (notification.object as? NSWindow) === window else { return }
+        let isVisible = window.occlusionState.contains(.visible)
         let canPrepare = isFullscreenSettled && window.styleMask.contains(.fullScreen)
             && window.isVisible && window.isOnActiveSpace && NSApp.isActive
             && window.attachedSheet == nil && NSApp.modalWindow == nil
             && !isPiPActive && AppSettings.autoPictureInPicture && hudOverlay.isFileLoaded && !isPaused
-        if autoPiPSpace.observeVisibility(isVisible: window.occlusionState.contains(.visible),
+        if autoPiPSpace.observeVisibility(isVisible: isVisible,
                                          canPrepare: canPrepare) {
             // Open native PiP while the outgoing fullscreen Space still owns
             // the video. Opening after the switch can stall its video redraws.
@@ -622,9 +623,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             return
         }
 
-        // The Space notification remains the fallback when there is no early
-        // visibility signal, and still owns the normal return path.
-        if spaceChangeTimer != nil { scheduleSpaceCheck() }
+        // A canceled transition can make the source visible without sending a
+        // Space change. Recheck after settling; a momentary visibility event
+        // during a real departure should not dismiss an already opened PiP.
+        if spaceChangeTimer != nil || (earlyAutoPiPExpiry != nil && isVisible && window.isOnActiveSpace) {
+            scheduleSpaceCheck()
+        }
     }
 
     private func finishEarlyAutoPiP() {
@@ -649,6 +653,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let isOnSpace = window.isOnActiveSpace
         if !isOnSpace { finishEarlyAutoPiP() }
         switch autoPiPSpace.update(isOnSpace: isOnSpace,
+                                   isVisible: window.occlusionState.contains(.visible),
                                    automaticPiPIsOpen: isAutomaticPiP, canOpen: canOpen) {
         case .open: enterPiP(automatic: true)
         case .close: exitPiP()
