@@ -63,4 +63,68 @@ final class AutoPiPSpaceTests: XCTestCase {
             XCTAssertEqual(space.update(isOnSpace: active, automaticPiPIsOpen: false, canOpen: false), .none)
         }
     }
+
+    func testPreparedNativePiPStaysOpenAcrossTheDepartureAndClosesOnReturn() {
+        var spaces = AutoPiPSpace(wasOnSpace: true)
+        XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: true))
+        XCTAssertEqual(spaces.update(isOnSpace: true, automaticPiPIsOpen: true, canOpen: false), .none)
+        XCTAssertEqual(spaces.update(isOnSpace: false, automaticPiPIsOpen: true, canOpen: false), .none)
+        XCTAssertEqual(spaces.update(isOnSpace: true, automaticPiPIsOpen: true, canOpen: false), .close)
+    }
+
+    func testEndingPreparationDoesNotRetryUntilVisibleAgain() {
+        var spaces = AutoPiPSpace(wasOnSpace: true)
+        XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: true))
+        // Explicit dismissal clears preparation, but keeps the occlusion latch.
+        spaces.endDeparturePreparation()
+        XCTAssertFalse(spaces.awaitingDeparture)
+        XCTAssertFalse(spaces.observeVisibility(isVisible: false, canPrepare: true))
+        XCTAssertFalse(spaces.observeVisibility(isVisible: true, canPrepare: true))
+        XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: true))
+    }
+
+    func testIneligibleEarlyHandoffKeepsTheNormalSpaceChangeFallback() {
+        var spaces = AutoPiPSpace(wasOnSpace: true)
+        XCTAssertFalse(spaces.observeVisibility(isVisible: false, canPrepare: false))
+        XCTAssertEqual(spaces.update(isOnSpace: false, automaticPiPIsOpen: false, canOpen: true), .open)
+    }
+
+    func testVisibilityReturningOnOriginalSpaceRestoresFullscreen() {
+        var spaces = AutoPiPSpace(wasOnSpace: true)
+        XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: true))
+        XCTAssertFalse(spaces.observeVisibility(isVisible: true, canPrepare: false))
+        XCTAssertEqual(spaces.update(isOnSpace: true, isVisible: true,
+                                     automaticPiPIsOpen: true, canOpen: false), .close)
+    }
+
+    func testProvisionalPiPStaysOpenThroughDelayedDeparture() {
+        var spaces = AutoPiPSpace(wasOnSpace: true)
+        XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: true))
+
+        // Repeated settled checks while a swipe is held must not end preparation.
+        for _ in 0..<10 {
+            XCTAssertEqual(spaces.update(isOnSpace: true, isVisible: false,
+                                         automaticPiPIsOpen: true, canOpen: false), .none)
+            XCTAssertTrue(spaces.awaitingDeparture)
+        }
+
+        XCTAssertEqual(spaces.update(isOnSpace: false, isVisible: false,
+                                     automaticPiPIsOpen: true, canOpen: false), .none)
+        XCTAssertFalse(spaces.awaitingDeparture)
+        XCTAssertEqual(spaces.update(isOnSpace: true, isVisible: true,
+                                     automaticPiPIsOpen: true, canOpen: false), .close)
+    }
+
+    func testFleetingVisibilityDoesNotDismissPiPWhenDepartureContinues() {
+        var spaces = AutoPiPSpace(wasOnSpace: true)
+        XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: true))
+        XCTAssertFalse(spaces.observeVisibility(isVisible: true, canPrepare: false))
+        XCTAssertFalse(spaces.observeVisibility(isVisible: false, canPrepare: false))
+        XCTAssertEqual(spaces.update(isOnSpace: true, isVisible: false,
+                                     automaticPiPIsOpen: true, canOpen: false), .none)
+        XCTAssertEqual(spaces.update(isOnSpace: false, isVisible: false,
+                                     automaticPiPIsOpen: true, canOpen: false), .none)
+        XCTAssertEqual(spaces.update(isOnSpace: true, isVisible: true,
+                                     automaticPiPIsOpen: true, canOpen: false), .close)
+    }
 }

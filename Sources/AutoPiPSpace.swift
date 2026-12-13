@@ -7,6 +7,27 @@ struct AutoPiPSpace {
     enum Action: Equatable { case open, close, none }
 
     var wasOnSpace = false
+    private(set) var awaitingDeparture = false
+    private var triedWhileOccluded = false
+
+    init(wasOnSpace: Bool = false) {
+        self.wasOnSpace = wasOnSpace
+    }
+
+    mutating func observeVisibility(isVisible: Bool, canPrepare: Bool) -> Bool {
+        if isVisible {
+            triedWhileOccluded = false
+            return false
+        }
+        guard canPrepare, wasOnSpace, !triedWhileOccluded else { return false }
+        triedWhileOccluded = true
+        awaitingDeparture = true
+        return true
+    }
+
+    mutating func endDeparturePreparation() {
+        awaitingDeparture = false
+    }
 
     /// Retain the existing player and PiP window across adjacent playlist
     /// items. Explicit file opens and returning to fullscreen use the player.
@@ -16,9 +37,12 @@ struct AutoPiPSpace {
         advancingPlaylist && automaticPiPIsOpen && !isOnFullscreenSpace
     }
 
-    mutating func update(isOnSpace: Bool, automaticPiPIsOpen: Bool, canOpen: Bool) -> Action {
+    mutating func update(isOnSpace: Bool, isVisible: Bool = false,
+                         automaticPiPIsOpen: Bool, canOpen: Bool) -> Action {
         let left = wasOnSpace && !isOnSpace
         wasOnSpace = isOnSpace
+        if !isOnSpace || isVisible { endDeparturePreparation() }
+        if automaticPiPIsOpen && awaitingDeparture { return .none }
         if automaticPiPIsOpen && isOnSpace { return .close }
         if !automaticPiPIsOpen && canOpen && left { return .open }
         return .none

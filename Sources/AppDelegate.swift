@@ -601,10 +601,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
-        // Occlusion alone (Mission Control, for instance) is not a Space
-        // change. Use it only to let an already-pending transition settle.
-        guard spaceChangeTimer != nil else { return }
-        scheduleSpaceCheck()
+        guard (notification.object as? NSWindow) === window else { return }
+        let isVisible = window.occlusionState.contains(.visible)
+        let canPrepare = isFullscreenSettled && window.styleMask.contains(.fullScreen)
+            && window.isVisible && window.isOnActiveSpace && NSApp.isActive
+            && window.attachedSheet == nil && NSApp.modalWindow == nil
+            && !isPiPActive && AppSettings.autoPictureInPicture && hudOverlay.isFileLoaded && !isPaused
+        if autoPiPSpace.observeVisibility(isVisible: isVisible,
+                                         canPrepare: canPrepare) {
+            // Open native PiP while the outgoing fullscreen Space still owns
+            // the video. Opening after the switch can stall its video redraws.
+            // Wait for a settled Space departure or restored visibility.
+            // A fixed deadline can interrupt a slow trackpad swipe.
+            enterPiP(automatic: true)
+            return
+        }
+
+        // A canceled transition can make the source visible without sending a
+        // Space change. Recheck after settling; a momentary visibility event
+        // during a real departure should not dismiss an already opened PiP.
+        if spaceChangeTimer != nil || (autoPiPSpace.awaitingDeparture && isVisible && window.isOnActiveSpace) {
+            scheduleSpaceCheck()
+        }
     }
 
     private func scheduleSpaceCheck() {
@@ -620,7 +638,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         guard isFullscreenSettled, window.styleMask.contains(.fullScreen) else { return }
         let canOpen = !isPiPActive && AppSettings.autoPictureInPicture
             && hudOverlay.isFileLoaded && !isPaused
-        switch autoPiPSpace.update(isOnSpace: window.isOnActiveSpace,
+        let isOnSpace = window.isOnActiveSpace
+        switch autoPiPSpace.update(isOnSpace: isOnSpace,
+                                   isVisible: window.occlusionState.contains(.visible),
                                    automaticPiPIsOpen: isAutomaticPiP, canOpen: canOpen) {
         case .open: enterPiP(automatic: true)
         case .close: exitPiP()
@@ -642,6 +662,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func clearPiPState() {
+        autoPiPSpace.endDeparturePreparation()
         isPiPActive = false
         isAutomaticPiP = false
         pipVideo = nil
