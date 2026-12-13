@@ -36,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var isFullscreenSettled = false
     private var autoPiPSpace = AutoPiPSpace()
     private var spaceChangeTimer: Timer?
+    private var earlyAutoPiPExpiry: Timer?
     private var pipController: PIPViewController?
     private var pipDismissal = PiPNativeDismissal()
     private var pipVideo: NSViewController?
@@ -601,10 +602,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
-        // Occlusion alone (Mission Control, for instance) is not a Space
-        // change. Use it only to let an already-pending transition settle.
-        guard spaceChangeTimer != nil else { return }
-        scheduleSpaceCheck()
+        guard (notification.object as? NSWindow) === window else { return }
+        let canPrepare = isFullscreenSettled && window.styleMask.contains(.fullScreen)
+            && window.isVisible && window.isOnActiveSpace && NSApp.isActive
+            && window.attachedSheet == nil && NSApp.modalWindow == nil
+            && !isPiPActive && AppSettings.autoPictureInPicture && hudOverlay.isFileLoaded && !isPaused
+        if autoPiPSpace.observeVisibility(isVisible: window.occlusionState.contains(.visible),
+                                         canPrepare: canPrepare) {
+            // Open native PiP while the outgoing fullscreen Space still owns
+            // the video. Opening after the switch can stall its video redraws.
+            // An occlusion isn't necessarily a departure: undo a provisional
+            // open if macOS leaves the original Space active.
+            earlyAutoPiPExpiry = Timer.scheduledTimer(withTimeInterval: 0.65, repeats: false) { [weak self] _ in
+                guard let self else { return }
+                self.finishEarlyAutoPiP()
+                self.checkFullscreenSpace()
+            }
+            enterPiP(automatic: true)
+            return
+        }
+
+        // The Space notification remains the fallback when there is no early
+        // visibility signal, and still owns the normal return path.
+        if spaceChangeTimer != nil { scheduleSpaceCheck() }
+    }
+
+    private func finishEarlyAutoPiP() {
+        earlyAutoPiPExpiry?.invalidate()
+        earlyAutoPiPExpiry = nil
+        autoPiPSpace.endDeparturePreparation()
     }
 
     private func scheduleSpaceCheck() {
@@ -620,7 +646,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         guard isFullscreenSettled, window.styleMask.contains(.fullScreen) else { return }
         let canOpen = !isPiPActive && AppSettings.autoPictureInPicture
             && hudOverlay.isFileLoaded && !isPaused
-        switch autoPiPSpace.update(isOnSpace: window.isOnActiveSpace,
+        let isOnSpace = window.isOnActiveSpace
+        if !isOnSpace { finishEarlyAutoPiP() }
+        switch autoPiPSpace.update(isOnSpace: isOnSpace,
                                    automaticPiPIsOpen: isAutomaticPiP, canOpen: canOpen) {
         case .open: enterPiP(automatic: true)
         case .close: exitPiP()
@@ -642,6 +670,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func clearPiPState() {
+        finishEarlyAutoPiP()
         isPiPActive = false
         isAutomaticPiP = false
         pipVideo = nil
@@ -998,6 +1027,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func resumeTrackingFullscreenSpace() {
+        finishEarlyAutoPiP()
         autoPiPSpace = AutoPiPSpace(wasOnSpace: window.isOnActiveSpace)
         isFullscreenSettled = true
     }

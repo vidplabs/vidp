@@ -63,4 +63,28 @@ final class AutoPiPSpaceTests: XCTestCase {
             XCTAssertEqual(space.update(isOnSpace: active, automaticPiPIsOpen: false, canOpen: false), .none)
         }
     }
+
+    func testPreparedNativePiPStaysOpenAcrossTheDepartureAndClosesOnReturn() {
+        var spaces = AutoPiPSpace(wasOnSpace: true)
+        XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: true))
+        XCTAssertEqual(spaces.update(isOnSpace: true, automaticPiPIsOpen: true, canOpen: false), .none)
+        XCTAssertEqual(spaces.update(isOnSpace: false, automaticPiPIsOpen: true, canOpen: false), .none)
+        XCTAssertEqual(spaces.update(isOnSpace: true, automaticPiPIsOpen: true, canOpen: false), .close)
+    }
+
+    func testUnconfirmedDepartureClosesAndDoesNotReopenUntilVisibleAgain() {
+        var spaces = AutoPiPSpace(wasOnSpace: true)
+        XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: true))
+        spaces.endDeparturePreparation()
+        XCTAssertEqual(spaces.update(isOnSpace: true, automaticPiPIsOpen: true, canOpen: false), .close)
+        XCTAssertFalse(spaces.observeVisibility(isVisible: false, canPrepare: true))
+        XCTAssertFalse(spaces.observeVisibility(isVisible: true, canPrepare: true))
+        XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: true))
+    }
+
+    func testIneligibleEarlyHandoffKeepsTheNormalSpaceChangeFallback() {
+        var spaces = AutoPiPSpace(wasOnSpace: true)
+        XCTAssertFalse(spaces.observeVisibility(isVisible: false, canPrepare: false))
+        XCTAssertEqual(spaces.update(isOnSpace: false, automaticPiPIsOpen: false, canOpen: true), .open)
+    }
 }
