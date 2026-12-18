@@ -15,6 +15,15 @@ final class ScrubSlider: NSSlider {
     var onFocus: (() -> Void)?
     var mediaDuration: Double = 0
 
+    func setBufferedEnd(_ end: Double?, position: Double, duration: Double) {
+        guard let cell = cell as? HUDBufferedSliderCell else { return }
+        let fraction = HUDBufferedSliderCell.bufferedFraction(end, position: position, duration: duration)
+        if cell.bufferedFraction != fraction {
+            cell.bufferedFraction = fraction
+            needsDisplay = true
+        }
+    }
+
     override func becomeFirstResponder() -> Bool {
         onFocus?()
         return super.becomeFirstResponder()
@@ -50,7 +59,7 @@ final class ScrubSlider: NSSlider {
 }
 
 /// Reveal controls before AppKit moves keyboard focus into them.
-final class PlayerControlButton: NSButton {
+class PlayerControlButton: NSButton {
     var onFocus: (() -> Void)?
     var usesHUDVibrancy = false
 
@@ -156,6 +165,8 @@ final class HUDOverlayView: NSView {
     private var auxiliaryOverflow: HUDControlSurface!
     private var headerTopConstraint: NSLayoutConstraint!
     private var metadataWidthConstraint: NSLayoutConstraint!
+    private var dockBottomConstraint: NSLayoutConstraint!
+    private var transportCenterConstraint: NSLayoutConstraint!
     private var supportControl: NSView!
     private var playGlass: HUDControlSurface!
     private var rewindGlass: HUDControlSurface!
@@ -175,8 +186,8 @@ final class HUDOverlayView: NSView {
     var onSupport: (() -> Void)?
 
     private var elapsedLabel: NSTextField!
-    private var remainingLabel: NSTextField!
-    private var progressBar: NSSlider!
+    private var endTimeButton: HUDTimeButton!
+    private var progressBar: ScrubSlider!
     private var wasHidden = false
     private var isScrubbing = false
     private var wasPlayingBeforeScrub = false
@@ -227,9 +238,10 @@ final class HUDOverlayView: NSView {
         transportStack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(transportStack)
 
+        transportCenterConstraint = transportStack.centerYAnchor.constraint(equalTo: centerYAnchor)
         NSLayoutConstraint.activate([
             transportStack.centerXAnchor.constraint(equalTo: centerXAnchor),
-            transportStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            transportCenterConstraint,
         ])
 
         metadataCapsule.translatesAutoresizingMaskIntoConstraints = false
@@ -352,34 +364,36 @@ final class HUDOverlayView: NSView {
         elapsedLabel.textColor = .white
         elapsedLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        remainingLabel = NudgeUpLabel(labelWithString: "-00:00:00")
-        remainingLabel.font = timeFont
-        remainingLabel.textColor = NSColor(white: 1, alpha: 0.6)
-        remainingLabel.translatesAutoresizingMaskIntoConstraints = false
+        endTimeButton = HUDTimeButton()
+        endTimeButton.onToggle = { [weak self] in self?.resetHideTimer() }
+        endTimeButton.onFocus = { [weak self] in self?.revealControls() }
 
         progressBar = ScrubSlider(
             value: 0, minValue: 0, maxValue: 1,
             target: self, action: #selector(scrubChanged))
+        progressBar.cell = HUDBufferedSliderCell()
+        progressBar.minValue = 0
+        progressBar.maxValue = 1
+        progressBar.doubleValue = 0
+        progressBar.target = self
+        progressBar.action = #selector(scrubChanged)
         progressBar.isContinuous = true
         progressBar.setAccessibilityLabel("Playback position")
         progressBar.setAccessibilityHelp("Use the arrow keys to seek.")
         progressBar.isEnabled = false
         elapsedLabel.setAccessibilityLabel("Elapsed time")
-        remainingLabel.setAccessibilityLabel("Remaining time")
         progressBar.trackFillColor = AppSettings.progressNSColor
         progressBar.translatesAutoresizingMaskIntoConstraints = false
-        (progressBar as? ScrubSlider)?.onBegin = { [weak self] in self?.scrubBegan() }
-        (progressBar as? ScrubSlider)?.onEnd = { [weak self] in self?.scrubEnded() }
-        (progressBar as? ScrubSlider)?.onFocus = { [weak self] in self?.revealControls() }
+        progressBar.onBegin = { [weak self] in self?.scrubBegan() }
+        progressBar.onEnd = { [weak self] in self?.scrubEnded() }
+        progressBar.onFocus = { [weak self] in self?.revealControls() }
 
-        let barRow = NSStackView(views: [elapsedLabel, progressBar, remainingLabel])
+        let barRow = NSStackView(views: [elapsedLabel, progressBar, endTimeButton])
         barRow.spacing = 10
         barRow.alignment = .centerY
         barRow.translatesAutoresizingMaskIntoConstraints = false
 
-        addSubview(barRow)
-
-        // Bottom right: next + settings + fullscreen above progress bar
+        // Keep the existing buttons reachable until the following HUD cards fill the dock.
         nextGlass = makeTransportButton(
             symbol: "chevron.right.2", label: "Next video", pointSize: 15, diameter: 40,
             action: #selector(nextTapped))
@@ -397,21 +411,22 @@ final class HUDOverlayView: NSView {
         bottomRightRow.spacing = 12
         bottomRightRow.alignment = .centerY
         bottomRightRow.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(bottomRightRow)
+        let dock = HUDBottomDock(scrubberRow: barRow, controlRow: bottomRightRow)
+        dock.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(dock)
         updateControlAccessibility()
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(accessibilityDisplayOptionsChanged(_:)),
             name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             object: NSWorkspace.shared)
 
+        dockBottomConstraint = dock.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -HUDMetrics.inset)
         NSLayoutConstraint.activate([
-            barRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: HUDMetrics.inset),
-            barRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -HUDMetrics.inset),
-            barRow.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -HUDMetrics.inset),
-            bottomRightRow.trailingAnchor.constraint(equalTo: barRow.trailingAnchor),
-            bottomRightRow.bottomAnchor.constraint(equalTo: barRow.topAnchor, constant: -HUDMetrics.mediumGap),
-            elapsedLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
-            remainingLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
+            dock.leadingAnchor.constraint(equalTo: leadingAnchor, constant: HUDMetrics.inset),
+            dock.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -HUDMetrics.inset),
+            dockBottomConstraint,
+            elapsedLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 60),
+            endTimeButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 70),
         ])
 
         setAccessibilityHidden(true)
@@ -452,8 +467,16 @@ final class HUDOverlayView: NSView {
             - CGFloat(count) * HUDTopBarLayout.height) / CGFloat(max(1, count - 1))))
         if auxiliaryControls.spacing != gap { auxiliaryControls.spacing = gap }
         let defaultHeader = HUDTopBarLayout(width: bounds.width, trafficLightsDepth: trafficLightsDepth)
+        let dockLayout = HUDBottomDock.Layout(bounds: bounds, topInset: defaultHeader.topInset)
+        if dockBottomConstraint.constant != -dockLayout.inset {
+            dockBottomConstraint.constant = -dockLayout.inset
+        }
+        if transportCenterConstraint.constant != -dockLayout.transportOffset {
+            transportCenterConstraint.constant = -dockLayout.transportOffset
+        }
         let compact = HUDTopBarLayout.needsAuxiliaryOverflow(
-            bounds: bounds, topInset: defaultHeader.topInset, actionCount: count, actionGap: gap)
+            bounds: bounds, topInset: defaultHeader.topInset, actionCount: count, actionGap: gap,
+            transportOffset: dockLayout.transportOffset, dockFrame: dockLayout.frame)
         if auxiliaryControls.isHidden != compact { auxiliaryControls.isHidden = compact }
         if auxiliaryOverflow.view.isHidden == compact { auxiliaryOverflow.view.isHidden = !compact }
         let header = HUDTopBarLayout(
@@ -877,6 +900,8 @@ final class HUDOverlayView: NSView {
     private func scrubBegan() {
         guard let pv = playerView else { return }
         isScrubbing = true
+        smoothTimer?.invalidate()
+        smoothTimer = nil
         wasPlayingBeforeScrub = !(pv.boolProperty("pause") ?? false)
         if wasPlayingBeforeScrub { pv.cyclePause() }
         // Sync the slider to the click position immediately so the jump is
@@ -904,42 +929,35 @@ final class HUDOverlayView: NSView {
         let dur = pv.doubleProperty("duration") ?? 0
         let canSeek = dur.isFinite && dur > 0
         if progressBar.isEnabled != canSeek { progressBar.isEnabled = canSeek }
-        (progressBar as? ScrubSlider)?.mediaDuration = dur
-        let target = dur > 0 ? pos / dur : 0
-        elapsedLabel.stringValue = formatTime(pos)
-        remainingLabel.stringValue = "-\(formatTime(dur - pos))"
+        progressBar.mediaDuration = dur
+        let target = canSeek && pos.isFinite ? min(1, max(0, pos / dur)) : 0
+        let bufferEnd = canSeek ? pv.doubleProperty("demuxer-cache-time") : nil
+        progressBar.setBufferedEnd(bufferEnd, position: pos, duration: dur)
+        elapsedLabel.stringValue = HUDTimeButton.timestamp(pos)
+        endTimeButton.update(position: pos, duration: dur)
 
-        // Coming back from hidden the knob froze where the HUD faded out; snap to
-        // the real position instead of gliding from the stale value.
+        smoothTimer?.invalidate()
+        smoothTimer = nil
+        // On reveal, snap to the actual playback position rather than animate
+        // from the point where the controls were previously hidden.
         if wasHidden || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             progressBar.doubleValue = target
             wasHidden = false
-            return
-        }
-        // Interpolate the knob toward the target at ~30fps so it glides
-        // smoothly instead of jumping in 250ms steps.
-        if target != progressBar.doubleValue {
-            smoothTimer?.invalidate()
-            smoothTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) {
-                [weak self] _ in
-                guard let self else { return }
-                let current = self.progressBar.doubleValue
-                let delta = target - current
-                if abs(delta) < 0.0005 {
-                    self.progressBar.doubleValue = target
-                    self.smoothTimer?.invalidate()
+        } else if target != progressBar.doubleValue {
+            let start = progressBar.doubleValue
+            let began = ProcessInfo.processInfo.systemUptime
+            smoothTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) {
+                [weak self] timer in
+                guard let self else { timer.invalidate(); return }
+                let elapsed = ProcessInfo.processInfo.systemUptime - began
+                let fraction = min(1, elapsed / HUDMetrics.seekDuration)
+                self.progressBar.doubleValue = start + (target - start) * fraction
+                if fraction >= 1 {
+                    timer.invalidate()
                     self.smoothTimer = nil
-                    return
                 }
-                self.progressBar.doubleValue = current + delta * 0.15
             }
         }
-    }
-
-    private func formatTime(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "00:00:00" }
-        let total = Int(seconds)
-        return String(format: "%02d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
     }
 
     private func resetHideTimer() {
@@ -1185,6 +1203,11 @@ final class HUDOverlayView: NSView {
         isHidden = !loaded
         setAccessibilityHidden(!loaded || !controlsVisible)
         progressBar.isEnabled = false
+        progressBar.mediaDuration = 0
+        progressBar.setBufferedEnd(nil, position: 0, duration: 0)
+        progressBar.doubleValue = 0
+        elapsedLabel.stringValue = HUDTimeButton.timestamp(0)
+        endTimeButton.update(position: 0, duration: 0)
         if loaded {
             updateSpeedButton(playerView?.doubleProperty("speed") ?? 1.0)
             if NSWorkspace.shared.isVoiceOverEnabled { revealControls() }

@@ -34,7 +34,8 @@ struct HUDTopBarLayout {
     }
 
     static func needsAuxiliaryOverflow(
-        bounds: NSRect, topInset: CGFloat, actionCount: Int, actionGap: CGFloat
+        bounds: NSRect, topInset: CGFloat, actionCount: Int, actionGap: CGFloat,
+        transportOffset: CGFloat = 0, dockFrame: NSRect? = nil
     ) -> Bool {
         guard actionCount > 0 else { return false }
         let rowWidth = CGFloat(actionCount) * height + CGFloat(actionCount - 1) * actionGap
@@ -44,10 +45,10 @@ struct HUDTopBarLayout {
                          width: rowWidth, height: height)
         let transportWidth = HUDMetrics.playDiameter + 2 * HUDMetrics.skipDiameter + 2 * HUDMetrics.transportGap
         let transport = NSRect(x: bounds.midX - transportWidth / 2,
-                               y: bounds.midY - HUDMetrics.playDiameter / 2,
+                               y: bounds.midY + transportOffset - HUDMetrics.playDiameter / 2,
                                width: transportWidth, height: HUDMetrics.playDiameter)
-        return row.insetBy(dx: -HUDMetrics.smallGap, dy: -HUDMetrics.smallGap)
-            .intersects(transport)
+        let paddedRow = row.insetBy(dx: -HUDMetrics.smallGap, dy: -HUDMetrics.smallGap)
+        return paddedRow.intersects(transport) || (dockFrame.map { paddedRow.intersects($0) } ?? false)
     }
 }
 

@@ -110,7 +110,7 @@ final class AccessibilityTests: XCTestCase {
         _ = NSApplication.shared
         let hud = HUDOverlayView(frame: NSRect(x: 0, y: 0, width: 1000, height: 600))
         let buttons = descendants(of: hud).compactMap { $0 as? NSButton }
-        XCTAssertEqual(buttons.count, 15)
+        XCTAssertEqual(buttons.count, 16)
         XCTAssertTrue(buttons.allSatisfy { !($0.accessibilityLabel() ?? "").isEmpty })
         XCTAssertTrue(buttons.allSatisfy { $0.focusRingType != .none })
         let play = buttons.first { $0.accessibilityLabel() == "Play" }
