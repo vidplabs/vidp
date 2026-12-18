@@ -26,7 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var currentFilePath: String?
     private var positionTimer: Timer?
     private var pendingFilePaths: [String] = []
-    private var explicitPlaylist: [String]?
+    private var explicitPlaylist: [HUDPlaylistSource]?
     private var reopenQueueAfterLoad = false
     private let queueCompletion = HUDQueueCompletion()
     private var loadedQueuePath: String?
@@ -909,7 +909,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     @discardableResult
     private func open(path suppliedPath: String, advancingPlaylist: Bool = false,
-                      replacingPlaylist: [String]? = nil) -> Bool {
+                      replacingPlaylist: [HUDPlaylistSource]? = nil) -> Bool {
         // Use the same absolute path for mpv, position lookup and update relaunch.
         let path = UpdatePlaybackHandoff.absolutePath(for: suppliedPath)
         var isDir: ObjCBool = false
@@ -1228,38 +1228,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         return files.indices.contains(idx + 1)
     }
 
-    /// Plays the video `offset` slots away in the folder's natural-sorted list;
-    /// false when there is no such file.
+    /// Walk in the requested direction, skipping candidates that vanish after listing.
     @discardableResult
     private func playAdjacent(offset: Int) -> Bool {
-        guard let (files, idx) = adjacentFiles(),
-              files.indices.contains(idx + offset) else {
-            return false
+        guard offset == -1 || offset == 1, let (files, index) = adjacentFiles() else { return false }
+        var candidate = index + offset
+        while files.indices.contains(candidate) {
+            let path = files[candidate]
+            if HUDPlaylistSource.isFile(path), open(path: path, advancingPlaylist: true) { return true }
+            candidate += offset
         }
-        return open(path: files[idx + offset], advancingPlaylist: true)
+        return false
     }
 
     private func open(paths: [String]) {
-        var seen = Set<String>()
-        let files = paths.flatMap { path -> [String] in
-            let absolute = UpdatePlaybackHandoff.absolutePath(for: path)
-            var directory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: absolute, isDirectory: &directory) else { return [] }
-            return directory.boolValue ? videos(in: absolute) : [absolute]
-        }.filter { seen.insert($0).inserted }
-        guard let first = files.first else { revealHomepage(); return }
-        open(path: first, replacingPlaylist: files.count > 1 ? files : nil)
-    }
-
-    private func videos(in directory: String) -> [String] {
-        let files = ((try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? [])
-            .filter { vidExts.contains(($0 as NSString).pathExtension.lowercased()) }
-        return HUDPlaylistOrdering.folderOrder(files).map { (directory as NSString).appendingPathComponent($0) }
+        let sources = paths.compactMap { HUDPlaylistSource(path: UpdatePlaybackHandoff.absolutePath(for: $0)) }
+        let files = HUDPlaylistSource.paths(from: sources, extensions: vidExts)
+        // A single chosen file continues to use its containing folder.
+        let playlist: [HUDPlaylistSource]?
+        if sources.count == 1, case .file = sources[0] { playlist = nil }
+        else { playlist = sources }
+        for path in files where HUDPlaylistSource.isFile(path) {
+            if open(path: path, replacingPlaylist: playlist) { return }
+        }
+        revealHomepage()
     }
 
     private func adjacentFiles() -> ([String], Int)? {
         guard let currentFilePath else { return nil }
-        let paths = explicitPlaylist ?? videos(in: (currentFilePath as NSString).deletingLastPathComponent)
+        let sources = explicitPlaylist ?? [.folder((currentFilePath as NSString).deletingLastPathComponent)]
+        let paths = HUDPlaylistSource.paths(from: sources, extensions: vidExts, retaining: currentFilePath)
         let currentKey = HUDQueueSnapshot.pathIdentity(currentFilePath)
         guard let index = paths.firstIndex(where: { HUDQueueSnapshot.pathIdentity($0) == currentKey }) else { return nil }
         return (paths, index)

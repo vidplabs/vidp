@@ -51,3 +51,45 @@ enum HUDPlaylistOrdering {
         return result
     }
 }
+
+
+/// Keep the source selection, rather than a stale flattening of its directories.
+enum HUDPlaylistSource {
+    case file(String)
+    case folder(String)
+
+    init?(path: String) {
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &directory) else { return nil }
+        self = directory.boolValue ? .folder(path) : .file(path)
+    }
+
+    static func isFile(_ path: String) -> Bool {
+        var directory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &directory) && !directory.boolValue
+    }
+
+    static func paths(from sources: [Self], extensions: Set<String>, retaining current: String? = nil) -> [String] {
+        let currentKey = current.map(HUDQueueSnapshot.pathIdentity)
+        var seen = Set<String>()
+        return sources.flatMap { source -> [String] in
+            switch source {
+            case .file(let path):
+                return isFile(path) || HUDQueueSnapshot.pathIdentity(path) == currentKey ? [path] : []
+            case .folder(let directory):
+                let parent = directory as NSString
+                var files = ((try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? [])
+                    .filter { extensions.contains(($0 as NSString).pathExtension.lowercased()) }
+                    .filter { isFile(parent.appendingPathComponent($0)) }
+                // An already-loaded file can keep playing after it is moved.
+                // Keep that row as the navigation anchor, not as a playable candidate.
+                if let currentKey,
+                   (currentKey as NSString).deletingLastPathComponent == HUDQueueSnapshot.pathIdentity(directory) {
+                    let name = (currentKey as NSString).lastPathComponent
+                    if !files.contains(name) { files.append(name) }
+                }
+                return HUDPlaylistOrdering.folderOrder(files).map { parent.appendingPathComponent($0) }
+            }
+        }.filter { seen.insert(HUDQueueSnapshot.pathIdentity($0)).inserted }
+    }
+}
