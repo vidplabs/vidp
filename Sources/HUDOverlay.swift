@@ -619,9 +619,21 @@ final class HUDOverlayView: NSView {
             if isLegacy {
                 view.layer?.masksToBounds = true
             }
-            view.layer?.backgroundColor = reduceTransparency
-                ? (backgroundTint ?? .black).cgColor
-                : (isLegacy ? backgroundTint?.cgColor : nil)
+            if reduceTransparency {
+                // Blend the tint over black without making the backing translucent.
+                if let tint = backgroundTint?.usingColorSpace(.sRGB) {
+                    let alpha = tint.alphaComponent
+                    view.layer?.backgroundColor = NSColor(
+                        srgbRed: tint.redComponent * alpha,
+                        green: tint.greenComponent * alpha,
+                        blue: tint.blueComponent * alpha,
+                        alpha: 1).cgColor
+                } else {
+                    view.layer?.backgroundColor = NSColor.black.cgColor
+                }
+            } else {
+                view.layer?.backgroundColor = isLegacy ? backgroundTint?.cgColor : nil
+            }
             view.layer?.borderWidth = increaseContrast ? 2 : 0
             view.layer?.borderColor = increaseContrast ? NSColor.white.cgColor : nil
         }

@@ -7,6 +7,29 @@ import XCTest
 
 final class HUDBottomDockTests: XCTestCase {
     @MainActor
+    func testTintedControlKeepsOpaqueBackingWithReduceTransparency() throws {
+        _ = NSApplication.shared
+        let surface = HUDOverlayView.HUDControlSurface(
+            button: PlayerControlButton(frame: .zero), width: 100, height: 36)
+        let tint = NSColor(srgbRed: 62.0 / 255, green: 144.0 / 255, blue: 1, alpha: 0.30)
+        surface.setBackgroundTint(tint)
+        surface.updateAccessibility(reduceTransparency: true, increaseContrast: false)
+        let backing = try XCTUnwrap(surface.view.layer?.backgroundColor)
+        let color = try XCTUnwrap(NSColor(cgColor: backing)?.usingColorSpace(.sRGB))
+        XCTAssertEqual(color.alphaComponent, 1, accuracy: 0.001)
+        XCTAssertEqual(color.blueComponent, 0.30, accuracy: 0.001)
+        surface.updateAccessibility(reduceTransparency: false, increaseContrast: false)
+        if #available(macOS 26, *) {
+            XCTAssertNil(surface.view.layer?.backgroundColor)
+            let glass = try XCTUnwrap(surface.view as? NSGlassEffectView)
+            XCTAssertEqual(glass.tintColor, tint)
+        } else {
+            let alpha = try XCTUnwrap(surface.view.layer?.backgroundColor?.alpha)
+            XCTAssertEqual(alpha, 0.30, accuracy: 0.001)
+        }
+    }
+
+    @MainActor
     func testEndTimeDefaultsToTotalAndPersistsWithAccessibleMode() throws {
         _ = NSApplication.shared
         let suite = "HUDTimeButtonTests.\(UUID().uuidString)"
