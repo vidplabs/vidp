@@ -63,6 +63,35 @@ final class HUDSubtitlePresetsTests: XCTestCase {
         XCTAssertFalse(settings.bool(forKey: "autoPictureInPicture"))
     }
 
+    func testDisabledEffectsIgnoreWidthChangesAndKeepPreviousWidth() throws {
+        let suite = "HUDSubtitleWidthTests.\(UUID())"
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { settings.removePersistentDomain(forName: suite) }
+        AppSettings.registerDefaults(in: settings)
+        AppSettings.resetSubtitleAppearance(in: settings)
+
+        AppSettings.setSubShadowOffset(2, in: settings)
+        XCTAssertEqual(AppSettings.shadowStyle(in: settings), .none)
+        XCTAssertEqual(settings.double(forKey: "subShadowOffset"), 0)
+        settings.set("Soft", forKey: "subShadowStyle")
+        AppSettings.setSubShadowOffset(2, in: settings)
+        XCTAssertEqual(settings.double(forKey: "subShadowOffset"), 2)
+        settings.set("None", forKey: "subShadowStyle")
+        AppSettings.setSubShadowOffset(4, in: settings)
+        XCTAssertEqual(AppSettings.shadowStyle(in: settings), .none)
+        XCTAssertEqual(settings.double(forKey: "subShadowOffset"), 2)
+
+        AppSettings.setSubBorderSize(2, in: settings)
+        settings.set(HUDSubtitlePresets.borderColors[2], forKey: "subBorderColor")
+        XCTAssertFalse(AppSettings.allowsSubtitleBorderWidth(in: settings))
+        AppSettings.setSubBorderSize(1, in: settings)
+        XCTAssertEqual(settings.double(forKey: "subBorderSize"), 2)
+        settings.set(HUDSubtitlePresets.borderColors[1], forKey: "subBorderColor")
+        XCTAssertTrue(AppSettings.allowsSubtitleBorderWidth(in: settings))
+        AppSettings.setSubBorderSize(1, in: settings)
+        XCTAssertEqual(settings.double(forKey: "subBorderSize"), 1)
+    }
+
     func testSubtitleShadowOptionsKeepWidthAndHaveDistinctOpacity() {
         typealias Shadow = HUDSubtitlePresets.Shadow
         XCTAssertEqual(Shadow.none.effectiveOffset(4), 0)

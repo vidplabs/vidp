@@ -11,6 +11,8 @@ final class HUDSubtitleSettingsView: NSView {
     private let italic = HUDPointingSwitch()
     private var groups: [NSSegmentedControl] = []
     private var actions: [(Int) -> Void] = []
+    private var borderWidthControl: NSSegmentedControl?
+    private var shadowWidthControl: NSSegmentedControl?
     private let rows = NSStackView()
     private let scroll = NSScrollView()
 
@@ -54,11 +56,11 @@ final class HUDSubtitleSettingsView: NSView {
         addSwitch("Italic", control: italic, action: #selector(changeItalic))
         addSwitch("Bold", control: bold, action: #selector(changeBold))
         addGroup("Border colour", labels: ["Black", "Slate", "None"], action: { AppSettings.setSubBorderColor(HUDSubtitlePresets.borderColors[$0]) })
-        addGroup("Border width", labels: HUDSubtitlePresets.borderWidths.map(HUDSubtitlePresets.numberLabel),
+        borderWidthControl = addGroup("Border width", labels: HUDSubtitlePresets.borderWidths.map(HUDSubtitlePresets.numberLabel),
                  action: { AppSettings.setSubBorderSize(HUDSubtitlePresets.borderWidths[$0]) })
         addGroup("Shadow", labels: HUDSubtitlePresets.Shadow.allCases.map(\.rawValue),
                  action: { AppSettings.setSubShadowStyle(HUDSubtitlePresets.Shadow.allCases[$0]) })
-        addGroup("Shadow width", labels: HUDSubtitlePresets.shadowWidths.map(HUDSubtitlePresets.numberLabel),
+        shadowWidthControl = addGroup("Shadow width", labels: HUDSubtitlePresets.shadowWidths.map(HUDSubtitlePresets.numberLabel),
                  action: { AppSettings.setSubShadowOffset(HUDSubtitlePresets.shadowWidths[$0]) })
 
         scroll.drawsBackground = false
@@ -106,6 +108,8 @@ final class HUDSubtitleSettingsView: NSView {
         let fontName = AppSettings.subFontName.isEmpty ? p.fonts[0] : AppSettings.subFontName
         let border = p.colorIndex(AppSettings.subBorderColor, in: p.borderColors)
         let shadow = AppSettings.subShadowStyle
+        borderWidthControl?.isEnabled = AppSettings.allowsSubtitleBorderWidth()
+        shadowWidthControl?.isEnabled = shadow != .none
         let selected = [
             p.fonts.firstIndex(of: fontName),
             p.colorIndex(AppSettings.subColor, in: p.colors),
@@ -142,7 +146,8 @@ final class HUDSubtitleSettingsView: NSView {
         preview.alignment = .center
     }
 
-    private func addGroup(_ name: String, labels: [String], action: @escaping (Int) -> Void) {
+    @discardableResult
+    private func addGroup(_ name: String, labels: [String], action: @escaping (Int) -> Void) -> NSSegmentedControl {
         let control = HUDPointingSegments(labels: labels, trackingMode: .selectOne, target: self, action: #selector(changePreset(_:)))
         control.segmentDistribution = .fillEqually
         control.setAccessibilityLabel(name)
@@ -153,6 +158,7 @@ final class HUDSubtitleSettingsView: NSView {
         rows.addArrangedSubview(NSTextField(labelWithString: name))
         rows.addArrangedSubview(control)
         control.widthAnchor.constraint(equalTo: rows.widthAnchor).isActive = true
+        return control
     }
 
     private func addSwitch(_ name: String, control: NSSwitch, action: Selector) {
@@ -169,7 +175,8 @@ final class HUDSubtitleSettingsView: NSView {
     }
 
     @objc private func changePreset(_ control: NSSegmentedControl) {
-        guard let group = groups.firstIndex(where: { $0 === control }), control.selectedSegment >= 0 else { return }
+        guard control.isEnabled, let group = groups.firstIndex(where: { $0 === control }),
+              control.selectedSegment >= 0 else { return }
         actions[group](control.selectedSegment)
         refresh()
     }

@@ -78,10 +78,17 @@ enum AppSettings {
     static var subBorderColor: String { d.string(forKey: K.subBorderColor) ?? "" }
     static var subBorderSize: Double { d.double(forKey: K.subBorderSize) }
     static var subShadowOffset: Double { d.double(forKey: K.subShadowOffset) }
-    static var subShadowStyle: HUDSubtitlePresets.Shadow {
-        if let raw = d.string(forKey: K.subShadowStyle),
+    static var subShadowStyle: HUDSubtitlePresets.Shadow { shadowStyle(in: d) }
+
+    static func shadowStyle(in defaults: UserDefaults) -> HUDSubtitlePresets.Shadow {
+        if let raw = defaults.string(forKey: K.subShadowStyle),
            let style = HUDSubtitlePresets.Shadow(rawValue: raw) { return style }
-        return subShadowOffset > 0 ? .drop : .none
+        return defaults.double(forKey: K.subShadowOffset) > 0 ? .drop : .none
+    }
+
+    static func allowsSubtitleBorderWidth(in defaults: UserDefaults = .standard) -> Bool {
+        let color = defaults.string(forKey: K.subBorderColor) ?? ""
+        return (Self.color(fromMPV: color)?.alphaComponent ?? 1) > 0
     }
     static var subOverrideASS: Bool { true }
 
@@ -93,8 +100,16 @@ enum AppSettings {
     static func setSubFontSize(_ v: Double) { d.set(v, forKey: K.subFontSize); notify() }
     static func setSubColor(_ v: String) { d.set(v, forKey: K.subColor); notify() }
     static func setSubBorderColor(_ v: String) { d.set(v, forKey: K.subBorderColor); notify() }
-    static func setSubBorderSize(_ v: Double) { d.set(v, forKey: K.subBorderSize); notify() }
-    static func setSubShadowOffset(_ v: Double) { d.set(v, forKey: K.subShadowOffset); notify() }
+    static func setSubBorderSize(_ v: Double, in defaults: UserDefaults = .standard) {
+        guard allowsSubtitleBorderWidth(in: defaults) else { return }
+        defaults.set(v, forKey: K.subBorderSize)
+        if defaults === d { notify() }
+    }
+    static func setSubShadowOffset(_ v: Double, in defaults: UserDefaults = .standard) {
+        guard shadowStyle(in: defaults) != .none else { return }
+        defaults.set(v, forKey: K.subShadowOffset)
+        if defaults === d { notify() }
+    }
     static func setSubShadowStyle(_ v: HUDSubtitlePresets.Shadow) {
         d.set(v.rawValue, forKey: K.subShadowStyle)
         if v != .none, subShadowOffset <= 0 { d.set(1.0, forKey: K.subShadowOffset) }
