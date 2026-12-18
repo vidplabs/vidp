@@ -123,9 +123,11 @@ final class HUDBottomDockTests: XCTestCase {
         let mute = try XCTUnwrap(descendants(capsule).compactMap { $0 as? NSButton }.first)
         XCTAssertEqual(capsule.frame.height, 36, accuracy: 0.1)
         XCTAssertEqual(capsule.frame.width, 150, accuracy: 0.1)
-        XCTAssertEqual(slider.frame.width, 96, accuracy: 0.1)
-        let muteFrame = mute.convert(mute.bounds, to: capsule)
-        let sliderFrame = slider.convert(slider.bounds, to: capsule)
+        // Auto Layout constrains alignment rects. macOS 15 gives NSSlider a
+        // wider view frame than the constrained rect to accommodate its chrome.
+        let muteFrame = try XCTUnwrap(mute.superview).convert(mute.alignmentRect(forFrame: mute.frame), to: capsule)
+        let sliderFrame = try XCTUnwrap(slider.superview).convert(slider.alignmentRect(forFrame: slider.frame), to: capsule)
+        XCTAssertEqual(sliderFrame.width, 96, accuracy: 0.1)
         XCTAssertEqual(muteFrame.minX, HUDMetrics.capsulePadding, accuracy: 0.1)
         XCTAssertEqual(capsule.bounds.maxX - sliderFrame.maxX, HUDMetrics.capsulePadding, accuracy: 0.1)
         XCTAssertEqual(slider.accessibilityLabel(), "Volume")
