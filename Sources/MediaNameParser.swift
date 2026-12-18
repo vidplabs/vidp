@@ -8,6 +8,7 @@ struct ParsedMedia {
     let year: Int?
     let season: Int?
     let episode: Int?
+    var episodeTitle: String? = nil
 
     func prettyTitle() -> String {
         if let s = season, let e = episode {
@@ -68,12 +69,14 @@ enum MediaNameParser {
         if let m = match(base, sxxexx) {
             let (title, year) = splitYear(m[0])
             return ParsedMedia(title: clean(title),
-                               year: year, season: Int(m[1]), episode: Int(m[2]))
+                               year: year, season: Int(m[1]), episode: Int(m[2]),
+                               episodeTitle: explicitEpisodeTitle(in: base, after: sxxexx))
         }
         if let m = match(base, nxm) {
             let (title, year) = splitYear(m[0])
             return ParsedMedia(title: clean(title),
-                               year: year, season: Int(m[1]), episode: Int(m[2]))
+                               year: year, season: Int(m[1]), episode: Int(m[2]),
+                               episodeTitle: explicitEpisodeTitle(in: base, after: nxm))
         }
         // Season pack: Show.S01 / Show.S01.COMPLETE — everything from the marker
         // on is junk except a year (Show.S01.2020).
@@ -93,6 +96,17 @@ enum MediaNameParser {
         }
         return ParsedMedia(title: clean(base),
                            year: nil, season: nil, episode: nil)
+    }
+
+    /// Only a clearly separated title is reliable; don't turn release tags
+    /// or an arbitrary scene-group suffix into episode metadata.
+    private static func explicitEpisodeTitle(in base: String, after marker: NSRegularExpression) -> String? {
+        let ns = base as NSString
+        guard let match = marker.firstMatch(in: base, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let suffix = ns.substring(from: NSMaxRange(match.range))
+        guard suffix.hasPrefix(" - ") else { return nil }
+        let title = clean(String(suffix.dropFirst(3)).components(separatedBy: " - ")[0])
+        return title.isEmpty ? nil : title
     }
 
     /// Trailing year inside a TV title part (Show.2012.S01E02) for remake disambiguation.

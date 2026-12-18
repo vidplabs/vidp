@@ -982,7 +982,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         currentVideoAspectRatio = nil
         let filename = URL(fileURLWithPath: path).lastPathComponent
         let parsed = MediaNameParser.parse(filename: filename)
-        hudOverlay?.setTitle(parsed.title, meta: parsed.metaLine)
+        hudOverlay?.setMediaMetadata(parsed, fallbackTitle: (filename as NSString).deletingPathExtension)
         // Synchronous: a cold-start open must never flash the homepage while
         // mpv decodes the first frame.
         playerView.hideOverlay()
@@ -1031,6 +1031,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
+        hudOverlay.needsLayout = true
         resumeTrackingFullscreenSpace()
     }
 
@@ -1047,6 +1048,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
+        hudOverlay.needsLayout = true
         // Un-hide regardless of why we exited (alpha is 1 in normal paths).
         window.alphaValue = 1
         // Back was hit while fullscreen: restore the deferred homepage size.

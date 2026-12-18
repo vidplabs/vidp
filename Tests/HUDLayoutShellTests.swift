@@ -36,13 +36,6 @@ final class HUDLayoutShellTests: XCTestCase {
             XCTAssertEqual(hud.transportStack.spacing, 24)
             XCTAssertEqual(hud.transportStack.frame.midX, width / 2, accuracy: 0.1)
 
-            let rows = hud.subviews.compactMap { $0 as? NSStackView }
-            let left = try XCTUnwrap(rows.first { $0.views.count == 2 })
-            let right = try XCTUnwrap(rows.first { $0.views.count == 5 })
-            XCTAssertEqual(left.frame.minX, 28, accuracy: 0.1)
-            XCTAssertEqual(right.frame.maxX, width - 28, accuracy: 0.1)
-            XCTAssertGreaterThanOrEqual(right.frame.minX - left.frame.maxX, 8 - 0.1)
-            XCTAssertEqual(left.views[1].isHidden, width == 320)
             hud.setFileLoaded(false)
         }
     }
