@@ -297,7 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let playbackMenuItem = NSMenuItem()
         let playbackMenu = PlaybackMenu(title: "Playback")
         playbackMenu.settingsOpen = { [weak self] in
-            self?.isSettingsOpen == true || self?.hudOverlay?.isSpeedMenuOpen == true
+            self?.isSettingsOpen == true || self?.hudOverlay?.isPlaybackMenuOpen == true
         }
         // Full Keyboard Access: Space activates the focused HUD button.
         playbackMenu.focusedButtonTakesSpace = { [weak self] in
@@ -497,9 +497,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         volumeShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, let window = self.window, NSApp.keyWindow === window,
                   window.attachedSheet == nil, NSApp.modalWindow == nil, !self.isSettingsOpen,
-                  self.hudOverlay?.isFileLoaded == true, self.hudOverlay?.isSpeedMenuOpen == false,
+                  self.hudOverlay?.isFileLoaded == true,
                   let playerView = self.playerView
             else { return event }
+            guard !self.hudOverlay.isPlaybackMenuOpen else { return event }
             return Self.routeVolumeShortcut(event, adjust: playerView.adjustVolume)
         }
     }
@@ -519,12 +520,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                   hit === self.playerView || self.hudOverlay.isVideoBackgroundHit(hit)
             else { return event }
 
-            if event.clickCount == 1, !self.isSettingsOpen, !self.hudOverlay.isSpeedMenuOpen,
+            if event.clickCount == 1, !self.isSettingsOpen, !self.hudOverlay.isPlaybackMenuOpen,
                event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
                 let applyClick = self.hudOverlay.captureVideoClickAction()
                 self.hudVideoClick.schedule { [weak self, weak window] in
                     guard let self, let window, self.canRouteHUDVideoClick(in: window),
-                          !self.isSettingsOpen, !self.hudOverlay.isSpeedMenuOpen else { return }
+                          !self.isSettingsOpen, !self.hudOverlay.isPlaybackMenuOpen else { return }
                     applyClick()
                 }
             }
@@ -1299,6 +1300,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                 self.revealHomepage()
             }
         }
+    }
+
+    func playerDidChangeSubtitleTrack() {
+        guard hudOverlay?.isFileLoaded == true else { return }
+        hudOverlay.refreshTrackButtons()
     }
 
     func playerDidAdjustVolume(_ volume: Int) {

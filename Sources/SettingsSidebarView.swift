@@ -93,7 +93,7 @@ final class SettingsSidebarView: NSView {
         osdRows.addArrangedSubview(hudBorder.row)
 
         // Progress bar fill
-        progressColorWell = colorWell(hex: AppSettings.progressColor.isEmpty ? "0.28/0.53/1.0/1.0" : AppSettings.progressColor)
+        progressColorWell = colorWell(hex: AppSettings.progressColor.isEmpty ? "1.0/1.0/1.0/1.0" : AppSettings.progressColor)
         progressColorWell.target = self
         progressColorWell.action = #selector(progressColorChanged)
         progressColorWell.isEnabled = !AppSettings.progressColor.isEmpty

@@ -10,6 +10,7 @@ protocol PlayerDelegate: AnyObject {
     func playerDidEncounterError(_ message: String)
     func playerDidEndFile()
     func playerDidFileLoad()
+    func playerDidChangeSubtitleTrack()
     func playerDidRequestNext()
     func playerDidRequestPrev()
     func playerHasNext() -> Bool

@@ -4,19 +4,23 @@
 import AppKit
 
 final class HUDBottomDock: NSView {
-    static let cornerRadius: CGFloat = 24
-    static let padding: CGFloat = 16
     static let rowGap: CGFloat = 12
     static let scrubberHeight: CGFloat = 24
     static let controlHeight: CGFloat = 36
-    static let height = 2 * padding + rowGap + scrubberHeight + controlHeight
+    static let height = rowGap + scrubberHeight + controlHeight
 
-    static func volumeCapsuleWidth(windowWidth: CGFloat, nextWidth: CGFloat) -> CGFloat {
-        let innerWidth = windowWidth - 2 * (HUDMetrics.inset + padding)
-        let rightWidth = 3 * controlHeight + 2 * HUDMetrics.smallGap
+    static let minimumVolumeWidth: CGFloat = 78
+
+    static func availableVolumeWidth(windowWidth: CGFloat, nextWidth: CGFloat, trackWidth: CGFloat) -> CGFloat {
+        let innerWidth = windowWidth - 2 * HUDMetrics.inset
+        let rightWidth = 3 * controlHeight + 2 * HUDMetrics.smallGap + trackWidth
         let nextSpace = nextWidth > 0 ? nextWidth + HUDMetrics.smallGap : 0
-        let available = innerWidth - rightWidth - nextSpace - HUDMetrics.smallGap
-        return max(78, min(150, available))
+        return innerWidth - rightWidth - nextSpace - HUDMetrics.smallGap
+    }
+
+    static func volumeCapsuleWidth(windowWidth: CGFloat, nextWidth: CGFloat, trackWidth: CGFloat = 0) -> CGFloat {
+        max(minimumVolumeWidth, min(150, availableVolumeWidth(
+            windowWidth: windowWidth, nextWidth: nextWidth, trackWidth: trackWidth)))
     }
 
     struct Layout {
@@ -28,8 +32,8 @@ final class HUDBottomDock: NSView {
             let headerBottom = bounds.maxY - topInset - HUDTopBarLayout.height
             let clearance = HUDMetrics.smallGap
             let room = headerBottom - bounds.minY - height - HUDMetrics.playDiameter - 2 * clearance
-            // Preserve the dock's padding and the playback button sizes; use
-            // less margin and lift the center row only when the window is short.
+            // Keep the playback button sizes; use less bottom margin and
+            // lift the center row only when the window is short.
             inset = max(clearance, min(HUDMetrics.inset, room))
             let dockTop = bounds.minY + inset + height
             let halfPlay = HUDMetrics.playDiameter / 2
@@ -44,64 +48,27 @@ final class HUDBottomDock: NSView {
     init(scrubberRow: NSView, controlRow: NSView) {
         super.init(frame: .zero)
         identifier = NSUserInterfaceItemIdentifier("HUDBottomDock")
-        let content = NSView()
-        if #available(macOS 26, *) {
-            let glass = NSGlassEffectView()
-            glass.style = .clear
-            glass.cornerRadius = Self.cornerRadius
-            glass.contentView = content
-            pin(glass, in: self)
-            // Tie the content height to the arranged controls even on the
-            // first layout pass, before glass positions its content view.
-            pinContentToSurface(content, surface: glass)
-        } else {
-            let material = NSVisualEffectView()
-            material.material = .hudWindow
-            material.blendingMode = .withinWindow
-            material.state = .active
-            material.appearance = NSAppearance(named: .vibrantDark)
-            material.wantsLayer = true
-            material.layer?.cornerRadius = Self.cornerRadius
-            material.layer?.masksToBounds = true
-            pin(material, in: self)
-            pin(content, in: material)
-        }
-
         controlRow.identifier = NSUserInterfaceItemIdentifier("HUDDockControlRow")
         for row in [scrubberRow, controlRow] {
             row.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview(row)
+            addSubview(row)
         }
         NSLayoutConstraint.activate([
-            scrubberRow.topAnchor.constraint(equalTo: content.topAnchor, constant: Self.padding),
-            scrubberRow.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: Self.padding),
-            scrubberRow.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -Self.padding),
+            scrubberRow.topAnchor.constraint(equalTo: topAnchor),
+            scrubberRow.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scrubberRow.trailingAnchor.constraint(equalTo: trailingAnchor),
             scrubberRow.heightAnchor.constraint(equalToConstant: Self.scrubberHeight),
             controlRow.heightAnchor.constraint(equalToConstant: Self.controlHeight),
             controlRow.topAnchor.constraint(equalTo: scrubberRow.bottomAnchor, constant: Self.rowGap),
             controlRow.leadingAnchor.constraint(equalTo: scrubberRow.leadingAnchor),
             controlRow.trailingAnchor.constraint(equalTo: scrubberRow.trailingAnchor),
-            controlRow.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.padding),
+            controlRow.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    private func pin(_ child: NSView, in parent: NSView) {
-        parent.addSubview(child)
-        pinContentToSurface(child, surface: parent)
-    }
-
-    private func pinContentToSurface(_ content: NSView, surface: NSView) {
-        content.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            content.topAnchor.constraint(equalTo: surface.topAnchor),
-            content.bottomAnchor.constraint(equalTo: surface.bottomAnchor),
-            content.leadingAnchor.constraint(equalTo: surface.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: surface.trailingAnchor),
-        ])
-    }
 }
 
 final class HUDTimeButton: PlayerControlButton {
