@@ -8,7 +8,7 @@ enum HUDSubtitlePresets {
     static let colors = ["1.0/1.0/1.0/1.0", "1.0/0.86/0.26/1.0", "0.55/0.75/1.0/1.0", "1.0/0.54/0.46/1.0"]
     static let sizes: [Double] = [24, 30, 38, 46]
     static let borderColors = ["0.0/0.0/0.0/1.0", "0.2/0.25/0.33/1.0", "0.0/0.0/0.0/0.0"]
-    static let borderWidths: [Double] = [0, 1, 2, 3]
+    static let borderWidths: [Double] = [1, 2, 3]
     static let shadowWidths: [Double] = [1, 2, 4]
 
     enum Shadow: String, CaseIterable {

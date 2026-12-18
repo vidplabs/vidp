@@ -88,7 +88,7 @@ enum AppSettings {
 
     static func allowsSubtitleBorderWidth(in defaults: UserDefaults = .standard) -> Bool {
         let color = defaults.string(forKey: K.subBorderColor) ?? ""
-        return (Self.color(fromMPV: color)?.alphaComponent ?? 1) > 0
+        return (Self.color(fromMPV: color)?.alphaComponent ?? 1) > 0 && defaults.double(forKey: K.subBorderSize) > 0
     }
     static var subOverrideASS: Bool { true }
 
@@ -99,7 +99,13 @@ enum AppSettings {
     static func setSubItalic(_ v: Bool) { d.set(v, forKey: K.subItalic); notify() }
     static func setSubFontSize(_ v: Double) { d.set(v, forKey: K.subFontSize); notify() }
     static func setSubColor(_ v: String) { d.set(v, forKey: K.subColor); notify() }
-    static func setSubBorderColor(_ v: String) { d.set(v, forKey: K.subBorderColor); notify() }
+    static func setSubBorderColor(_ v: String, in defaults: UserDefaults = .standard) {
+        defaults.set(v, forKey: K.subBorderColor)
+        if (color(fromMPV: v)?.alphaComponent ?? 1) > 0, defaults.double(forKey: K.subBorderSize) <= 0 {
+            defaults.set(HUDSubtitlePresets.borderWidths[0], forKey: K.subBorderSize)
+        }
+        if defaults === d { notify() }
+    }
     static func setSubBorderSize(_ v: Double, in defaults: UserDefaults = .standard) {
         guard allowsSubtitleBorderWidth(in: defaults) else { return }
         defaults.set(v, forKey: K.subBorderSize)

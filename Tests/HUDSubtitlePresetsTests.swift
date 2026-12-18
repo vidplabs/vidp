@@ -24,7 +24,7 @@ final class HUDSubtitlePresetsTests: XCTestCase {
         }
         XCTAssertEqual(actual, [["Sans", "Display", "Mono"], ["White", "Yellow", "Blue", "Coral"],
                                 ["S", "M", "L", "XL"], ["Black", "Slate", "None"],
-                                ["0 px", "1 px", "2 px", "3 px"], ["None", "Soft", "Drop"],
+                                ["1 px", "2 px", "3 px"], ["None", "Soft", "Drop"],
                                 ["1 px", "2 px", "4 px"]])
     }
 
@@ -89,6 +89,20 @@ final class HUDSubtitlePresetsTests: XCTestCase {
         settings.set(HUDSubtitlePresets.borderColors[1], forKey: "subBorderColor")
         XCTAssertTrue(AppSettings.allowsSubtitleBorderWidth(in: settings))
         AppSettings.setSubBorderSize(1, in: settings)
+        XCTAssertEqual(settings.double(forKey: "subBorderSize"), 1)
+    }
+
+    func testLegacyZeroWidthStaysOffUntilChoosingABorderColour() throws {
+        let suite = "HUDLegacyBorderTests.\(UUID())"
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { settings.removePersistentDomain(forName: suite) }
+        AppSettings.registerDefaults(in: settings)
+        settings.set(0.0, forKey: "subBorderSize")
+        XCTAssertFalse(AppSettings.allowsSubtitleBorderWidth(in: settings))
+        AppSettings.setSubBorderSize(2, in: settings)
+        XCTAssertEqual(settings.double(forKey: "subBorderSize"), 0)
+        AppSettings.setSubBorderColor(HUDSubtitlePresets.borderColors[1], in: settings)
+        XCTAssertTrue(AppSettings.allowsSubtitleBorderWidth(in: settings))
         XCTAssertEqual(settings.double(forKey: "subBorderSize"), 1)
     }
 

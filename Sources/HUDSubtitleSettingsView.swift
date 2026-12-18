@@ -106,9 +106,11 @@ final class HUDSubtitleSettingsView: NSView {
         resetButton.isEnabled = !AppSettings.subtitleAppearanceIsDefault()
         let p = HUDSubtitlePresets.self
         let fontName = AppSettings.subFontName.isEmpty ? p.fonts[0] : AppSettings.subFontName
-        let border = p.colorIndex(AppSettings.subBorderColor, in: p.borderColors)
+        let borderEnabled = AppSettings.allowsSubtitleBorderWidth()
+        let border = p.colorIndex(borderEnabled ? AppSettings.subBorderColor : p.borderColors[2],
+                                  in: p.borderColors)
         let shadow = AppSettings.subShadowStyle
-        borderWidthControl?.isEnabled = AppSettings.allowsSubtitleBorderWidth()
+        borderWidthControl?.isEnabled = borderEnabled
         shadowWidthControl?.isEnabled = shadow != .none
         let selected = [
             p.fonts.firstIndex(of: fontName),
