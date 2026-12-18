@@ -101,7 +101,7 @@ enum HUDMetrics {
     static let mediumGap: CGFloat = 12
     static let largeGap: CGFloat = 16
     static let transportGap: CGFloat = 24
-    static let playDiameter: CGFloat = 80
+    static let playDiameter: CGFloat = 86
     static let skipDiameter: CGFloat = 56
     static let topScrimHeight: CGFloat = 144
     static let bottomScrimHeight: CGFloat = 192
