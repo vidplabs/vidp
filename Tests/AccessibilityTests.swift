@@ -40,6 +40,53 @@ final class AccessibilityTests: XCTestCase {
     }
 
     @MainActor
+    func testSettingsDismissalRestoresPlaybackFocusAndAutoHide() throws {
+        _ = NSApplication.shared
+        let rect = NSRect(x: 0, y: 0, width: 800, height: 500)
+        let window = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let player = SettingsTestPlaybackView(frame: rect)
+        let hud = HUDOverlayView(frame: rect)
+        window.contentView = player
+        player.addSubview(hud)
+        hud.setFileLoaded(true)
+        defer { hud.setFileLoaded(false) }
+        hud.setPaused(false)
+        XCTAssertTrue(window.makeFirstResponder(player))
+
+        hud.toggleSettingsPopover()
+        XCTAssertTrue(window.firstResponder is HUDSettingsPopover)
+        hud.dismissSettingsPopover()
+        XCTAssertTrue(window.firstResponder === player)
+
+        // VoiceOver intentionally keeps the HUD visible regardless of focus.
+        if !NSWorkspace.shared.isVoiceOverEnabled {
+            RunLoop.current.run(until: Date().addingTimeInterval(3.4))
+            XCTAssertFalse(hud.controlsVisible)
+        }
+    }
+
+    @MainActor
+    func testSettingsDismissalRestoresGearWhenItHadFocus() throws {
+        _ = NSApplication.shared
+        let rect = NSRect(x: 0, y: 0, width: 800, height: 500)
+        let window = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let hud = HUDOverlayView(frame: rect)
+        window.contentView = hud
+        hud.setFileLoaded(true)
+        defer { hud.setFileLoaded(false) }
+        hud.revealControls()
+        let gear = try XCTUnwrap(descendants(of: hud).compactMap { $0 as? NSButton }
+            .first { $0.accessibilityLabel() == "Settings" })
+        XCTAssertTrue(window.makeFirstResponder(gear))
+        gear.performClick(nil)
+        XCTAssertTrue(window.firstResponder is HUDSettingsPopover)
+        hud.dismissSettingsPopover()
+        XCTAssertTrue(window.firstResponder === gear)
+    }
+
+    @MainActor
     func testSettingsKeepUnmodifiedKeysOutOfPlaybackMenu() {
         _ = NSApplication.shared
         let validator = PlaybackShortcutValidator()
@@ -269,4 +316,8 @@ private final class PlaybackShortcutValidator: NSObject, NSMenuItemValidation {
     @objc func activate(_ sender: NSMenuItem) {
         activations += 1
     }
+}
+
+private final class SettingsTestPlaybackView: NSView {
+    override var acceptsFirstResponder: Bool { true }
 }

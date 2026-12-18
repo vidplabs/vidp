@@ -192,6 +192,7 @@ final class HUDOverlayView: NSView {
     private var audioGlass: HUDControlSurface!
     private var subsGlass: HUDControlSurface!
     private var settingsPopover: HUDSettingsPopover?
+    private weak var settingsPreviousFocus: NSView?
     var isSettingsPopoverOpen: Bool { settingsPopover != nil }
     private(set) var isPlaybackMenuOpen = false
     private var audioOptionsAvailable = false
@@ -967,6 +968,7 @@ final class HUDOverlayView: NSView {
             return
         }
         guard isFileLoaded, !isPlaybackMenuOpen else { return }
+        settingsPreviousFocus = window?.firstResponder as? NSView
         revealControls()
         layoutSubtreeIfNeeded()
         let popover = HUDSettingsPopover()
@@ -983,9 +985,21 @@ final class HUDOverlayView: NSView {
 
     func dismissSettingsPopover(restoreFocus: Bool = true) {
         guard let popover = settingsPopover else { return }
+        let previousFocus = settingsPreviousFocus
+        settingsPreviousFocus = nil
         settingsPopover = nil
         popover.removeFromSuperview()
-        if restoreFocus { window?.makeFirstResponder(settingsGlass.button) }
+        if restoreFocus, let window {
+            let restored: Bool
+            if let previousFocus, previousFocus.window === window,
+               !previousFocus.isHiddenOrHasHiddenAncestor,
+               (previousFocus as? NSControl)?.isEnabled != false {
+                restored = window.makeFirstResponder(previousFocus)
+            } else {
+                restored = false
+            }
+            if !restored { window.makeFirstResponder(playerView) }
+        }
         resetHideTimer()
     }
 
