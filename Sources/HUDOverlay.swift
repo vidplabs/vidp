@@ -936,17 +936,23 @@ final class HUDOverlayView: NSView {
         }
     }
 
-    func toggleControlsFromVideoClick() {
+    /// Capture the intended state before waiting to rule out a double-click.
+    func captureVideoClickAction() -> () -> Void {
+        let shouldShow = !controlsVisible
+        return { [weak self] in self?.applyVideoClickVisibility(shouldShow) }
+    }
+
+    private func applyVideoClickVisibility(_ shouldShow: Bool) {
         guard isFileLoaded else { return }
-        if controlsVisible {
+        if shouldShow {
+            revealControls()
+        } else if controlsVisible {
             guard !isSpeedMenuOpen, !NSWorkspace.shared.isVoiceOverEnabled else { return }
             if let focusedView = window?.firstResponder as? NSView,
                focusedView.isDescendant(of: self), let playerView {
                 window?.makeFirstResponder(playerView)
             }
             hideHUD(explicit: true)
-        } else {
-            revealControls()
         }
     }
 

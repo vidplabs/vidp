@@ -521,10 +521,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
             if event.clickCount == 1, !self.isSettingsOpen, !self.hudOverlay.isSpeedMenuOpen,
                event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+                let applyClick = self.hudOverlay.captureVideoClickAction()
                 self.hudVideoClick.schedule { [weak self, weak window] in
                     guard let self, let window, self.canRouteHUDVideoClick(in: window),
                           !self.isSettingsOpen, !self.hudOverlay.isSpeedMenuOpen else { return }
-                    self.hudOverlay.toggleControlsFromVideoClick()
+                    applyClick()
                 }
             }
             return Self.routeFullscreenDoubleClick(event, isOnVideo: { true },

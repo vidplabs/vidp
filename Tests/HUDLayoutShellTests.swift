@@ -55,14 +55,62 @@ final class HUDLayoutShellTests: XCTestCase {
         hud.setFileLoaded(true)
         hud.setPaused(true)
         XCTAssertTrue(hud.controlsVisible)
-        hud.toggleControlsFromVideoClick()
+        hud.captureVideoClickAction()()
         XCTAssertFalse(hud.controlsVisible)
         XCTAssertTrue(hud.isPaused)
-        hud.toggleControlsFromVideoClick()
+        hud.captureVideoClickAction()()
         XCTAssertTrue(hud.controlsVisible)
         XCTAssertTrue(hud.isPaused)
         hud.setFileLoaded(false)
         XCTAssertFalse(hud.controlsVisible)
+    }
+
+    @MainActor
+    func testVisibleClickStaysHiddenWhenAutoHideRunsFirst() throws {
+        _ = NSApplication.shared
+        try XCTSkipIf(NSWorkspace.shared.isVoiceOverEnabled)
+        let hud = HUDOverlayView(frame: NSRect(x: 0, y: 0, width: 800, height: 450))
+        let click = HUDVideoClick()
+        hud.setFileLoaded(true)
+        defer { hud.setFileLoaded(false) }
+        hud.setPaused(false)
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 2.8))
+        XCTAssertTrue(hud.controlsVisible, "HUD is visible when the click occurs")
+
+        let applyClick = hud.captureVideoClickAction()
+        let applied = expectation(description: "Click is applied after auto-hide")
+        click.schedule(after: 0.55) {
+            XCTAssertFalse(hud.controlsVisible, "The auto-hide timer fired during the wait")
+            applyClick()
+            XCTAssertFalse(hud.controlsVisible, "The original hide intent must not reopen the HUD")
+            applied.fulfill()
+        }
+        wait(for: [applied], timeout: 1.5)
+    }
+
+    @MainActor
+    func testHiddenClickStaysVisibleWhenPointerMovementRevealsFirst() throws {
+        _ = NSApplication.shared
+        try XCTSkipIf(NSWorkspace.shared.isVoiceOverEnabled)
+        let hud = HUDOverlayView(frame: NSRect(x: 0, y: 0, width: 800, height: 450))
+        let click = HUDVideoClick()
+        hud.setFileLoaded(true)
+        defer { hud.setFileLoaded(false) }
+        XCTAssertFalse(hud.controlsVisible, "HUD is hidden when the click occurs")
+
+        let applyClick = hud.captureVideoClickAction()
+        let applied = expectation(description: "Click is applied after the pointer movement")
+        click.schedule(after: 0.12) {
+            XCTAssertTrue(hud.controlsVisible, "The pointer revealed the HUD during the wait")
+            applyClick()
+            XCTAssertTrue(hud.controlsVisible, "The original show intent must not hide the HUD")
+            applied.fulfill()
+        }
+        let move = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved,
+            location: NSPoint(x: 5, y: 5), modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 0, pressure: 0))
+        hud.mouseMoved(with: move)
+        wait(for: [applied], timeout: 1)
     }
 
     @MainActor
