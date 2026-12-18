@@ -151,8 +151,10 @@ final class HUDOverlayView: NSView {
     private(set) var controlsVisible = false
     weak var playerView: PlayerView?
 
-    private var topLeftControls: NSStackView!
-    private var topRightControls: NSStackView!
+    private let metadataCapsule = HUDMetadataCapsule()
+    private var auxiliaryControls: NSStackView!
+    private var headerTopConstraint: NSLayoutConstraint!
+    private var metadataWidthConstraint: NSLayoutConstraint!
     private var supportControl: NSView!
     private var playGlass: HUDControlSurface!
     private var rewindGlass: HUDControlSurface!
@@ -177,11 +179,7 @@ final class HUDOverlayView: NSView {
     private var wasHidden = false
     private var isScrubbing = false
     private var wasPlayingBeforeScrub = false
-    private var titleAccentView: ClickThroughStackView!
     private var controlSurfaces: [HUDControlSurface] = []
-    private var titleLabel: NSTextField!
-    private var metaLabel: NSTextField!
-    private var metaHeight: NSLayoutConstraint!
     private var smoothTimer: Timer?
     // mpv_command blocks the main thread; seeking on every mouseMove stalls the
     // slider's tracking loop. Coalesce.
@@ -198,10 +196,6 @@ final class HUDOverlayView: NSView {
     // HUD type scale. Fixed, not window-relative: the window is sized from the
     // video's aspect ratio, so width-scaling gave every video a different size.
     static let titlePointSize: CGFloat = 30
-    static let metaScale: CGFloat = 2.0 / 3.0
-    private static let titleAccentWidth: CGFloat = 5
-    private static let titleTextInset: CGFloat = 20
-    private static let topControlDiameter: CGFloat = 40
     var volumeIconWidth: NSLayoutConstraint!
     var volumeIconHeight: NSLayoutConstraint!
     var volumeCenterY: NSLayoutConstraint!
@@ -237,104 +231,104 @@ final class HUDOverlayView: NSView {
             transportStack.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
 
-        // Top-left: back + support buttons
-        let backGlass = makeTransportButton(
-            symbol: "chevron.left", label: "Back to library", pointSize: 15,
-            diameter: Self.topControlDiameter,
-            action: #selector(backTapped))
+        metadataCapsule.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(metadataCapsule)
         let supportGlass = makeTransportButton(
-            symbol: "heart", label: "Support Vidp — Buy Me a Coffee", pointSize: 15,
-            diameter: Self.topControlDiameter,
-            action: #selector(supportTapped))
-        supportGlass.button.toolTip = "Support Vidp — Buy Me a Coffee"
-        let topLeftRow = NSStackView(views: [backGlass.view, supportGlass.view])
-        topLeftControls = topLeftRow
+            symbol: "cup.and.saucer.fill", label: "Support on Buy Me a Coffee", pointSize: 14,
+            diameter: HUDTopBarLayout.height, action: #selector(supportTapped),
+            width: HUDTopBarLayout.supportWidth)
+        supportGlass.setBackgroundTint(HUDTopBarLayout.supportFill)
+        supportGlass.button.image = nil
+        let image = NSImageView()
+        image.image = NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 16, weight: .medium))
+        image.contentTintColor = HUDTopBarLayout.supportInk
+        image.widthAnchor.constraint(equalToConstant: HUDTopBarLayout.supportIconSize).isActive = true
+        image.heightAnchor.constraint(equalToConstant: HUDTopBarLayout.supportIconSize).isActive = true
+        let coffeeTitle = NSTextField(labelWithString: HUDTopBarLayout.supportTitle)
+        coffeeTitle.font = HUDTopBarLayout.supportFont
+        coffeeTitle.textColor = HUDTopBarLayout.supportInk
+        let coffeeContent = ClickThroughStackView(views: [image, coffeeTitle])
+        coffeeContent.spacing = HUDTopBarLayout.supportGap
+        coffeeContent.alignment = .centerY
+        coffeeContent.identifier = NSUserInterfaceItemIdentifier("HUDCoffeeContent")
+        centerTopBarContent(coffeeContent, in: supportGlass.button)
         supportControl = supportGlass.view
-        topLeftRow.spacing = HUDMetrics.mediumGap
-        topLeftRow.alignment = .centerY
-        topLeftRow.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(topLeftRow)
+
+        let lockGlass = makeTransportButton(
+            symbol: "lock.open", label: "Lock player controls", pointSize: 15,
+            diameter: HUDTopBarLayout.height, action: nil)
+        // HUD-009 wires up locking; don't expose an action that does nothing.
+        lockGlass.button.isEnabled = false
+        // Keep the placement-only control disabled, but render its icon with
+        // the reference's contrast instead of AppKit's dimmed disabled glyph.
+        let lockSymbol = NSImage(systemSymbolName: "lock.open", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 16, weight: .medium)) ?? NSImage()
+        let lockImage = NSImageView(image: lockSymbol)
+        lockImage.contentTintColor = NSColor.white.withAlphaComponent(0.82)
+        lockImage.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        lockImage.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        let lockContent = ClickThroughStackView(views: [lockImage])
+        lockContent.alignment = .centerY
+        lockGlass.button.image = nil
+        centerTopBarContent(lockContent, in: lockGlass.button)
+        let closeGlass = makeTransportButton(
+            symbol: "xmark", label: "Close player and return to home screen", pointSize: 15,
+            diameter: HUDTopBarLayout.height, action: #selector(backTapped))
+        let header = NSStackView(views: [supportGlass.view, lockGlass.view, closeGlass.view])
+        header.identifier = NSUserInterfaceItemIdentifier("HUDTopBarActions")
+        header.spacing = HUDMetrics.mediumGap
+        header.alignment = .centerY
+        header.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(header)
+        headerTopConstraint = header.topAnchor.constraint(equalTo: topAnchor, constant: HUDMetrics.inset)
+        metadataWidthConstraint = metadataCapsule.widthAnchor.constraint(equalToConstant: HUDTopBarLayout.minimumCapsuleWidth)
         NSLayoutConstraint.activate([
-            topLeftRow.topAnchor.constraint(equalTo: topAnchor, constant: HUDMetrics.inset),
-            topLeftRow.leadingAnchor.constraint(
-                equalTo: leadingAnchor, constant: HUDMetrics.inset),
+            headerTopConstraint,
+            metadataWidthConstraint,
+            metadataCapsule.heightAnchor.constraint(equalToConstant: HUDTopBarLayout.height),
+            metadataCapsule.topAnchor.constraint(equalTo: header.topAnchor),
+            metadataCapsule.leadingAnchor.constraint(equalTo: leadingAnchor, constant: HUDMetrics.inset),
+            header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -HUDMetrics.inset),
         ])
 
-        // Top-right: mute + audio + subtitles + speed + pip
+        // Keep the existing playback actions reachable on a separate row until
+        // their dedicated dock cards move them into their final positions.
         muteGlass = makeTransportButton(
             symbol: "speaker.wave.2", label: "Mute", pointSize: 15,
-            diameter: Self.topControlDiameter,
+            diameter: HUDTopBarLayout.height,
             action: #selector(muteTapped))
         audioGlass = makeTransportButton(
             symbol: "waveform", label: "Audio tracks", pointSize: 15,
-            diameter: Self.topControlDiameter,
+            diameter: HUDTopBarLayout.height,
             action: #selector(audioTapped(_:)))
         subsGlass = makeTransportButton(
             symbol: "captions.bubble", label: "Subtitles", pointSize: 15,
-            diameter: Self.topControlDiameter,
+            diameter: HUDTopBarLayout.height,
             action: #selector(subtitleTapped(_:)))
         speedGlass = makeTransportButton(
             symbol: "gauge.with.dots.needle.67percent", label: "Playback speed", pointSize: 15,
-            diameter: Self.topControlDiameter, action: #selector(speedTapped(_:)))
+            diameter: HUDTopBarLayout.height, action: #selector(speedTapped(_:)))
         speedGlass.button.setAccessibilityRole(.menuButton)
         speedGlass.button.setAccessibilityHelp("Opens the playback speed menu.")
         let pipGlass = makeTransportButton(
             symbol: "pip.enter", label: "Toggle Picture in Picture", pointSize: 15,
-            diameter: Self.topControlDiameter,
+            diameter: HUDTopBarLayout.height,
             action: #selector(pipTapped))
         let topRow = NSStackView(views: [
             muteGlass.view, audioGlass.view, subsGlass.view, speedGlass.view, pipGlass.view,
         ])
-        topRightControls = topRow
+        auxiliaryControls = topRow
+        topRow.identifier = NSUserInterfaceItemIdentifier("HUDAuxiliaryActions")
         topRow.spacing = HUDMetrics.mediumGap
         topRow.alignment = .centerY
         topRow.translatesAutoresizingMaskIntoConstraints = false
         addSubview(topRow)
         NSLayoutConstraint.activate([
-            topRow.topAnchor.constraint(equalTo: topAnchor, constant: HUDMetrics.inset),
+            topRow.topAnchor.constraint(equalTo: header.bottomAnchor, constant: HUDMetrics.mediumGap),
             topRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -HUDMetrics.inset),
         ])
         updateSpeedButton()
-
-        // Title above progress bar, left-aligned
-        titleAccentView = ClickThroughStackView()
-        titleAccentView.wantsLayer = true
-        titleAccentView.layer?.backgroundColor = NSColor(white: 1, alpha: 0.5).cgColor
-        titleAccentView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(titleAccentView)
-
-        titleLabel = NSTextField(labelWithString: "")
-        titleLabel.font = AppSettings.hudFont(
-            named: AppSettings.hudFontName, size: Self.titlePointSize,
-            bold: AppSettings.hudBold, italic: AppSettings.hudItalic)
-        titleLabel.textColor = .white
-        titleLabel.lineBreakMode = .byWordWrapping
-        titleLabel.maximumNumberOfLines = 0
-        titleLabel.cell?.wraps = true
-        titleLabel.cell?.isScrollable = false
-        titleLabel.setContentHuggingPriority(.required, for: .vertical)
-        titleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
-        // Low compression resistance stops long titles pushing the window wider
-        // during layout passes (fullscreen exit re-solves window fitting size).
-        titleLabel.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        titleLabel.setContentHuggingPriority(.init(1), for: .horizontal)
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        applyTitleStyle()
-
-        // Meta line above the title: S01E01 / year at 2/3 size, half opacity
-        metaLabel = NSTextField(labelWithString: "")
-        metaLabel.font = AppSettings.hudFont(
-            named: AppSettings.hudFontName,
-            size: Self.titlePointSize * Self.metaScale,
-            bold: AppSettings.hudBold, italic: AppSettings.hudItalic)
-        metaLabel.textColor = NSColor(white: 1, alpha: 0.5)
-        metaLabel.lineBreakMode = .byTruncatingTail
-        metaLabel.translatesAutoresizingMaskIntoConstraints = false
-        metaLabel.isHidden = true
-
-        addSubview(titleLabel)
-        addSubview(metaLabel)
 
         // Bottom progress bar
         let timeFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
@@ -402,24 +396,9 @@ final class HUDOverlayView: NSView {
             barRow.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -HUDMetrics.inset),
             bottomRightRow.trailingAnchor.constraint(equalTo: barRow.trailingAnchor),
             bottomRightRow.bottomAnchor.constraint(equalTo: barRow.topAnchor, constant: -HUDMetrics.mediumGap),
-            titleAccentView.leadingAnchor.constraint(equalTo: barRow.leadingAnchor),
-            titleAccentView.widthAnchor.constraint(equalToConstant: Self.titleAccentWidth),
-            titleAccentView.topAnchor.constraint(equalTo: metaLabel.topAnchor),
-            titleAccentView.bottomAnchor.constraint(equalTo: titleLabel.bottomAnchor),
-            titleLabel.leadingAnchor.constraint(
-                equalTo: barRow.leadingAnchor, constant: Self.titleTextInset),
-            titleLabel.bottomAnchor.constraint(equalTo: barRow.topAnchor, constant: -HUDMetrics.smallGap),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: barRow.trailingAnchor),
-            metaLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            metaLabel.trailingAnchor.constraint(lessThanOrEqualTo: barRow.trailingAnchor),
             elapsedLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
             remainingLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
         ])
-
-        metaHeight = metaLabel.heightAnchor.constraint(equalToConstant: 0)
-        metaHeight.isActive = true
-        metaLabel.bottomAnchor.constraint(equalTo: titleLabel.topAnchor, constant: -2).isActive =
-            true
 
         setAccessibilityHidden(true)
 
@@ -438,23 +417,35 @@ final class HUDOverlayView: NSView {
         }
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        needsLayout = true
+    }
+
     override func layout() {
         super.layout()
-        // Keep the current top rows usable until HUD-002 moves the controls.
-        // The Support command stays available from the app menu when space is tight.
-        let rightCount = topRightControls.arrangedSubviews.filter { !$0.isHidden }.count
-        let budget = bounds.width - 2 * HUDMetrics.inset
-        let fullWidth = CGFloat(2 + rightCount) * Self.topControlDiameter
-            + CGFloat(rightCount) * HUDMetrics.mediumGap + HUDMetrics.largeGap
-        let showSupport = budget >= fullWidth
-        if supportControl.isHidden == showSupport { supportControl.isHidden = !showSupport }
-        let availableRightSpacing = (budget - CGFloat(1 + rightCount) * Self.topControlDiameter
-            - HUDMetrics.smallGap) / CGFloat(max(1, rightCount - 1))
-        let spacing = showSupport ? HUDMetrics.mediumGap
-            : max(0, min(HUDMetrics.mediumGap, availableRightSpacing))
-        if topRightControls.spacing != spacing { topRightControls.spacing = spacing }
-        let titleWidth = max(0, bounds.width - 2 * HUDMetrics.inset - Self.titleTextInset)
-        titleLabel.preferredMaxLayoutWidth = titleWidth
+        let trafficLightsDepth: CGFloat?
+        if let window, !window.styleMask.contains(.fullScreen) {
+            trafficLightsDepth = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
+                .compactMap { window.standardWindowButton($0) }
+                .filter { !$0.isHiddenOrHasHiddenAncestor }
+                .map { bounds.maxY - $0.convert($0.bounds, to: self).minY }.max()
+        } else {
+            trafficLightsDepth = nil
+        }
+        let header = HUDTopBarLayout(width: bounds.width, trafficLightsDepth: trafficLightsDepth)
+        if headerTopConstraint.constant != header.topInset {
+            headerTopConstraint.constant = header.topInset
+        }
+        if supportControl.isHidden == header.showsSupport { supportControl.isHidden = !header.showsSupport }
+        let capsuleWidth = min(header.capsuleBudget, metadataCapsule.preferredWidth)
+        metadataCapsule.isHidden = capsuleWidth < HUDTopBarLayout.minimumCapsuleWidth
+        let safeWidth = max(capsuleWidth, HUDTopBarLayout.minimumCapsuleWidth)
+        if metadataWidthConstraint.constant != safeWidth { metadataWidthConstraint.constant = safeWidth }
+        let count = CGFloat(auxiliaryControls.arrangedSubviews.filter { !$0.isHidden }.count)
+        let gap = min(HUDMetrics.mediumGap, max(0, (bounds.width - 2 * HUDMetrics.inset
+            - count * HUDTopBarLayout.height) / max(1, count - 1)))
+        if auxiliaryControls.spacing != gap { auxiliaryControls.spacing = gap }
         let topHeight = min(HUDMetrics.topScrimHeight, bounds.height / 2)
         let bottomHeight = min(HUDMetrics.bottomScrimHeight, bounds.height / 2)
         topScrim.frame = NSRect(x: bounds.minX, y: bounds.maxY - topHeight,
@@ -472,6 +463,7 @@ final class HUDOverlayView: NSView {
         let button: NSButton
         let radius: CGFloat
         private var appliedAccessibilityAppearance = false
+        private var backgroundTint: NSColor?
 
         init(button: PlayerControlButton, width: CGFloat, height: CGFloat) {
             self.button = button
@@ -509,6 +501,13 @@ final class HUDOverlayView: NSView {
             ])
         }
 
+        func setBackgroundTint(_ tint: NSColor) {
+            backgroundTint = tint
+            if #available(macOS 26, *), let glass = view as? NSGlassEffectView {
+                glass.tintColor = tint
+            }
+        }
+
         func updateAccessibility(reduceTransparency: Bool, increaseContrast: Bool) {
             let isLegacy = view is NSVisualEffectView
             let needsOverride = reduceTransparency || increaseContrast
@@ -523,7 +522,9 @@ final class HUDOverlayView: NSView {
             if isLegacy {
                 view.layer?.masksToBounds = true
             }
-            view.layer?.backgroundColor = reduceTransparency ? NSColor.black.cgColor : nil
+            view.layer?.backgroundColor = reduceTransparency
+                ? (backgroundTint ?? .black).cgColor
+                : (isLegacy ? backgroundTint?.cgColor : nil)
             view.layer?.borderWidth = increaseContrast ? 2 : 0
             view.layer?.borderColor = increaseContrast ? NSColor.white.cgColor : nil
         }
@@ -554,7 +555,7 @@ final class HUDOverlayView: NSView {
 
     private func makeTransportButton(
         symbol: String, label: String, pointSize: CGFloat,
-        diameter: CGFloat, action: Selector
+        diameter: CGFloat, action: Selector?, width: CGFloat? = nil
     ) -> HUDControlSurface {
         let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
         let img =
@@ -570,7 +571,17 @@ final class HUDOverlayView: NSView {
         button.contentTintColor = .white
         button.wantsLayer = true
 
-        return makeControlSurface(button: button, width: diameter, height: diameter)
+        return makeControlSurface(button: button, width: width ?? diameter, height: diameter)
+    }
+
+    private func centerTopBarContent(_ content: NSView, in button: NSButton) {
+        content.translatesAutoresizingMaskIntoConstraints = false
+        content.setAccessibilityHidden(true)
+        button.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.centerXAnchor.constraint(equalTo: button.centerXAnchor),
+            content.centerYAnchor.constraint(equalTo: button.centerYAnchor),
+        ])
     }
 
     private func animateTransportTap(_ surface: HUDControlSurface) {
@@ -771,8 +782,7 @@ final class HUDOverlayView: NSView {
 
     @objc private func settingsDidChange() {
         progressBar.trackFillColor = AppSettings.progressNSColor
-        applyTitleStyle()
-        applyMetaStyle(size: Self.titlePointSize * Self.metaScale)
+        metadataCapsule.updateFonts()
         // layout() no longer runs per-pass, so this is what carries a font change
         // to the OSD label.
         volumeLabel?.font = AppSettings.hudFont(
@@ -1134,59 +1144,8 @@ final class HUDOverlayView: NSView {
         }
     }
 
-    func setTitle(_ title: String, meta: String? = nil) {
-        applyTitleStyle(text: title)
-        metaLabel.stringValue = meta ?? ""
-        metaLabel.isHidden = meta?.isEmpty ?? true
-        metaHeight.isActive = metaLabel.isHidden
-        applyMetaStyle(size: Self.titlePointSize * Self.metaScale)
-        titleLabel.needsLayout = true
+    func setMediaMetadata(_ media: ParsedMedia, fallbackTitle: String) {
+        metadataCapsule.setMedia(media, fallbackTitle: fallbackTitle)
         needsLayout = true
-    }
-
-    private func applyTitleStyle(text: String? = nil) {
-        applyHaloStyle(to: titleLabel, color: .white, size: Self.titlePointSize, text: text)
-    }
-
-    private func applyMetaStyle(size: CGFloat) {
-        applyHaloStyle(to: metaLabel, color: NSColor(white: 1, alpha: 0.5), size: size)
-    }
-
-    /// Font first: with an empty label this is the only thing that applies a
-    /// font change.
-    ///
-    /// NB: no .strokeWidth on purpose. AppKit centers a negative stroke on the
-    /// glyph path, so half of it eats the fill; a zero-offset shadow renders
-    /// fully outside the glyphs, like mpv's subtitle border.
-    private func applyHaloStyle(
-        to label: NSTextField, color: NSColor,
-        size: CGFloat, text: String? = nil
-    ) {
-        let font = AppSettings.hudFont(
-            named: AppSettings.hudFontName, size: size,
-            bold: AppSettings.hudBold, italic: AppSettings.hudItalic)
-        label.font = font
-        let string = text ?? label.attributedStringValue.string
-        guard !string.isEmpty else {
-            label.attributedStringValue = NSAttributedString(string: "")
-            return
-        }
-        guard AppSettings.hudBorderSize > 0 else {
-            label.textColor = color
-            label.stringValue = string
-            return
-        }
-        let halo = NSShadow()
-        // Black at the label's own alpha, so the dim meta line's halo dims too.
-        halo.shadowColor = NSColor(white: 0, alpha: color.alphaComponent)
-        halo.shadowBlurRadius = CGFloat(AppSettings.hudBorderSize) * 2
-        halo.shadowOffset = .zero
-        label.attributedStringValue = NSAttributedString(
-            string: string,
-            attributes: [
-                .font: font,
-                .foregroundColor: color,
-                .shadow: halo,
-            ])
     }
 }
