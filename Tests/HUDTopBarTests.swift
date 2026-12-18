@@ -89,8 +89,8 @@ final class HUDTopBarTests: XCTestCase {
             XCTAssertEqual(capsule.frame.height, 36, accuracy: 0.1)
             XCTAssertEqual(capsule.frame.midY, header.frame.midY, accuracy: 0.1)
             XCTAssertLessThanOrEqual(auxiliary.frame.maxY, header.frame.minY - 11.9)
-            if width == 320 { XCTAssertEqual(header.views.first?.isHidden, true) }
-            if width >= 560 { XCTAssertEqual(header.views.first?.isHidden, false) }
+            if width == 320 { XCTAssertEqual(header.views.dropFirst().first?.isHidden, true) }
+            if width >= 560 { XCTAssertEqual(header.views.dropFirst().first?.isHidden, false) }
             func descendants(of view: NSView) -> [NSView] {
                 view.subviews + view.subviews.flatMap { descendants(of: $0) }
             }
@@ -103,7 +103,7 @@ final class HUDTopBarTests: XCTestCase {
                     XCTAssertEqual(try XCTUnwrap(badge.layer).cornerRadius, badge.bounds.height / 2, accuracy: 0.1)
                 }
                 let coffee = try XCTUnwrap(descendants(of: header).first { $0.identifier?.rawValue == "HUDCoffeeContent" })
-                let surface = try XCTUnwrap(header.views.first)
+                let surface = try XCTUnwrap(header.views.dropFirst().first)
                 let coffeeFrame = coffee.convert(coffee.bounds, to: surface)
                 XCTAssertEqual(coffeeFrame.midX, surface.bounds.midX, accuracy: 0.5)
                 XCTAssertEqual(coffeeFrame.midY, surface.bounds.midY, accuracy: 0.5)
@@ -116,13 +116,102 @@ final class HUDTopBarTests: XCTestCase {
             }
             let buttons = header.views.compactMap { descendants(of: $0).compactMap { $0 as? PlayerControlButton }.first }
             XCTAssertEqual(buttons.compactMap { $0.accessibilityLabel() }, [
-                "Support on Buy Me a Coffee", "Lock player controls", "Close player and return to home screen",
+                "More playback controls", "Support on Buy Me a Coffee", "Lock player controls", "Close player and return to home screen",
             ])
-            XCTAssertFalse(try XCTUnwrap(buttons.dropFirst().first).isEnabled)
+            XCTAssertFalse(try XCTUnwrap(buttons.dropFirst(2).first).isEnabled)
             var closeCount = 0
             hud.onBack = { closeCount += 1 }
             try XCTUnwrap(buttons.last).performClick(nil)
             XCTAssertEqual(closeCount, 1)
         }
     }
+
+    @MainActor
+    private func mountHUD(width: CGFloat, height: CGFloat, filename: String) -> (NSWindow, HUDOverlayView) {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
+            backing: .buffered, defer: false)
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        let root = window.contentView!
+        let hud = HUDOverlayView(frame: root.bounds)
+        root.addSubview(hud)
+        NSLayoutConstraint.activate([
+            hud.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            hud.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            hud.topAnchor.constraint(equalTo: root.topAnchor),
+            hud.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ])
+        hud.setMediaMetadata(MediaNameParser.parse(filename: filename),
+            fallbackTitle: (filename as NSString).deletingPathExtension)
+        hud.setFileLoaded(true)
+        hud.setPaused(true)
+        root.layoutSubtreeIfNeeded()
+        root.layoutSubtreeIfNeeded()
+        return (window, hud)
+    }
+
+    @MainActor
+    func testShortTitleUsesNaturalWidthWhenRoomIsAvailable() throws {
+        let (window, hud) = mountHUD(width: 1280, height: 720, filename: "Up.mkv")
+        defer { withExtendedLifetime(window) { hud.setFileLoaded(false) } }
+        let capsule = try XCTUnwrap(hud.subviews.compactMap { $0 as? HUDMetadataCapsule }.first)
+        XCTAssertLessThan(capsule.preferredWidth, 64)
+        XCTAssertFalse(capsule.isHidden)
+        XCTAssertEqual(capsule.frame.width, capsule.preferredWidth, accuracy: 0.1)
+        XCTAssertEqual(capsule.accessibilityLabel(), "Up")
+    }
+
+    @MainActor
+    func testCompactWindowMovesAllAuxiliaryControlsIntoMenuAndRestoresRowOnResize() throws {
+        let (window, hud) = mountHUD(width: 480, height: 270, filename: "Up.mkv")
+        defer { withExtendedLifetime(window) { hud.setFileLoaded(false) } }
+        let row = try XCTUnwrap(hud.subviews.first {
+            $0.identifier?.rawValue == "HUDAuxiliaryActions"
+        } as? NSStackView)
+        let header = try XCTUnwrap(hud.subviews.first {
+            $0.identifier?.rawValue == "HUDTopBarActions"
+        } as? NSStackView)
+        XCTAssertEqual(row.arrangedSubviews.filter { !$0.isHidden }.count, 5)
+        XCTAssertTrue(row.isHidden)
+        let overflow = try XCTUnwrap(header.views.first)
+        XCTAssertFalse(overflow.isHidden)
+        let forward = try XCTUnwrap(hud.transportStack.arrangedSubviews.last)
+        XCTAssertFalse(overflow.convert(overflow.bounds, to: hud)
+            .intersects(forward.convert(forward.bounds, to: hud)))
+
+        let menu = hud.makeAuxiliaryMenu(tracks: [
+            ["type": "audio", "id": Int64(1), "selected": Int64(1)],
+            ["type": "audio", "id": Int64(2)],
+            ["type": "sub", "id": Int64(3)],
+        ], currentSpeed: 1.25, muted: true)
+        XCTAssertEqual(menu.items.map(\.title),
+                       ["Unmute", "Audio tracks", "Subtitles", "Playback speed", "Picture in Picture"])
+        XCTAssertEqual(menu.items[1].submenu?.items.map(\.tag), [1, 2])
+        XCTAssertEqual(menu.items[2].submenu?.items.map(\.tag), [0, 3])
+        XCTAssertEqual(menu.items[3].submenu?.items.first { $0.state == .on }?.title, "1.25x")
+        XCTAssertNotNil(menu.items.first?.action)
+        XCTAssertNotNil(menu.items.last?.action)
+
+        window.setContentSize(NSSize(width: 480, height: 500))
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertFalse(row.isHidden)
+        XCTAssertTrue(overflow.isHidden)
+    }
+
+
+    @MainActor
+    func testLongTitleStopsBeforeTopBarActions() throws {
+        let title = String(repeating: "A Long Movie Title ", count: 9)
+        let (window, hud) = mountHUD(width: 480, height: 500, filename: title + ".mkv")
+        defer { withExtendedLifetime(window) { hud.setFileLoaded(false) } }
+        let capsule = try XCTUnwrap(hud.subviews.compactMap { $0 as? HUDMetadataCapsule }.first)
+        let actions = try XCTUnwrap(hud.subviews.first { $0.identifier?.rawValue == "HUDTopBarActions" })
+        XCTAssertFalse(capsule.isHidden)
+        XCTAssertLessThan(capsule.frame.width, capsule.preferredWidth)
+        XCTAssertGreaterThanOrEqual(actions.frame.minX - capsule.frame.maxX, HUDMetrics.largeGap - 0.1)
+    }
+
 }

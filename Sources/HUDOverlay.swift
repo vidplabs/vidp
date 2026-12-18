@@ -153,6 +153,7 @@ final class HUDOverlayView: NSView {
 
     private let metadataCapsule = HUDMetadataCapsule()
     private var auxiliaryControls: NSStackView!
+    private var auxiliaryOverflow: HUDControlSurface!
     private var headerTopConstraint: NSLayoutConstraint!
     private var metadataWidthConstraint: NSLayoutConstraint!
     private var supportControl: NSView!
@@ -254,6 +255,7 @@ final class HUDOverlayView: NSView {
         coffeeContent.identifier = NSUserInterfaceItemIdentifier("HUDCoffeeContent")
         centerTopBarContent(coffeeContent, in: supportGlass.button)
         supportControl = supportGlass.view
+        supportControl.isHidden = true  // The first layout shows it only if room is available.
 
         let lockGlass = makeTransportButton(
             symbol: "lock.open", label: "Lock player controls", pointSize: 15,
@@ -275,17 +277,29 @@ final class HUDOverlayView: NSView {
         let closeGlass = makeTransportButton(
             symbol: "xmark", label: "Close player and return to home screen", pointSize: 15,
             diameter: HUDTopBarLayout.height, action: #selector(backTapped))
-        let header = NSStackView(views: [supportGlass.view, lockGlass.view, closeGlass.view])
+        auxiliaryOverflow = makeTransportButton(
+            symbol: "ellipsis", label: "More playback controls", pointSize: 15,
+            diameter: HUDTopBarLayout.height, action: #selector(auxiliaryOverflowTapped(_:)))
+        auxiliaryOverflow.button.setAccessibilityRole(.menuButton)
+        auxiliaryOverflow.view.isHidden = true
+        let header = NSStackView(views: [
+            auxiliaryOverflow.view, supportGlass.view, lockGlass.view, closeGlass.view,
+        ])
         header.identifier = NSUserInterfaceItemIdentifier("HUDTopBarActions")
         header.spacing = HUDMetrics.mediumGap
         header.alignment = .centerY
         header.translatesAutoresizingMaskIntoConstraints = false
         addSubview(header)
         headerTopConstraint = header.topAnchor.constraint(equalTo: topAnchor, constant: HUDMetrics.inset)
-        metadataWidthConstraint = metadataCapsule.widthAnchor.constraint(equalToConstant: HUDTopBarLayout.minimumCapsuleWidth)
+        metadataWidthConstraint = metadataCapsule.widthAnchor.constraint(equalToConstant: 2 * HUDMetadataCapsule.horizontalPadding)
+        metadataWidthConstraint.priority = .defaultHigh
+        let metadataTrailingLimit = metadataCapsule.trailingAnchor.constraint(
+            lessThanOrEqualTo: header.leadingAnchor, constant: -HUDMetrics.largeGap)
+        metadataTrailingLimit.priority = .init(999)
         NSLayoutConstraint.activate([
             headerTopConstraint,
             metadataWidthConstraint,
+            metadataTrailingLimit,
             metadataCapsule.heightAnchor.constraint(equalToConstant: HUDTopBarLayout.height),
             metadataCapsule.topAnchor.constraint(equalTo: header.topAnchor),
             metadataCapsule.leadingAnchor.constraint(equalTo: leadingAnchor, constant: HUDMetrics.inset),
@@ -433,19 +447,24 @@ final class HUDOverlayView: NSView {
         } else {
             trafficLightsDepth = nil
         }
-        let header = HUDTopBarLayout(width: bounds.width, trafficLightsDepth: trafficLightsDepth)
-        if headerTopConstraint.constant != header.topInset {
-            headerTopConstraint.constant = header.topInset
-        }
+        let count = auxiliaryControls.arrangedSubviews.filter { !$0.isHidden }.count
+        let gap = min(HUDMetrics.mediumGap, max(0, (bounds.width - 2 * HUDMetrics.inset
+            - CGFloat(count) * HUDTopBarLayout.height) / CGFloat(max(1, count - 1))))
+        if auxiliaryControls.spacing != gap { auxiliaryControls.spacing = gap }
+        let defaultHeader = HUDTopBarLayout(width: bounds.width, trafficLightsDepth: trafficLightsDepth)
+        let compact = HUDTopBarLayout.needsAuxiliaryOverflow(
+            bounds: bounds, topInset: defaultHeader.topInset, actionCount: count, actionGap: gap)
+        if auxiliaryControls.isHidden != compact { auxiliaryControls.isHidden = compact }
+        if auxiliaryOverflow.view.isHidden == compact { auxiliaryOverflow.view.isHidden = !compact }
+        let header = HUDTopBarLayout(
+            width: bounds.width, trafficLightsDepth: trafficLightsDepth, includesOverflow: compact)
+        if headerTopConstraint.constant != header.topInset { headerTopConstraint.constant = header.topInset }
         if supportControl.isHidden == header.showsSupport { supportControl.isHidden = !header.showsSupport }
         let capsuleWidth = min(header.capsuleBudget, metadataCapsule.preferredWidth)
-        metadataCapsule.isHidden = capsuleWidth < HUDTopBarLayout.minimumCapsuleWidth
-        let safeWidth = max(capsuleWidth, HUDTopBarLayout.minimumCapsuleWidth)
-        if metadataWidthConstraint.constant != safeWidth { metadataWidthConstraint.constant = safeWidth }
-        let count = CGFloat(auxiliaryControls.arrangedSubviews.filter { !$0.isHidden }.count)
-        let gap = min(HUDMetrics.mediumGap, max(0, (bounds.width - 2 * HUDMetrics.inset
-            - count * HUDTopBarLayout.height) / max(1, count - 1)))
-        if auxiliaryControls.spacing != gap { auxiliaryControls.spacing = gap }
+        let showCapsule = metadataCapsule.hasTitle && capsuleWidth >= metadataCapsule.minimumReadableWidth
+        if metadataCapsule.isHidden == showCapsule { metadataCapsule.isHidden = !showCapsule }
+        let width = showCapsule ? capsuleWidth : 2 * HUDMetadataCapsule.horizontalPadding
+        if metadataWidthConstraint.constant != width { metadataWidthConstraint.constant = width }
         let topHeight = min(HUDMetrics.topScrimHeight, bounds.height / 2)
         let bottomHeight = min(HUDMetrics.bottomScrimHeight, bounds.height / 2)
         topScrim.frame = NSRect(x: bounds.minX, y: bounds.maxY - topHeight,
@@ -618,8 +637,14 @@ final class HUDOverlayView: NSView {
 
     private func showTrackMenu(type: String, property: String, for button: NSView) {
         guard let pv = playerView else { return }
-        let tracks = pv.trackList().filter { ($0["type"] as? String) == type }
-        guard !tracks.isEmpty else { return }
+        guard let menu = makeTrackMenu(type: type, property: property, tracks: pv.trackList()) else { return }
+        showMenuBelowButton(menu, button: button)
+        resetHideTimer()
+    }
+
+    private func makeTrackMenu(type: String, property: String, tracks allTracks: [[String: Any]]) -> NSMenu? {
+        let tracks = allTracks.filter { ($0["type"] as? String) == type }
+        guard !tracks.isEmpty else { return nil }
         let menu = NSMenu()
         let sel = #selector(trackMenuItemTapped(_:))
         if type == "sub" {
@@ -627,9 +652,7 @@ final class HUDOverlayView: NSView {
             off.target = self
             off.representedObject = property
             off.tag = 0
-            let current = pv.trackList().first {
-                ($0["type"] as? String) == type && ($0["selected"] as? Int64) == 1
-            }
+            let current = tracks.first { ($0["selected"] as? Int64) == 1 }
             if current == nil { off.state = .on }
             menu.addItem(off)
         }
@@ -645,8 +668,36 @@ final class HUDOverlayView: NSView {
             if (track["selected"] as? Int64) == 1 { item.state = .on }
             menu.addItem(item)
         }
-        showMenuBelowButton(menu, button: button)
-        resetHideTimer()
+        return menu
+    }
+
+    func makeAuxiliaryMenu(tracks: [[String: Any]], currentSpeed: Double, muted: Bool) -> NSMenu {
+        let menu = NSMenu(title: "More Playback Controls")
+        func item(_ label: String, action: Selector? = nil, submenu: NSMenu? = nil) {
+            let row = NSMenuItem(title: label, action: action, keyEquivalent: "")
+            row.target = self
+            row.submenu = submenu
+            menu.addItem(row)
+        }
+        item(muted ? "Unmute" : "Mute", action: #selector(muteTapped))
+        if tracks.filter({ ($0["type"] as? String) == "audio" }).count > 1,
+           let audio = makeTrackMenu(type: "audio", property: "aid", tracks: tracks) {
+            item("Audio tracks", submenu: audio)
+        }
+        if let subtitles = makeTrackMenu(type: "sub", property: "sid", tracks: tracks) {
+            item("Subtitles", submenu: subtitles)
+        }
+        item("Playback speed", submenu: makeSpeedMenu(currentSpeed: currentSpeed))
+        item("Picture in Picture", action: #selector(pipTapped))
+        return menu
+    }
+
+    @objc private func auxiliaryOverflowTapped(_ sender: NSButton) {
+        guard let playerView, isFileLoaded, !isSpeedMenuOpen else { return }
+        let menu = makeAuxiliaryMenu(tracks: playerView.trackList(),
+                                     currentSpeed: playerView.doubleProperty("speed") ?? 1.0,
+                                     muted: playerView.boolProperty("mute") ?? false)
+        showPlaybackMenu(menu, button: sender)
     }
 
     private func showMenuBelowButton(_ menu: NSMenu, button: NSView) {
@@ -670,6 +721,10 @@ final class HUDOverlayView: NSView {
     @objc private func speedTapped(_ sender: NSButton) {
         guard let playerView, isFileLoaded, !isSpeedMenuOpen else { return }
         let speed = playerView.doubleProperty("speed") ?? 1.0
+        showPlaybackMenu(makeSpeedMenu(currentSpeed: speed), button: sender)
+    }
+
+    private func showPlaybackMenu(_ menu: NSMenu, button: NSView) {
         revealControls()
         hideTimer?.invalidate()
         isSpeedMenuOpen = true
@@ -677,7 +732,7 @@ final class HUDOverlayView: NSView {
             isSpeedMenuOpen = false
             resetHideTimer()
         }
-        showMenuBelowButton(makeSpeedMenu(currentSpeed: speed), button: sender)
+        showMenuBelowButton(menu, button: button)
     }
 
     func makeSpeedMenu(currentSpeed: Double) -> NSMenu {
@@ -773,6 +828,7 @@ final class HUDOverlayView: NSView {
         let subCount = tracks.filter { ($0["type"] as? String) == "sub" }.count
         audioGlass.view.isHidden = audioCount <= 1
         subsGlass.view.isHidden = subCount == 0
+        needsLayout = true
         refreshNextButton()
     }
 
@@ -1146,6 +1202,11 @@ final class HUDOverlayView: NSView {
 
     func setMediaMetadata(_ media: ParsedMedia, fallbackTitle: String) {
         metadataCapsule.setMedia(media, fallbackTitle: fallbackTitle)
+        // Seed nonzero content geometry before the first layout. The layout
+        // pass still caps the capsule against the visible right-side controls.
+        metadataWidthConstraint.constant = max(2 * HUDMetadataCapsule.horizontalPadding,
+                                               min(metadataCapsule.preferredWidth,
+                                                   HUDTopBarLayout(width: bounds.width, trafficLightsDepth: nil).capsuleBudget))
         needsLayout = true
     }
 }

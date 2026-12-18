@@ -17,19 +17,37 @@ struct HUDTopBarLayout {
         ceil((supportTitle as NSString).size(withAttributes: [.font: supportFont]).width)
             + 2 * supportPadding + supportGap + supportIconSize
     }
-    static let minimumCapsuleWidth: CGFloat = 64
+    private static let reservedTitleWidth: CGFloat = 64
 
     let topInset: CGFloat
     let showsSupport: Bool
     let capsuleBudget: CGFloat
 
-    init(width: CGFloat, trafficLightsDepth: CGFloat?) {
+    init(width: CGFloat, trafficLightsDepth: CGFloat?, includesOverflow: Bool = false) {
         topInset = max(HUDMetrics.inset, (trafficLightsDepth ?? 0) + Self.trafficLightsGap)
         let available = width - 2 * HUDMetrics.inset - HUDMetrics.largeGap
-        let essentials = 2 * Self.height + HUDMetrics.mediumGap
+        let essentials = (includesOverflow ? 3 : 2) * Self.height
+            + (includesOverflow ? 2 : 1) * HUDMetrics.mediumGap
         let support = Self.supportWidth + HUDMetrics.mediumGap
-        showsSupport = available >= essentials + support + Self.minimumCapsuleWidth
+        showsSupport = available >= essentials + support + Self.reservedTitleWidth
         capsuleBudget = max(0, available - essentials - (showsSupport ? support : 0))
+    }
+
+    static func needsAuxiliaryOverflow(
+        bounds: NSRect, topInset: CGFloat, actionCount: Int, actionGap: CGFloat
+    ) -> Bool {
+        guard actionCount > 0 else { return false }
+        let rowWidth = CGFloat(actionCount) * height + CGFloat(actionCount - 1) * actionGap
+        if rowWidth > bounds.width - 2 * HUDMetrics.inset { return true }
+        let row = NSRect(x: bounds.maxX - HUDMetrics.inset - rowWidth,
+                         y: bounds.maxY - topInset - 2 * height - HUDMetrics.mediumGap,
+                         width: rowWidth, height: height)
+        let transportWidth = HUDMetrics.playDiameter + 2 * HUDMetrics.skipDiameter + 2 * HUDMetrics.transportGap
+        let transport = NSRect(x: bounds.midX - transportWidth / 2,
+                               y: bounds.midY - HUDMetrics.playDiameter / 2,
+                               width: transportWidth, height: HUDMetrics.playDiameter)
+        return row.insetBy(dx: -HUDMetrics.smallGap, dy: -HUDMetrics.smallGap)
+            .intersects(transport)
     }
 }
 
@@ -57,6 +75,7 @@ final class HUDMetadataBadge: NSTextField {
 
 /// Display only: metadata never consumes a click intended for the video.
 final class HUDMetadataCapsule: NSView {
+    static let horizontalPadding: CGFloat = 12
     private let title = NSTextField(labelWithString: "")
     private let yearSeparator = NSTextField(labelWithString: "·")
     private let year = NSTextField(labelWithString: "")
@@ -66,13 +85,24 @@ final class HUDMetadataCapsule: NSView {
     private let episodeTitle = NSTextField(labelWithString: "")
     private let stack: NSStackView
 
+    var hasTitle: Bool { !title.stringValue.isEmpty }
+
     var preferredWidth: CGFloat {
-        title.stringValue.isEmpty ? 0 : stack.fittingSize.width + 24
+        guard hasTitle else { return 0 }
+        let visible = stack.views.filter { !$0.isHidden }
+        let textWidth = visible.reduce(CGFloat.zero) { $0 + $1.intrinsicContentSize.width }
+        return ceil(textWidth + CGFloat(max(0, visible.count - 1)) * stack.spacing + 2 * Self.horizontalPadding)
+    }
+
+    var minimumReadableWidth: CGFloat {
+        let font = title.font ?? .systemFont(ofSize: 13)
+        let ellipsisWidth = ("…" as NSString).size(withAttributes: [.font: font]).width
+        return min(preferredWidth, ceil(ellipsisWidth + 2 * Self.horizontalPadding))
     }
 
     init() {
         stack = NSStackView(views: [title, yearSeparator, year, season, episode, episodeTitle])
-        super.init(frame: NSRect(x: 0, y: 0, width: HUDTopBarLayout.minimumCapsuleWidth,
+        super.init(frame: NSRect(x: 0, y: 0, width: 2 * Self.horizontalPadding,
                                  height: HUDTopBarLayout.height))
         identifier = NSUserInterfaceItemIdentifier("HUDMetadataCapsule")
         isHidden = true
@@ -125,10 +155,10 @@ final class HUDMetadataCapsule: NSView {
         content.addSubview(stack)
         // A newly attached glass view can briefly have a zero-width content
         // view before its first layout; let the padding yield on that pass.
-        let trailing = stack.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -12)
+        let trailing = stack.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -Self.horizontalPadding)
         trailing.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: Self.horizontalPadding),
             trailing,
             stack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
         ])
