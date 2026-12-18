@@ -40,6 +40,48 @@ final class HUDTopBarTests: XCTestCase {
         XCTAssertEqual(separator?.isHidden, true)
     }
 
+    @MainActor
+    func testOutlineAppliedAfterSettingsChangeAndNewMedia() throws {
+        _ = NSApplication.shared
+        let defaults = UserDefaults.standard
+        let domain = UserDefaults.argumentDomain
+        let previous = defaults.volatileDomain(forName: domain)
+        defer {
+            defaults.removeVolatileDomain(forName: domain)
+            if !previous.isEmpty { defaults.setVolatileDomain(previous, forName: domain) }
+        }
+        func setOutline(_ value: Double) {
+            defaults.removeVolatileDomain(forName: domain)
+            defaults.setVolatileDomain(["hudBorderSize": value], forName: domain)
+            NotificationCenter.default.post(name: .appSettingsDidChange, object: nil)
+        }
+        func fields(in view: NSView) -> [NSTextField] {
+            view.subviews.flatMap { child in
+                (child as? NSTextField).map { [$0] } ?? fields(in: child)
+            }
+        }
+        setOutline(0)
+        let hud = HUDOverlayView(frame: NSRect(x: 0, y: 0, width: 1000, height: 500))
+        let media = MediaNameParser.parse(filename: "Example.Movie.2024.mkv")
+        hud.setMediaMetadata(media, fallbackTitle: "Example Movie")
+        let title = try XCTUnwrap(fields(in: hud).first { $0.stringValue == "Example Movie" })
+        func blur() -> CGFloat {
+            (title.attributedStringValue.attribute(.shadow, at: 0, effectiveRange: nil) as? NSShadow)?.shadowBlurRadius ?? 0
+        }
+        XCTAssertEqual(blur(), 0)
+        setOutline(10)
+        XCTAssertEqual(AppSettings.hudBorderSize, 10)
+        XCTAssertEqual(blur(), 20, "Changing Outline must affect the current title")
+
+        let newMedia = MediaNameParser.parse(filename: "Another.Movie.2025.mkv")
+        hud.setMediaMetadata(newMedia, fallbackTitle: "Another Movie")
+        XCTAssertEqual(title.stringValue, "Another Movie")
+        XCTAssertEqual(blur(), 20, "Outline must apply to newly opened titles")
+
+        setOutline(0)
+        XCTAssertEqual(blur(), 0, "Turning Outline off must remove the halo")
+    }
+
     func testTopInsetAccountsForDeeperTitlebarWithoutShiftingCapsuleRight() {
         let fullscreen = HUDTopBarLayout(width: 424, trafficLightsDepth: nil)
         let tallerTitlebar = HUDTopBarLayout(width: 424, trafficLightsDepth: 38)

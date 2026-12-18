@@ -838,7 +838,7 @@ final class HUDOverlayView: NSView {
 
     @objc private func settingsDidChange() {
         progressBar.trackFillColor = AppSettings.progressNSColor
-        metadataCapsule.updateFonts()
+        metadataCapsule.updateTextAppearance()
         // layout() no longer runs per-pass, so this is what carries a font change
         // to the OSD label.
         volumeLabel?.font = AppSettings.hudFont(

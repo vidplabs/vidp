@@ -123,7 +123,7 @@ final class HUDMetadataCapsule: NSView {
         }
         yearSeparator.setAccessibilityHidden(true)
         episode.textColor = NSColor(srgbRed: 0.87, green: 0.92, blue: 1, alpha: 1)
-        updateFonts()
+        updateTextAppearance()
 
         let content = NSView()
         if #available(macOS 26, *) {
@@ -169,12 +169,13 @@ final class HUDMetadataCapsule: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func updateFonts() {
+    func updateTextAppearance() {
         title.font = AppSettings.hudFont(
             named: AppSettings.hudFontName, size: 13, bold: AppSettings.hudBold, italic: AppSettings.hudItalic)
         for label in [yearSeparator, year, season, episode, episodeTitle] {
             label.font = .systemFont(ofSize: 11, weight: .medium)
         }
+        applyTextOutline()
     }
 
     func setMedia(_ media: ParsedMedia, fallbackTitle: String) {
@@ -184,9 +185,33 @@ final class HUDMetadataCapsule: NSView {
         update(episode, media.episode.map { String(format: "  E%02d  ", $0) })
         update(episodeTitle, media.episodeTitle)
         yearSeparator.isHidden = year.isHidden || title.stringValue.isEmpty
+        applyTextOutline()
         setAccessibilityLabel([title, year, season, episode, episodeTitle]
             .filter { !$0.isHidden }.map { $0.stringValue.trimmingCharacters(in: .whitespaces) }
             .joined(separator: ", "))
+    }
+
+    private func applyTextOutline() {
+        let size = AppSettings.hudBorderSize
+        // Preserve the old OSD text halo without changing the glass surface.
+        for label in [title, yearSeparator, year, season, episode, episodeTitle] {
+            let text = label.stringValue
+            guard !text.isEmpty, let font = label.font, let color = label.textColor else { continue }
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.alignment = label.alignment
+            paragraph.lineBreakMode = label.lineBreakMode
+            var attributes: [NSAttributedString.Key: Any] = [
+                .font: font, .foregroundColor: color, .paragraphStyle: paragraph,
+            ]
+            if size > 0 {
+                let halo = NSShadow()
+                halo.shadowColor = NSColor(white: 0, alpha: color.alphaComponent)
+                halo.shadowBlurRadius = CGFloat(size) * 2
+                halo.shadowOffset = .zero
+                attributes[.shadow] = halo
+            }
+            label.attributedStringValue = NSAttributedString(string: text, attributes: attributes)
+        }
     }
 
     private func update(_ label: NSTextField, _ value: String?) {
