@@ -3,6 +3,7 @@
 
 import AppKit
 import CMPV
+import QuartzCore
 
 // MARK: - HUD Overlay
 
@@ -74,6 +75,70 @@ final class ClickThroughStackView: NSStackView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+enum HUDMetrics {
+    static let inset: CGFloat = 28
+    static let smallGap: CGFloat = 8
+    static let mediumGap: CGFloat = 12
+    static let largeGap: CGFloat = 16
+    static let transportGap: CGFloat = 24
+    static let playDiameter: CGFloat = 80
+    static let skipDiameter: CGFloat = 56
+    static let topScrimHeight: CGFloat = 144
+    static let bottomScrimHeight: CGFloat = 192
+    static let fadeDuration: TimeInterval = 0.22
+    static let tapDuration: TimeInterval = 0.12
+    static let seekDuration: TimeInterval = 0.08
+}
+
+/// Defer a background single click until AppKit's double-click window closes.
+final class HUDVideoClick {
+    private var timer: Timer?
+
+    func schedule(after delay: TimeInterval = NSEvent.doubleClickInterval, action: @escaping () -> Void) {
+        cancel()
+        timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            self?.timer = nil
+            action()
+        }
+    }
+
+    func cancel() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    deinit { cancel() }
+}
+
+final class HUDScrimView: NSView {
+    private let gradient = CAGradientLayer()
+
+    init(top: Bool) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        gradient.colors = [
+            NSColor.black.withAlphaComponent(0.42).cgColor,
+            NSColor.black.withAlphaComponent(0).cgColor,
+        ]
+        gradient.startPoint = CGPoint(x: 0.5, y: top ? 1 : 0)
+        gradient.endPoint = CGPoint(x: 0.5, y: top ? 0 : 1)
+        layer?.addSublayer(gradient)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradient.frame = bounds
+        CATransaction.commit()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 final class HUDOverlayView: NSView {
     private var hideTimer: Timer?
     private var displayTimer: Timer?
@@ -81,11 +146,14 @@ final class HUDOverlayView: NSView {
     private(set) var isPaused: Bool = false
     private(set) var isFileLoaded: Bool = false
     private let hideDelay: TimeInterval = 3.0
-    private let pausedTitleDelay: TimeInterval = 10.0
+    private let topScrim = HUDScrimView(top: true)
+    private let bottomScrim = HUDScrimView(top: false)
+    private(set) var controlsVisible = false
     weak var playerView: PlayerView?
-    private var controlViews: [NSView] = []
-    private var isPausedTitleVisible = false
 
+    private var topLeftControls: NSStackView!
+    private var topRightControls: NSStackView!
+    private var supportControl: NSView!
     private var playGlass: HUDControlSurface!
     private var rewindGlass: HUDControlSurface!
     private var forwardGlass: HUDControlSurface!
@@ -109,15 +177,10 @@ final class HUDOverlayView: NSView {
     private var wasHidden = false
     private var isScrubbing = false
     private var wasPlayingBeforeScrub = false
-    private var titleCardView: NSView!
-    private var titleStack: NSStackView!
     private var titleAccentView: ClickThroughStackView!
-    private var pausedTitleAccentView: ClickThroughStackView!
     private var controlSurfaces: [HUDControlSurface] = []
     private var titleLabel: NSTextField!
     private var metaLabel: NSTextField!
-    private var pausedTitleLabel: NSTextField!
-    private var pausedMetaLabel: NSTextField!
     private var metaHeight: NSLayoutConstraint!
     private var smoothTimer: Timer?
     // mpv_command blocks the main thread; seeking on every mouseMove stalls the
@@ -136,12 +199,8 @@ final class HUDOverlayView: NSView {
     // video's aspect ratio, so width-scaling gave every video a different size.
     static let titlePointSize: CGFloat = 30
     static let metaScale: CGFloat = 2.0 / 3.0
-    private static let pausedTitlePointSize: CGFloat = titlePointSize * 1.5
-    private static let pausedMetaPointSize: CGFloat = titlePointSize * metaScale * 1.5
-    private static let contentInset: CGFloat = 36
     private static let titleAccentWidth: CGFloat = 5
     private static let titleTextInset: CGFloat = 20
-    private static let topControlInset: CGFloat = 36
     private static let topControlDiameter: CGFloat = 40
     var volumeIconWidth: NSLayoutConstraint!
     var volumeIconHeight: NSLayoutConstraint!
@@ -154,19 +213,21 @@ final class HUDOverlayView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         alphaValue = 0
         isHidden = true
+        addSubview(topScrim)
+        addSubview(bottomScrim)
 
         rewindGlass = makeTransportButton(
-            symbol: "gobackward.10", label: "Rewind 10 seconds", pointSize: 28, diameter: 60,
+            symbol: "gobackward.10", label: "Rewind 10 seconds", pointSize: 28, diameter: HUDMetrics.skipDiameter,
             action: #selector(rewindTapped))
         playGlass = makeTransportButton(
-            symbol: "play.fill", label: "Play", pointSize: 42, diameter: 90,
+            symbol: "play.fill", label: "Play", pointSize: 42, diameter: HUDMetrics.playDiameter,
             action: #selector(playTapped))
         forwardGlass = makeTransportButton(
-            symbol: "goforward.10", label: "Forward 10 seconds", pointSize: 28, diameter: 60,
+            symbol: "goforward.10", label: "Forward 10 seconds", pointSize: 28, diameter: HUDMetrics.skipDiameter,
             action: #selector(forwardTapped))
 
         transportStack = NSStackView(views: [rewindGlass.view, playGlass.view, forwardGlass.view])
-        transportStack.spacing = 44
+        transportStack.spacing = HUDMetrics.transportGap
         transportStack.alignment = .centerY
         transportStack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(transportStack)
@@ -187,14 +248,16 @@ final class HUDOverlayView: NSView {
             action: #selector(supportTapped))
         supportGlass.button.toolTip = "Support Vidp — Buy Me a Coffee"
         let topLeftRow = NSStackView(views: [backGlass.view, supportGlass.view])
-        topLeftRow.spacing = 12
+        topLeftControls = topLeftRow
+        supportControl = supportGlass.view
+        topLeftRow.spacing = HUDMetrics.mediumGap
         topLeftRow.alignment = .centerY
         topLeftRow.translatesAutoresizingMaskIntoConstraints = false
         addSubview(topLeftRow)
         NSLayoutConstraint.activate([
-            topLeftRow.topAnchor.constraint(equalTo: topAnchor, constant: Self.topControlInset),
+            topLeftRow.topAnchor.constraint(equalTo: topAnchor, constant: HUDMetrics.inset),
             topLeftRow.leadingAnchor.constraint(
-                equalTo: leadingAnchor, constant: Self.contentInset),
+                equalTo: leadingAnchor, constant: HUDMetrics.inset),
         ])
 
         // Top-right: mute + audio + subtitles + speed + pip
@@ -222,13 +285,14 @@ final class HUDOverlayView: NSView {
         let topRow = NSStackView(views: [
             muteGlass.view, audioGlass.view, subsGlass.view, speedGlass.view, pipGlass.view,
         ])
-        topRow.spacing = 12
+        topRightControls = topRow
+        topRow.spacing = HUDMetrics.mediumGap
         topRow.alignment = .centerY
         topRow.translatesAutoresizingMaskIntoConstraints = false
         addSubview(topRow)
         NSLayoutConstraint.activate([
-            topRow.topAnchor.constraint(equalTo: topAnchor, constant: Self.topControlInset),
-            topRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.contentInset),
+            topRow.topAnchor.constraint(equalTo: topAnchor, constant: HUDMetrics.inset),
+            topRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -HUDMetrics.inset),
         ])
         updateSpeedButton()
 
@@ -238,13 +302,6 @@ final class HUDOverlayView: NSView {
         titleAccentView.layer?.backgroundColor = NSColor(white: 1, alpha: 0.5).cgColor
         titleAccentView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(titleAccentView)
-
-        titleCardView = NSView()
-        titleCardView.translatesAutoresizingMaskIntoConstraints = false
-        titleCardView.wantsLayer = true
-        titleCardView.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.68).cgColor
-        titleCardView.isHidden = true
-        addSubview(titleCardView)
 
         titleLabel = NSTextField(labelWithString: "")
         titleLabel.font = AppSettings.hudFont(
@@ -275,45 +332,6 @@ final class HUDOverlayView: NSView {
         metaLabel.lineBreakMode = .byTruncatingTail
         metaLabel.translatesAutoresizingMaskIntoConstraints = false
         metaLabel.isHidden = true
-
-        pausedTitleLabel = NSTextField(labelWithString: "")
-        pausedTitleLabel.font = AppSettings.hudFont(
-            named: AppSettings.hudFontName,
-            size: Self.pausedTitlePointSize,
-            bold: AppSettings.hudBold, italic: AppSettings.hudItalic)
-        pausedTitleLabel.textColor = .white
-        pausedTitleLabel.lineBreakMode = .byWordWrapping
-        pausedTitleLabel.maximumNumberOfLines = 0
-        pausedTitleLabel.cell?.wraps = true
-        pausedTitleLabel.cell?.isScrollable = false
-        pausedTitleLabel.setContentHuggingPriority(.required, for: .vertical)
-        pausedTitleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
-        pausedTitleLabel.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        pausedTitleLabel.setContentHuggingPriority(.init(1), for: .horizontal)
-        pausedTitleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        pausedMetaLabel = NSTextField(labelWithString: "")
-        pausedMetaLabel.font = AppSettings.hudFont(
-            named: AppSettings.hudFontName,
-            size: Self.pausedMetaPointSize,
-            bold: AppSettings.hudBold, italic: AppSettings.hudItalic)
-        pausedMetaLabel.textColor = metaLabel.textColor
-        pausedMetaLabel.lineBreakMode = .byTruncatingTail
-        pausedMetaLabel.translatesAutoresizingMaskIntoConstraints = false
-        pausedMetaLabel.isHidden = true
-
-        titleStack = NSStackView(views: [pausedMetaLabel, pausedTitleLabel])
-        titleStack.orientation = .vertical
-        titleStack.alignment = .leading
-        titleStack.spacing = 2
-        titleStack.translatesAutoresizingMaskIntoConstraints = false
-        titleCardView.addSubview(titleStack)
-
-        pausedTitleAccentView = ClickThroughStackView()
-        pausedTitleAccentView.wantsLayer = true
-        pausedTitleAccentView.layer?.backgroundColor = NSColor(white: 1, alpha: 0.5).cgColor
-        pausedTitleAccentView.translatesAutoresizingMaskIntoConstraints = false
-        titleCardView.addSubview(pausedTitleAccentView)
 
         addSubview(titleLabel)
         addSubview(metaLabel)
@@ -379,36 +397,21 @@ final class HUDOverlayView: NSView {
             object: NSWorkspace.shared)
 
         NSLayoutConstraint.activate([
-            titleCardView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            titleCardView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            titleCardView.topAnchor.constraint(equalTo: topAnchor),
-            titleCardView.bottomAnchor.constraint(equalTo: bottomAnchor),
-            titleStack.leadingAnchor.constraint(
-                equalTo: barRow.leadingAnchor, constant: Self.titleTextInset),
-            titleStack.trailingAnchor.constraint(equalTo: barRow.trailingAnchor),
-            titleStack.topAnchor.constraint(
-                equalTo: titleCardView.topAnchor, constant: Self.topControlInset),
-            pausedTitleAccentView.leadingAnchor.constraint(equalTo: barRow.leadingAnchor),
-            pausedTitleAccentView.widthAnchor.constraint(equalToConstant: Self.titleAccentWidth),
-            pausedTitleAccentView.topAnchor.constraint(equalTo: titleStack.topAnchor),
-            pausedTitleAccentView.bottomAnchor.constraint(equalTo: titleStack.bottomAnchor),
-            barRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.contentInset),
-            barRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.contentInset),
-            barRow.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Self.contentInset),
+            barRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: HUDMetrics.inset),
+            barRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -HUDMetrics.inset),
+            barRow.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -HUDMetrics.inset),
             bottomRightRow.trailingAnchor.constraint(equalTo: barRow.trailingAnchor),
-            bottomRightRow.bottomAnchor.constraint(equalTo: barRow.topAnchor, constant: -12),
+            bottomRightRow.bottomAnchor.constraint(equalTo: barRow.topAnchor, constant: -HUDMetrics.mediumGap),
             titleAccentView.leadingAnchor.constraint(equalTo: barRow.leadingAnchor),
             titleAccentView.widthAnchor.constraint(equalToConstant: Self.titleAccentWidth),
             titleAccentView.topAnchor.constraint(equalTo: metaLabel.topAnchor),
             titleAccentView.bottomAnchor.constraint(equalTo: titleLabel.bottomAnchor),
             titleLabel.leadingAnchor.constraint(
                 equalTo: barRow.leadingAnchor, constant: Self.titleTextInset),
-            titleLabel.bottomAnchor.constraint(equalTo: barRow.topAnchor, constant: -8),
+            titleLabel.bottomAnchor.constraint(equalTo: barRow.topAnchor, constant: -HUDMetrics.smallGap),
             titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: barRow.trailingAnchor),
             metaLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
             metaLabel.trailingAnchor.constraint(lessThanOrEqualTo: barRow.trailingAnchor),
-            pausedTitleLabel.widthAnchor.constraint(equalTo: titleStack.widthAnchor),
-            pausedMetaLabel.widthAnchor.constraint(equalTo: titleStack.widthAnchor),
             elapsedLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
             remainingLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
         ])
@@ -418,11 +421,6 @@ final class HUDOverlayView: NSView {
         metaLabel.bottomAnchor.constraint(equalTo: titleLabel.topAnchor, constant: -2).isActive =
             true
 
-        controlViews = [
-            transportStack, topLeftRow, topRow, barRow, bottomRightRow,
-            titleAccentView, titleLabel, metaLabel,
-        ]
-        controlViews.forEach { $0.alphaValue = 1 }
         setAccessibilityHidden(true)
 
         addTrackingArea(
@@ -442,9 +440,27 @@ final class HUDOverlayView: NSView {
 
     override func layout() {
         super.layout()
-        let titleWidth = max(0, bounds.width - 2 * Self.contentInset - Self.titleTextInset)
+        // Keep the current top rows usable until HUD-002 moves the controls.
+        // The Support command stays available from the app menu when space is tight.
+        let rightCount = topRightControls.arrangedSubviews.filter { !$0.isHidden }.count
+        let budget = bounds.width - 2 * HUDMetrics.inset
+        let fullWidth = CGFloat(2 + rightCount) * Self.topControlDiameter
+            + CGFloat(rightCount) * HUDMetrics.mediumGap + HUDMetrics.largeGap
+        let showSupport = budget >= fullWidth
+        if supportControl.isHidden == showSupport { supportControl.isHidden = !showSupport }
+        let availableRightSpacing = (budget - CGFloat(1 + rightCount) * Self.topControlDiameter
+            - HUDMetrics.smallGap) / CGFloat(max(1, rightCount - 1))
+        let spacing = showSupport ? HUDMetrics.mediumGap
+            : max(0, min(HUDMetrics.mediumGap, availableRightSpacing))
+        if topRightControls.spacing != spacing { topRightControls.spacing = spacing }
+        let titleWidth = max(0, bounds.width - 2 * HUDMetrics.inset - Self.titleTextInset)
         titleLabel.preferredMaxLayoutWidth = titleWidth
-        pausedTitleLabel.preferredMaxLayoutWidth = titleWidth
+        let topHeight = min(HUDMetrics.topScrimHeight, bounds.height / 2)
+        let bottomHeight = min(HUDMetrics.bottomScrimHeight, bounds.height / 2)
+        topScrim.frame = NSRect(x: bounds.minX, y: bounds.maxY - topHeight,
+                               width: bounds.width, height: topHeight)
+        bottomScrim.frame = NSRect(x: bounds.minX, y: bounds.minY,
+                                  width: bounds.width, height: bottomHeight)
     }
 
     @available(*, unavailable)
@@ -557,15 +573,26 @@ final class HUDOverlayView: NSView {
         return makeControlSurface(button: button, width: diameter, height: diameter)
     }
 
+    private func animateTransportTap(_ surface: HUDControlSurface) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let animation = CAKeyframeAnimation(keyPath: "transform.scale")
+        animation.values = [1.0, 0.95, 1.0]
+        animation.duration = HUDMetrics.tapDuration
+        surface.view.layer?.add(animation, forKey: "hudTransportTap")
+    }
+
     @objc private func rewindTapped() {
+        animateTransportTap(rewindGlass)
         playerView?.seek(seconds: -10)
         resetHideTimer()
     }
     @objc private func playTapped() {
+        animateTransportTap(playGlass)
         playerView?.cyclePause()
         resetHideTimer()
     }
     @objc private func forwardTapped() {
+        animateTransportTap(forwardGlass)
         playerView?.seek(seconds: 10)
         resetHideTimer()
     }
@@ -746,8 +773,6 @@ final class HUDOverlayView: NSView {
         progressBar.trackFillColor = AppSettings.progressNSColor
         applyTitleStyle()
         applyMetaStyle(size: Self.titlePointSize * Self.metaScale)
-        applyPausedTitleStyle()
-        applyPausedMetaStyle()
         // layout() no longer runs per-pass, so this is what carries a font change
         // to the OSD label.
         volumeLabel?.font = AppSettings.hudFont(
@@ -881,8 +906,8 @@ final class HUDOverlayView: NSView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard alphaValue > 0.01 else { return nil }
-        return isPausedTitleVisible ? self : super.hitTest(point)
+        guard controlsVisible else { return nil }
+        return super.hitTest(point)
     }
 
     override func updateTrackingAreas() {
@@ -911,25 +936,25 @@ final class HUDOverlayView: NSView {
         }
     }
 
-    override func mouseDown(with event: NSEvent) {
-        guard isPausedTitleVisible else {
-            super.mouseDown(with: event)
-            return
+    func toggleControlsFromVideoClick() {
+        guard isFileLoaded else { return }
+        if controlsVisible {
+            guard !isSpeedMenuOpen, !NSWorkspace.shared.isVoiceOverEnabled else { return }
+            if let focusedView = window?.firstResponder as? NSView,
+               focusedView.isDescendant(of: self), let playerView {
+                window?.makeFirstResponder(playerView)
+            }
+            hideHUD(explicit: true)
+        } else {
+            revealControls()
         }
-        showHUD()
-        startHideTimer()
     }
 
     private func showHUD() {
-        guard isFileLoaded else { return }
-        if isPausedTitleVisible {
-            isPausedTitleVisible = false
-            setControlsVisible(true)
-        }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
-            self.animator().alphaValue = 1.0
-        }
+        guard isFileLoaded, !controlsVisible else { return }
+        controlsVisible = true
+        setAccessibilityHidden(false)
+        animateVisibility(true)
         setSubPos(8)
         startDisplayTimer()
         let volumeAlpha = volumeStack?.alphaValue ?? volumeLabel?.alphaValue ?? 0
@@ -940,59 +965,24 @@ final class HUDOverlayView: NSView {
         }
     }
 
-    private func hideHUD() {
-        guard !isPaused, !shouldKeepControlsVisible else { return }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
-            self.animator().alphaValue = 0.0
-        }
+    private func hideHUD(explicit: Bool = false) {
+        guard controlsVisible, explicit || (!isPaused && !shouldKeepControlsVisible) else { return }
+        hideTimer?.invalidate()
+        controlsVisible = false
+        setAccessibilityHidden(true)
+        animateVisibility(false)
         setSubPos(100)
-        NSCursor.setHiddenUntilMouseMoves(true)
+        if !explicit { NSCursor.setHiddenUntilMouseMoves(true) }
         stopDisplayTimer()
         volumeCenterY?.isActive = true
         volumeAboveTransport?.isActive = false
     }
 
-    private func showPausedTitleCard() {
-        guard isFileLoaded, isPaused, !isPausedTitleVisible, !shouldKeepControlsVisible else {
-            return
-        }
-        isPausedTitleVisible = true
-        titleCardView.isHidden = false
-        stopDisplayTimer()
-        setSubPos(100)
-        volumeStack?.alphaValue = 0
+    private func animateVisibility(_ visible: Bool) {
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.25
-            controlViews.forEach { $0.animator().alphaValue = 0 }
-            titleCardView.animator().alphaValue = 1
-        } completionHandler: {
-            guard self.isPausedTitleVisible else { return }
-            self.controlViews.forEach { $0.isHidden = true }
-        }
-        volumeCenterY?.isActive = true
-        volumeAboveTransport?.isActive = false
-    }
-
-    private func setControlsVisible(_ visible: Bool) {
-        if visible {
-            controlViews.forEach {
-                $0.isHidden = false
-                $0.alphaValue = 0
-            }
-        }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
-            controlViews.forEach { $0.animator().alphaValue = visible ? 1 : 0 }
-            titleCardView.animator().alphaValue = visible ? 0 : 1
-        } completionHandler: {
-            if !visible {
-                guard self.isPausedTitleVisible else { return }
-                self.controlViews.forEach { $0.isHidden = true }
-            } else {
-                guard !self.isPausedTitleVisible else { return }
-                self.titleCardView.isHidden = true
-            }
+            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                ? 0 : HUDMetrics.fadeDuration
+            animator().alphaValue = visible ? 1 : 0
         }
     }
 
@@ -1041,7 +1031,7 @@ final class HUDOverlayView: NSView {
     }
 
     private func presentVolumeOSD() {
-        let hudVisible = alphaValue > 0.01
+        let hudVisible = controlsVisible
         volumeCenterY?.isActive = !hudVisible
         volumeAboveTransport?.isActive = hudVisible
         needsLayout = true
@@ -1066,9 +1056,8 @@ final class HUDOverlayView: NSView {
 
     private func startHideTimer() {
         hideTimer?.invalidate()
-        guard !isSpeedMenuOpen else { return }
-        let delay = isPaused ? pausedTitleDelay : hideDelay
-        hideTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+        guard controlsVisible, !isPaused, !isSpeedMenuOpen else { return }
+        hideTimer = Timer.scheduledTimer(withTimeInterval: hideDelay, repeats: false) { [weak self] _ in
             guard let self, self.isFileLoaded else { return }
             // Focused or VoiceOver-driven controls stay up; check again later so
             // the HUD still hides once focus returns to the video.
@@ -1076,11 +1065,7 @@ final class HUDOverlayView: NSView {
                 self.startHideTimer()
                 return
             }
-            if self.isPaused {
-                self.showPausedTitleCard()
-            } else {
-                self.hideHUD()
-            }
+            self.hideHUD()
         }
     }
 
@@ -1119,20 +1104,14 @@ final class HUDOverlayView: NSView {
             alphaValue = 0
             return
         }
-        if paused {
-            hideTimer?.invalidate()
-            showHUD()
-            startHideTimer()
-        } else {
-            showHUD()
-            startHideTimer()
-        }
+        showHUD()
+        startHideTimer()
     }
 
     func setFileLoaded(_ loaded: Bool) {
         isFileLoaded = loaded
         isHidden = !loaded
-        setAccessibilityHidden(!loaded)
+        setAccessibilityHidden(!loaded || !controlsVisible)
         progressBar.isEnabled = false
         if loaded {
             updateSpeedButton(playerView?.doubleProperty("speed") ?? 1.0)
@@ -1140,15 +1119,9 @@ final class HUDOverlayView: NSView {
         }
         if !loaded {
             hideTimer?.invalidate()
-            isPausedTitleVisible = false
+            controlsVisible = false
             stopDisplayTimer()
             alphaValue = 0
-            controlViews.forEach {
-                $0.isHidden = false
-                $0.alphaValue = 1
-            }
-            titleCardView.alphaValue = 0
-            titleCardView.isHidden = true
             audioGlass.view.isHidden = true
             subsGlass.view.isHidden = true
             nextGlass.view.isHidden = true
@@ -1161,12 +1134,7 @@ final class HUDOverlayView: NSView {
         metaLabel.isHidden = meta?.isEmpty ?? true
         metaHeight.isActive = metaLabel.isHidden
         applyMetaStyle(size: Self.titlePointSize * Self.metaScale)
-        applyPausedTitleStyle(text: title)
-        pausedMetaLabel.stringValue = meta ?? ""
-        pausedMetaLabel.isHidden = meta?.isEmpty ?? true
-        applyPausedMetaStyle()
         titleLabel.needsLayout = true
-        pausedTitleLabel.needsLayout = true
         needsLayout = true
     }
 
@@ -1176,17 +1144,6 @@ final class HUDOverlayView: NSView {
 
     private func applyMetaStyle(size: CGFloat) {
         applyHaloStyle(to: metaLabel, color: NSColor(white: 1, alpha: 0.5), size: size)
-    }
-
-    private func applyPausedTitleStyle(text: String? = nil) {
-        applyHaloStyle(
-            to: pausedTitleLabel, color: .white, size: Self.pausedTitlePointSize, text: text)
-    }
-
-    private func applyPausedMetaStyle() {
-        applyHaloStyle(
-            to: pausedMetaLabel, color: NSColor(white: 1, alpha: 0.5),
-            size: Self.pausedMetaPointSize)
     }
 
     /// Font first: with an empty label this is the only thing that applies a

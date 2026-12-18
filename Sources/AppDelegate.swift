@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var settingsMonitor: Any?
     private var volumeShortcutMonitor: Any?
     private var fullscreenClickMonitor: Any?
+    private let hudVideoClick = HUDVideoClick()
     private var isPaused = true
     private var currentFilePath: String?
     private var positionTimer: Timer?
@@ -505,20 +506,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     private func installFullscreenClickMonitor() {
         fullscreenClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-            guard let self, let window = self.window, event.window === window, window.isKeyWindow,
-                  window.attachedSheet == nil, NSApp.modalWindow == nil, !self.isPiPActive,
-                  self.homepageView.isPlaybackActive, self.hudOverlay.isFileLoaded,
+            guard let self else { return event }
+            self.hudVideoClick.cancel()
+            guard let window = self.window, event.window === window,
+                  self.canRouteHUDVideoClick(in: window),
                   window.contentLayoutRect.contains(event.locationInWindow),
                   let containerParent = self.playerContainer.superview
             else { return event }
 
-            return Self.routeFullscreenDoubleClick(event, isOnVideo: {
-                let point = containerParent.convert(event.locationInWindow, from: nil)
-                guard let hit = self.playerContainer.hitTest(point) else { return false }
-                if hit === self.playerView { return true }
-                return self.hudOverlay.isVideoBackgroundHit(hit)
-            }, toggle: { window.toggleFullScreen(nil) })
+            let point = containerParent.convert(event.locationInWindow, from: nil)
+            guard let hit = self.playerContainer.hitTest(point),
+                  hit === self.playerView || self.hudOverlay.isVideoBackgroundHit(hit)
+            else { return event }
+
+            if event.clickCount == 1, !self.isSettingsOpen, !self.hudOverlay.isSpeedMenuOpen,
+               event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+                self.hudVideoClick.schedule { [weak self, weak window] in
+                    guard let self, let window, self.canRouteHUDVideoClick(in: window),
+                          !self.isSettingsOpen, !self.hudOverlay.isSpeedMenuOpen else { return }
+                    self.hudOverlay.toggleControlsFromVideoClick()
+                }
+            }
+            return Self.routeFullscreenDoubleClick(event, isOnVideo: { true },
+                                                   toggle: { window.toggleFullScreen(nil) })
         }
+    }
+
+    private func canRouteHUDVideoClick(in window: NSWindow) -> Bool {
+        window.isKeyWindow && window.attachedSheet == nil && NSApp.modalWindow == nil
+            && !isPiPActive
+            && homepageView.isPlaybackActive && hudOverlay.isFileLoaded
     }
 
     static func routeFullscreenDoubleClick(
@@ -959,6 +976,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                 ? (window.contentView?.bounds.size ?? Self.homepageContentSize)
                 : Self.homepageContentSize
         }
+        hudVideoClick.cancel()
         hudOverlay?.setFileLoaded(false)
         currentVideoAspectRatio = nil
         let filename = URL(fileURLWithPath: path).lastPathComponent
@@ -989,6 +1007,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         positionTimer?.invalidate()
         playerView.stop()
         closeSettingsSidebar()
+        hudVideoClick.cancel()
         hudOverlay.setFileLoaded(false)
         currentFilePath = nil
         homepageView.setPlaybackActive(false)
@@ -1110,6 +1129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             NSEvent.removeMonitor(volumeShortcutMonitor)
             self.volumeShortcutMonitor = nil
         }
+        hudVideoClick.cancel()
         if let fullscreenClickMonitor {
             NSEvent.removeMonitor(fullscreenClickMonitor)
             self.fullscreenClickMonitor = nil
@@ -1199,6 +1219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     func playerDidEncounterError(_ message: String) {
         NSLog("vidp playback error: \(message)")
         if isAutomaticPiP { exitPiP() }
+        hudVideoClick.cancel()
         hudOverlay.setFileLoaded(false)
         playerView.showOverlay()
         homepageView.setPlaybackActive(false)
