@@ -12,16 +12,13 @@ import CPIP
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, PlayerDelegate, PIPViewControllerDelegate, NSMenuItemValidation, SPUUpdaterDelegate {
     private static let homepageContentSize = NSSize(width: 1000, height: 650)
-    private static let settingsSidebarWidth: CGFloat = 300
 
     var window: NSWindow!
     private var playerView: PlayerView!
     private var playerContainer: NSVisualEffectView!
     private var homepageView: HomepageView!
     private var hudOverlay: HUDOverlayView!
-    private var settingsSplitItem: NSSplitViewItem!
-    private var isSettingsOpen = false
-    private var settingsMonitor: Any?
+    private var isSettingsOpen: Bool { hudOverlay?.isSettingsPopoverOpen == true }
     private var volumeShortcutMonitor: Any?
     private var fullscreenClickMonitor: Any?
     private let hudVideoClick = HUDVideoClick()
@@ -109,26 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         homepageView = HomepageView(playerContainer: playerContainer)
         let playerController = NSViewController()
         playerController.view = homepageView
-        let settingsSidebar = SettingsSidebarView(
-            frame: NSRect(x: 0, y: 0, width: Self.settingsSidebarWidth, height: 650))
-        let settingsController = NSViewController()
-        settingsController.view = settingsSidebar
-        settingsSidebar.onDone = { [weak self] in self?.closeSettingsSidebar() }
-
-        let splitViewController = NSSplitViewController()
-        splitViewController.splitView = DividerlessSplitView()
-        splitViewController.splitView.isVertical = true
-        splitViewController.splitView.dividerStyle = .thin
-        splitViewController.addSplitViewItem(NSSplitViewItem(viewController: playerController))
-        settingsSplitItem = NSSplitViewItem(viewController: settingsController)
-        settingsSplitItem.minimumThickness = Self.settingsSidebarWidth
-        settingsSplitItem.maximumThickness = Self.settingsSidebarWidth
-        settingsSplitItem.canCollapse = true
-        splitViewController.addSplitViewItem(settingsSplitItem)
-        settingsSplitItem.isCollapsed = true
-        splitViewController.view.wantsLayer = true
-        splitViewController.view.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-        window.contentViewController = splitViewController
+        window.contentViewController = playerController
 
         playerView.translatesAutoresizingMaskIntoConstraints = false
         playerContainer.addSubview(playerView)
@@ -150,7 +128,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         hudOverlay.translatesAutoresizingMaskIntoConstraints = false
         hudOverlay.playerView = playerView
         playerView.onRevealControls = { [weak self] in self?.hudOverlay.revealControls() }
-        hudOverlay.onSettingsToggle = { [weak self] in self?.toggleSettingsSidebar() }
         hudOverlay.onPiPToggle = { [weak self] in self?.togglePiP() }
         hudOverlay.onFullscreenToggle = { [weak self] in
             self?.window.toggleFullScreen(nil)
@@ -443,52 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     @objc private func showSettings() {
-        toggleSettingsSidebar()
-    }
-
-    private func toggleSettingsSidebar() {
-        if isSettingsOpen {
-            closeSettingsSidebar()
-            return
-        }
-        guard hudOverlay?.isFileLoaded == true else { return }
-        isSettingsOpen.toggle()
-        NSAnimationContext.runAnimationGroup { context in
-            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { context.duration = 0 }
-            settingsSplitItem.animator().isCollapsed = !isSettingsOpen
-        } completionHandler: { [weak self] in
-            guard let self, self.isSettingsOpen,
-                  let sidebar = self.settingsSplitItem.viewController.view as? SettingsSidebarView
-            else { return }
-            self.window.makeFirstResponder(sidebar.initialFocusView)
-        }
-        if isSettingsOpen {
-            settingsMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard event.keyCode == 53, self?.isSettingsOpen == true else { return event }
-                self?.closeSettingsSidebar()
-                return nil
-            }
-        } else {
-            removeSettingsMonitor()
-        }
-    }
-
-    private func closeSettingsSidebar() {
-        guard isSettingsOpen else { return }
-        isSettingsOpen = false
-        NSAnimationContext.runAnimationGroup { context in
-            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { context.duration = 0 }
-            settingsSplitItem.animator().isCollapsed = true
-        }
-        hudOverlay.revealControls()
-        window.makeFirstResponder(playerView)
-        removeSettingsMonitor()
-    }
-
-    private func removeSettingsMonitor() {
-        guard let settingsMonitor else { return }
-        NSEvent.removeMonitor(settingsMonitor)
-        self.settingsMonitor = nil
+        hudOverlay.toggleSettingsPopover()
     }
 
     private func installVolumeShortcutMonitor() {
@@ -496,10 +428,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         // high-frequency keys before AppKit repeatedly activates the menu.
         volumeShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, let window = self.window, NSApp.keyWindow === window,
-                  window.attachedSheet == nil, NSApp.modalWindow == nil, !self.isSettingsOpen,
+                  window.attachedSheet == nil, NSApp.modalWindow == nil,
                   self.hudOverlay?.isFileLoaded == true,
                   let playerView = self.playerView
             else { return event }
+            if self.isSettingsOpen {
+                if event.keyCode == 53 {
+                    self.hudOverlay.dismissSettingsPopover()
+                    return nil
+                }
+                return event
+            }
             guard !self.hudOverlay.isPlaybackMenuOpen else { return event }
             return Self.routeVolumeShortcut(event, adjust: playerView.adjustVolume)
         }
@@ -515,6 +454,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                   let containerParent = self.playerContainer.superview
             else { return event }
 
+            if self.isSettingsOpen {
+                self.hudOverlay.dismissSettingsPopoverOnOutsideClick(at: event.locationInWindow)
+                return event
+            }
             let point = containerParent.convert(event.locationInWindow, from: nil)
             guard let hit = self.playerContainer.hitTest(point),
                   hit === self.playerView || self.hudOverlay.isVideoBackgroundHit(hit)
@@ -1008,7 +951,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         saveVolume()
         positionTimer?.invalidate()
         playerView.stop()
-        closeSettingsSidebar()
+        hudOverlay.dismissSettingsPopover(restoreFocus: false)
         hudVideoClick.cancel()
         hudOverlay.setFileLoaded(false)
         currentFilePath = nil
@@ -1075,6 +1018,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     /// already key, recovery needs a Cmd+Tab away and back. A timeout would cover
     /// the rest but can unmask mid-animation — if that trade is worth revisiting,
     /// gate it on an NSWindowDidResize signal instead.
+    func windowDidResignKey(_ notification: Notification) {
+        hudOverlay?.dismissSettingsPopover(restoreFocus: false)
+    }
+
     func windowDidBecomeKey(_ notification: Notification) {
         guard window.alphaValue < 1 else { return }
         window.alphaValue = 1
@@ -1159,23 +1106,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         // In fullscreen mpv letterboxes the new aspect ratio itself; resizing here
         // would shrink the fullscreen window to windowed size, leaving blank space.
         guard !window.styleMask.contains(.fullScreen) else { return }
-        let sidebarWidth = isSettingsOpen
-            ? settingsSplitItem.minimumThickness + splitViewDividerWidth
-            : 0
-        let maxW = max(320, screen.visibleFrame.width * 0.9 - sidebarWidth)
+        let maxW = max(320, screen.visibleFrame.width * 0.9)
         let maxH = screen.visibleFrame.height * 0.9
         var size = CGSize(width: maxW, height: maxW / aspect)
         if size.height > maxH {
             size = CGSize(width: maxH * aspect, height: maxH)
         }
-        window.setContentSize(NSSize(width: size.width + sidebarWidth, height: size.height))
+        window.setContentSize(size)
         window.center()
         // Deferred cold-start open: appear once, directly at video size.
         revealHomepage()
-    }
-
-    private var splitViewDividerWidth: CGFloat {
-        (window.contentViewController?.view as? NSSplitView)?.dividerThickness ?? 1
     }
 
     private func updateNowPlayingInfo() {
@@ -1197,7 +1137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func playerDidChangeSpeed(_ speed: Double) {
-        hudOverlay.updateSpeedButton(speed)
+        hudOverlay.updateSettingsSpeed(speed)
     }
 
     func playerDidUpdatePlaybackState(isPaused: Bool) {
@@ -1335,10 +1275,4 @@ final class PlaybackMenu: NSMenu {
         }
         return super.performKeyEquivalent(with: event)
     }
-}
-
-/// No divider line between the player column and the settings panel; the two
-/// materials already separate them.
-private final class DividerlessSplitView: NSSplitView {
-    override var dividerThickness: CGFloat { 0 }
 }

@@ -26,30 +26,13 @@ struct HUDTopBarLayout {
     init(width: CGFloat, trafficLightsDepth: CGFloat?, includesOverflow: Bool = false) {
         topInset = max(HUDMetrics.inset, (trafficLightsDepth ?? 0) + Self.trafficLightsGap)
         let available = width - 2 * HUDMetrics.inset - HUDMetrics.largeGap
-        let essentials = (includesOverflow ? 3 : 2) * Self.height
-            + (includesOverflow ? 2 : 1) * HUDMetrics.mediumGap
+        let essentials = Self.height + (includesOverflow ? Self.height + HUDMetrics.mediumGap : 0)
         let support = Self.supportWidth + HUDMetrics.mediumGap
         showsSupport = available >= essentials + support + Self.reservedTitleWidth
         capsuleBudget = max(0, available - essentials - (showsSupport ? support : 0))
     }
 
-    static func needsAuxiliaryOverflow(
-        bounds: NSRect, topInset: CGFloat, actionCount: Int, actionGap: CGFloat,
-        transportOffset: CGFloat = 0, dockFrame: NSRect? = nil
-    ) -> Bool {
-        guard actionCount > 0 else { return false }
-        let rowWidth = CGFloat(actionCount) * height + CGFloat(actionCount - 1) * actionGap
-        if rowWidth > bounds.width - 2 * HUDMetrics.inset { return true }
-        let row = NSRect(x: bounds.maxX - HUDMetrics.inset - rowWidth,
-                         y: bounds.maxY - topInset - 2 * height - HUDMetrics.mediumGap,
-                         width: rowWidth, height: height)
-        let transportWidth = HUDMetrics.playDiameter + 2 * HUDMetrics.skipDiameter + 2 * HUDMetrics.transportGap
-        let transport = NSRect(x: bounds.midX - transportWidth / 2,
-                               y: bounds.midY + transportOffset - HUDMetrics.playDiameter / 2,
-                               width: transportWidth, height: HUDMetrics.playDiameter)
-        let paddedRow = row.insetBy(dx: -HUDMetrics.smallGap, dy: -HUDMetrics.smallGap)
-        return paddedRow.intersects(transport) || (dockFrame.map { paddedRow.intersects($0) } ?? false)
-    }
+
 }
 
 final class HUDMetadataBadge: NSTextField {

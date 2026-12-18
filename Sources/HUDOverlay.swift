@@ -9,7 +9,7 @@ import QuartzCore
 
 /// Slider that reports when a scrub gesture begins and ends so the HUD can
 /// pause on hold and resume on release.
-final class ScrubSlider: NSSlider {
+final class ScrubSlider: HUDPointingSlider {
     var onBegin: (() -> Void)?
     var onEnd: (() -> Void)?
     var onFocus: (() -> Void)?
@@ -60,6 +60,15 @@ final class ScrubSlider: NSSlider {
 
 /// Reveal controls before AppKit moves keyboard focus into them.
 class PlayerControlButton: NSButton {
+    override var isEnabled: Bool {
+        didSet { window?.invalidateCursorRects(for: self) }
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addHUDPointingHandCursorRect()
+    }
+
     var onFocus: (() -> Void)?
     var usesHUDVibrancy = false
 
@@ -162,7 +171,6 @@ final class HUDOverlayView: NSView {
     weak var playerView: PlayerView?
 
     private let metadataCapsule = HUDMetadataCapsule()
-    private var auxiliaryControls: NSStackView!
     private var auxiliaryOverflow: HUDControlSurface!
     private var headerTopConstraint: NSLayoutConstraint!
     private var metadataWidthConstraint: NSLayoutConstraint!
@@ -182,13 +190,13 @@ final class HUDOverlayView: NSView {
     private var volumeSlider: HUDVolumeSlider!
     private var audioGlass: HUDControlSurface!
     private var subsGlass: HUDControlSurface!
-    private var speedGlass: HUDControlSurface!
+    private var settingsPopover: HUDSettingsPopover?
+    var isSettingsPopoverOpen: Bool { settingsPopover != nil }
     private(set) var isPlaybackMenuOpen = false
     private var audioOptionsAvailable = false
     private var subtitleOptionsAvailable = false
     private var docksTracksInOverflow = false
     var transportStack: NSStackView!
-    var onSettingsToggle: (() -> Void)?
     var onPiPToggle: (() -> Void)?
     var onFullscreenToggle: (() -> Void)?
     var onBack: (() -> Void)?
@@ -278,23 +286,6 @@ final class HUDOverlayView: NSView {
         supportControl = supportGlass.view
         supportControl.isHidden = true  // The first layout shows it only if room is available.
 
-        let lockGlass = makeTransportButton(
-            symbol: "lock.open", label: "Lock player controls", pointSize: 15,
-            diameter: HUDTopBarLayout.height, action: nil)
-        // HUD-009 wires up locking; don't expose an action that does nothing.
-        lockGlass.button.isEnabled = false
-        // Keep the placement-only control disabled, but render its icon with
-        // the reference's contrast instead of AppKit's dimmed disabled glyph.
-        let lockSymbol = NSImage(systemSymbolName: "lock.open", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 16, weight: .medium)) ?? NSImage()
-        let lockImage = NSImageView(image: lockSymbol)
-        lockImage.contentTintColor = NSColor.white.withAlphaComponent(0.82)
-        lockImage.widthAnchor.constraint(equalToConstant: 18).isActive = true
-        lockImage.heightAnchor.constraint(equalToConstant: 18).isActive = true
-        let lockContent = ClickThroughStackView(views: [lockImage])
-        lockContent.alignment = .centerY
-        lockGlass.button.image = nil
-        centerTopBarContent(lockContent, in: lockGlass.button)
         let closeGlass = makeTransportButton(
             symbol: "xmark", label: "Close player and return to home screen", pointSize: 15,
             diameter: HUDTopBarLayout.height, action: #selector(backTapped))
@@ -304,7 +295,7 @@ final class HUDOverlayView: NSView {
         auxiliaryOverflow.button.setAccessibilityRole(.menuButton)
         auxiliaryOverflow.view.isHidden = true
         let header = NSStackView(views: [
-            auxiliaryOverflow.view, supportGlass.view, lockGlass.view, closeGlass.view,
+            auxiliaryOverflow.view, supportGlass.view, closeGlass.view,
         ])
         header.identifier = NSUserInterfaceItemIdentifier("HUDTopBarActions")
         header.spacing = HUDMetrics.mediumGap
@@ -333,25 +324,6 @@ final class HUDOverlayView: NSView {
                                   action: #selector(subtitleTapped(_:)))
         audioGlass.view.isHidden = true
         subsGlass.view.isHidden = true
-        // Speed remains in its existing row until HUD-006 moves it.
-        speedGlass = makeTransportButton(
-            symbol: "gauge.with.dots.needle.67percent", label: "Playback speed", pointSize: 15,
-            diameter: HUDTopBarLayout.height, action: #selector(speedTapped(_:)))
-        speedGlass.button.setAccessibilityRole(.menuButton)
-        speedGlass.button.setAccessibilityHelp("Opens the playback speed menu.")
-        let topRow = NSStackView(views: [speedGlass.view])
-        auxiliaryControls = topRow
-        topRow.identifier = NSUserInterfaceItemIdentifier("HUDAuxiliaryActions")
-        topRow.spacing = HUDMetrics.mediumGap
-        topRow.alignment = .centerY
-        topRow.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(topRow)
-        NSLayoutConstraint.activate([
-            topRow.topAnchor.constraint(equalTo: header.bottomAnchor, constant: HUDMetrics.mediumGap),
-            topRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -HUDMetrics.inset),
-        ])
-        updateSpeedButton()
-
         // Bottom progress bar
         let timeFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
 
@@ -416,6 +388,8 @@ final class HUDOverlayView: NSView {
         settingsGlass = makeTransportButton(
             symbol: "gearshape", label: "Settings", pointSize: 15, diameter: diameter,
             action: #selector(settingsTapped))
+        settingsGlass.view.identifier = NSUserInterfaceItemIdentifier("HUDDockSettings")
+        settingsGlass.button.setAccessibilityHelp("Opens playback settings.")
         let pipGlass = makeTransportButton(
             symbol: "pip.enter", label: "Toggle Picture in Picture", pointSize: 15,
             diameter: diameter, action: #selector(pipTapped))
@@ -513,10 +487,6 @@ final class HUDOverlayView: NSView {
         } else {
             trafficLightsDepth = nil
         }
-        let count = auxiliaryControls.arrangedSubviews.filter { !$0.isHidden }.count
-        let gap = min(HUDMetrics.mediumGap, max(0, (bounds.width - 2 * HUDMetrics.inset
-            - CGFloat(count) * HUDTopBarLayout.height) / CGFloat(max(1, count - 1))))
-        if auxiliaryControls.spacing != gap { auxiliaryControls.spacing = gap }
         let defaultHeader = HUDTopBarLayout(width: bounds.width, trafficLightsDepth: trafficLightsDepth)
         let dockLayout = HUDBottomDock.Layout(bounds: bounds, topInset: defaultHeader.topInset)
         if dockBottomConstraint.constant != -dockLayout.inset {
@@ -525,16 +495,13 @@ final class HUDOverlayView: NSView {
         if transportCenterConstraint.constant != -dockLayout.transportOffset {
             transportCenterConstraint.constant = -dockLayout.transportOffset
         }
-        let compact = HUDTopBarLayout.needsAuxiliaryOverflow(
-            bounds: bounds, topInset: defaultHeader.topInset, actionCount: count, actionGap: gap,
-            transportOffset: dockLayout.transportOffset, dockFrame: dockLayout.frame)
-        if auxiliaryControls.isHidden != compact { auxiliaryControls.isHidden = compact }
-        let showOverflow = compact || docksTracksInOverflow
+        let showOverflow = docksTracksInOverflow
         if auxiliaryOverflow.view.isHidden == showOverflow { auxiliaryOverflow.view.isHidden = !showOverflow }
         let header = HUDTopBarLayout(
             width: bounds.width, trafficLightsDepth: trafficLightsDepth, includesOverflow: showOverflow)
         if headerTopConstraint.constant != header.topInset { headerTopConstraint.constant = header.topInset }
         if supportControl.isHidden == header.showsSupport { supportControl.isHidden = !header.showsSupport }
+        positionSettingsPopover()
         let capsuleWidth = min(header.capsuleBudget, metadataCapsule.preferredWidth)
         let showCapsule = metadataCapsule.hasTitle && capsuleWidth >= metadataCapsule.minimumReadableWidth
         if metadataCapsule.isHidden == showCapsule { metadataCapsule.isHidden = !showCapsule }
@@ -829,8 +796,7 @@ final class HUDOverlayView: NSView {
         return menu
     }
 
-    func makeAuxiliaryMenu(tracks: [[String: Any]], currentSpeed: Double,
-                           includeTracks: Bool = true, includeSpeed: Bool = true) -> NSMenu {
+    func makeAuxiliaryMenu(tracks: [[String: Any]]) -> NSMenu {
         let menu = NSMenu(title: "More Playback Controls")
         func item(_ label: String, action: Selector? = nil, submenu: NSMenu? = nil) {
             let row = NSMenuItem(title: label, action: action, keyEquivalent: "")
@@ -838,22 +804,19 @@ final class HUDOverlayView: NSView {
             row.submenu = submenu
             menu.addItem(row)
         }
-        if includeTracks, tracks.filter({ ($0["type"] as? String) == "audio" }).count > 1,
+        if tracks.filter({ ($0["type"] as? String) == "audio" }).count > 1,
            let audio = makeTrackMenu(type: "audio", property: "aid", tracks: tracks) {
             item("Audio tracks", submenu: audio)
         }
-        if includeTracks, let subtitles = makeTrackMenu(type: "sub", property: "sid", tracks: tracks) {
+        if let subtitles = makeTrackMenu(type: "sub", property: "sid", tracks: tracks) {
             item("Subtitles", submenu: subtitles)
         }
-        if includeSpeed { item("Playback speed", submenu: makeSpeedMenu(currentSpeed: currentSpeed)) }
         return menu
     }
 
     @objc private func auxiliaryOverflowTapped(_ sender: NSButton) {
         guard let playerView, isFileLoaded, !isPlaybackMenuOpen else { return }
-        let menu = makeAuxiliaryMenu(tracks: playerView.trackList(),
-                                     currentSpeed: playerView.doubleProperty("speed") ?? 1.0,
-                                     includeTracks: docksTracksInOverflow, includeSpeed: auxiliaryControls.isHidden)
+        let menu = makeAuxiliaryMenu(tracks: playerView.trackList())
         showPlaybackMenu(menu, button: sender)
     }
 
@@ -871,14 +834,6 @@ final class HUDOverlayView: NSView {
     @objc private func muteTapped() {
         playerView?.toggleMute()
         resetHideTimer()
-    }
-
-    static let playbackSpeeds = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
-
-    @objc private func speedTapped(_ sender: NSButton) {
-        guard let playerView, isFileLoaded, !isPlaybackMenuOpen else { return }
-        let speed = playerView.doubleProperty("speed") ?? 1.0
-        showPlaybackMenu(makeSpeedMenu(currentSpeed: speed), button: sender)
     }
 
     private func showPlaybackMenu(_ menu: NSMenu, button: NSView, aboveTrailingEdge: Bool = false) {
@@ -900,43 +855,6 @@ final class HUDOverlayView: NSView {
         } else {
             showMenuBelowButton(menu, button: button)
         }
-    }
-
-    func makeSpeedMenu(currentSpeed: Double) -> NSMenu {
-        let menu = NSMenu(title: "Playback Speed")
-        for speed in Self.playbackSpeeds {
-            let formatted = formatSpeed(speed)
-            let item = NSMenuItem(
-                title: speed == 1 ? "\(formatted) (Normal)" : formatted,
-                action: #selector(speedMenuItemTapped(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = speed
-            item.state = abs(currentSpeed - speed) < 0.0001 ? .on : .off
-            menu.addItem(item)
-        }
-        return menu
-    }
-
-    @objc private func speedMenuItemTapped(_ sender: NSMenuItem) {
-        guard isFileLoaded, let speed = sender.representedObject as? Double else { return }
-        playerView?.setSpeed(speed)
-    }
-
-    func updateSpeedButton(_ speed: Double = 1.0) {
-        let formatted = formatSpeed(speed)
-        speedGlass.button.toolTip = "Speed: \(formatted)"
-        speedGlass.button.setAccessibilityValue(formatted)
-    }
-
-    private func formatSpeed(_ value: Double) -> String {
-        let rounded = round(value * 100) / 100
-        var text = String(format: "%.2f", rounded)
-        if text.hasSuffix(".00") {
-            text = String(text.dropLast(3))
-        } else if text.hasSuffix("0") {
-            text = String(text.dropLast())
-        }
-        return "\(text)x"
     }
 
     func updateDockVolume(_ volume: Int, muted: Bool) {
@@ -1040,20 +958,55 @@ final class HUDOverlayView: NSView {
         updateControlAccessibility()
     }
 
-    @objc private func settingsTapped() {
-        onSettingsToggle?()
+    @objc private func settingsTapped() { toggleSettingsPopover() }
+
+    func toggleSettingsPopover() {
+        if isSettingsPopoverOpen {
+            dismissSettingsPopover()
+            return
+        }
+        guard isFileLoaded, !isPlaybackMenuOpen else { return }
+        revealControls()
+        layoutSubtreeIfNeeded()
+        let popover = HUDSettingsPopover()
+        popover.onAutoPiPChange = { AppSettings.setAutoPictureInPicture($0) }
+        popover.onSpeedChange = { [weak self] value in self?.playerView?.setSpeed(value) }
+        popover.updateAutoPiP(AppSettings.autoPictureInPicture)
+        popover.updateSpeed(playerView?.doubleProperty("speed") ?? 1.0)
+        settingsPopover = popover
+        addSubview(popover, positioned: .above, relativeTo: nil)
+        positionSettingsPopover()
+        window?.makeFirstResponder(popover)
+        hideTimer?.invalidate()
     }
 
+    func dismissSettingsPopover(restoreFocus: Bool = true) {
+        guard let popover = settingsPopover else { return }
+        settingsPopover = nil
+        popover.removeFromSuperview()
+        if restoreFocus { window?.makeFirstResponder(settingsGlass.button) }
+        resetHideTimer()
+    }
+
+    func dismissSettingsPopoverOnOutsideClick(at windowPoint: NSPoint) {
+        guard let popover = settingsPopover else { return }
+        let point = convert(windowPoint, from: nil)
+        let anchor = settingsGlass.view.convert(settingsGlass.view.bounds, to: self)
+        if !popover.frame.contains(point), !anchor.contains(point) {
+            dismissSettingsPopover(restoreFocus: false)
+        }
+    }
+
+    private func positionSettingsPopover() {
+        guard let popover = settingsPopover else { return }
+        let anchor = settingsGlass.view.convert(settingsGlass.view.bounds, to: self)
+        popover.frame = HUDSettingsPopover.frame(above: anchor, in: bounds)
+    }
+
+    func updateSettingsSpeed(_ speed: Double) { settingsPopover?.updateSpeed(speed) }
+
     @objc private func settingsDidChange() {
-        progressBar.trackFillColor = AppSettings.progressNSColor
-        metadataCapsule.updateTextAppearance()
-        // layout() no longer runs per-pass, so this is what carries a font change
-        // to the OSD label.
-        volumeLabel?.font = AppSettings.hudFont(
-            named: AppSettings.hudFontName,
-            size: Self.titlePointSize * Self.osdScale,
-            bold: AppSettings.hudBold, italic: AppSettings.hudItalic)
-        needsLayout = true
+        settingsPopover?.updateAutoPiP(AppSettings.autoPictureInPicture)
     }
 
     @objc private func trackMenuItemTapped(_ sender: NSMenuItem) {
@@ -1217,7 +1170,7 @@ final class HUDOverlayView: NSView {
         if shouldShow {
             revealControls()
         } else if controlsVisible {
-            guard !isPlaybackMenuOpen, !NSWorkspace.shared.isVoiceOverEnabled else { return }
+            guard !isPlaybackMenuOpen, !isSettingsPopoverOpen, !NSWorkspace.shared.isVoiceOverEnabled else { return }
             if let focusedView = window?.firstResponder as? NSView,
                focusedView.isDescendant(of: self), let playerView {
                 window?.makeFirstResponder(playerView)
@@ -1332,7 +1285,7 @@ final class HUDOverlayView: NSView {
 
     private func startHideTimer() {
         hideTimer?.invalidate()
-        guard controlsVisible, !isPaused, !isPlaybackMenuOpen else { return }
+        guard controlsVisible, !isPaused, !isPlaybackMenuOpen, !isSettingsPopoverOpen else { return }
         hideTimer = Timer.scheduledTimer(withTimeInterval: hideDelay, repeats: false) { [weak self] _ in
             guard let self, self.isFileLoaded else { return }
             // Focused or VoiceOver-driven controls stay up; check again later so
@@ -1346,7 +1299,7 @@ final class HUDOverlayView: NSView {
     }
 
     private var shouldKeepControlsVisible: Bool {
-        if isPlaybackMenuOpen || NSWorkspace.shared.isVoiceOverEnabled { return true }
+        if isPlaybackMenuOpen || isSettingsPopoverOpen || NSWorkspace.shared.isVoiceOverEnabled { return true }
         guard let focusedView = window?.firstResponder as? NSView else { return false }
         return focusedView.isDescendant(of: self)
     }
@@ -1395,10 +1348,11 @@ final class HUDOverlayView: NSView {
         elapsedLabel.stringValue = HUDTimeButton.timestamp(0)
         endTimeButton.update(position: 0, duration: 0)
         if loaded {
-            updateSpeedButton(playerView?.doubleProperty("speed") ?? 1.0)
+            updateSettingsSpeed(playerView?.doubleProperty("speed") ?? 1.0)
             if NSWorkspace.shared.isVoiceOverEnabled { revealControls() }
         }
         if !loaded {
+            dismissSettingsPopover(restoreFocus: false)
             hideTimer?.invalidate()
             controlsVisible = false
             stopDisplayTimer()

@@ -153,7 +153,7 @@ final class HUDBufferedSliderCell: NSSliderCell {
 }
 
 
-final class HUDVolumeSlider: NSSlider {
+final class HUDVolumeSlider: HUDPointingSlider {
     var onFocus: (() -> Void)?
     private var muted = false
     private var savedLevel = 100

@@ -7,6 +7,38 @@ import XCTest
 
 final class AccessibilityTests: XCTestCase {
     @MainActor
+    func testHUDHandCursorOnlyCoversEnabledVisibleControls() {
+        let frame = NSRect(x: 0, y: 0, width: 36, height: 24)
+        let controls: [NSControl] = [
+            PlayerControlButton(frame: frame), ScrubSlider(frame: frame),
+            HUDVolumeSlider(frame: frame), HUDPointingSwitch(frame: frame),
+            HUDPointingSegments(frame: frame),
+        ]
+        let parent = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
+        for control in controls {
+            parent.addSubview(control)
+            XCTAssertNotNil(control.hudPointingHandRect)
+            control.isEnabled = false
+            XCTAssertNil(control.hudPointingHandRect)
+            control.isEnabled = true
+            control.isHidden = true
+            XCTAssertNil(control.hudPointingHandRect)
+        }
+    }
+
+    @MainActor
+    func testHUDSlidersInstallOneCursorTrackingAreaEach() {
+        let frame = NSRect(x: 0, y: 0, width: 100, height: 24)
+        for slider in [ScrubSlider(frame: frame), HUDVolumeSlider(frame: frame)] as [HUDPointingSlider] {
+            slider.updateTrackingAreas()
+            slider.updateTrackingAreas()
+            let areas = slider.trackingAreas.filter { $0.owner === slider && $0.options.contains(.cursorUpdate) }
+            XCTAssertTrue(areas.contains { $0.options.contains([.activeInKeyWindow, .inVisibleRect]) })
+            XCTAssertEqual(areas.filter { $0.options.contains([.activeInKeyWindow, .inVisibleRect]) }.count, 1)
+        }
+    }
+
+    @MainActor
     func testSettingsKeepUnmodifiedKeysOutOfPlaybackMenu() {
         _ = NSApplication.shared
         let validator = PlaybackShortcutValidator()
@@ -110,7 +142,9 @@ final class AccessibilityTests: XCTestCase {
         _ = NSApplication.shared
         let hud = HUDOverlayView(frame: NSRect(x: 0, y: 0, width: 1000, height: 600))
         let buttons = descendants(of: hud).compactMap { $0 as? NSButton }
-        XCTAssertEqual(buttons.count, 16)
+        XCTAssertEqual(buttons.count, 14)
+        XCTAssertFalse(buttons.contains { $0.accessibilityLabel() == "Lock player controls" })
+        XCTAssertFalse(buttons.contains { $0.accessibilityLabel() == "Playback speed" })
         XCTAssertTrue(buttons.allSatisfy { !($0.accessibilityLabel() ?? "").isEmpty })
         XCTAssertTrue(buttons.allSatisfy { $0.focusRingType != .none })
         let play = buttons.first { $0.accessibilityLabel() == "Play" }
@@ -151,28 +185,25 @@ final class AccessibilityTests: XCTestCase {
     }
 
     @MainActor
-    func testPlaybackSpeedMenuAndControlReflectCurrentSpeed() {
+    func testPlaybackSpeedSelectionUsesNativeSegments() throws {
         _ = NSApplication.shared
-        let hud = HUDOverlayView(frame: .zero)
-        let button = descendants(of: hud).compactMap { $0 as? NSButton }
-            .first { $0.accessibilityLabel() == "Playback speed" }
+        let popover = HUDSettingsPopover()
+        let control = try XCTUnwrap(descendants(of: popover).compactMap { $0 as? NSSegmentedControl }.first)
+        XCTAssertEqual(control.accessibilityLabel(), "Playback speed")
+        XCTAssertEqual((0..<control.segmentCount).compactMap { control.label(forSegment: $0) },
+                       ["0.5×", "1×", "1.25×", "1.5×", "2×"])
+        popover.updateSpeed(1.75)
+        XCTAssertEqual(control.selectedSegment, -1)
+        popover.updateSpeed(0.75)
+        XCTAssertEqual(control.selectedSegment, -1)
+        popover.updateSpeed(1.25)
+        XCTAssertEqual(control.selectedSegment, 2)
 
-        XCTAssertNotNil(button?.image)
-        XCTAssertEqual(button?.accessibilityRole(), .menuButton)
-        XCTAssertEqual(button?.toolTip, "Speed: 1x")
-        hud.updateSpeedButton(1.75)
-        XCTAssertEqual(button?.toolTip, "Speed: 1.75x")
-        XCTAssertEqual(button?.accessibilityValue() as? String, "1.75x")
-
-        let menu = hud.makeSpeedMenu(currentSpeed: 1.75)
-        XCTAssertEqual(menu.items.map(\.title),
-                       ["0.5x", "0.75x", "1x (Normal)", "1.25x", "1.5x", "1.75x", "2x"])
-        XCTAssertEqual(menu.items.compactMap { $0.representedObject as? Double },
-                       [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0])
-        XCTAssertEqual(menu.items.filter { $0.state == .on }.map(\.title), ["1.75x"])
-        XCTAssertEqual(hud.makeSpeedMenu(currentSpeed: 1).items.filter { $0.state == .on }.map(\.title),
-                       ["1x (Normal)"])
-        XCTAssertFalse(hud.makeSpeedMenu(currentSpeed: 1.1).items.contains { $0.state == .on })
+        var selected: Double?
+        popover.onSpeedChange = { selected = $0 }
+        control.selectedSegment = 4
+        XCTAssertTrue(control.sendAction(control.action, to: control.target))
+        XCTAssertEqual(selected, 2.0)
     }
 
     @MainActor
@@ -208,17 +239,20 @@ final class AccessibilityTests: XCTestCase {
     }
 
     @MainActor
-    func testSettingsFieldsHaveDistinctNames() {
+    func testSettingsAutoPiPUsesNativeAccessibleSwitch() throws {
         _ = NSApplication.shared
-        let settings = SettingsSidebarView(frame: .zero)
-        let controls = descendants(of: settings).filter {
-            $0 is NSPopUpButton || $0 is NSColorWell || $0 is NSStepper
-                || ($0 as? NSTextField)?.isEditable == true
-        }
-        let names = controls.compactMap { $0.accessibilityLabel() }
-        XCTAssertFalse(controls.isEmpty)
-        XCTAssertEqual(names.count, controls.count)
-        XCTAssertEqual(Set(names).count, names.count)
+        let popover = HUDSettingsPopover()
+        let toggle = try XCTUnwrap(descendants(of: popover).compactMap { $0 as? NSSwitch }.first)
+        XCTAssertEqual(toggle.accessibilityLabel(), "Auto Picture in Picture")
+        XCTAssertTrue(popover.acceptsFirstResponder)
+        XCTAssertTrue(popover.nextKeyView === toggle)
+        popover.updateAutoPiP(true)
+        XCTAssertEqual(toggle.state, .on)
+        var enabled: Bool?
+        popover.onAutoPiPChange = { enabled = $0 }
+        toggle.state = .off
+        XCTAssertTrue(toggle.sendAction(toggle.action, to: toggle.target))
+        XCTAssertEqual(enabled, false)
     }
 }
 
