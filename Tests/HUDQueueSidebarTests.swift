@@ -1,0 +1,118 @@
+// SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import AppKit
+import XCTest
+@testable import Vidp
+
+final class HUDQueueSidebarTests: XCTestCase {
+    @MainActor
+    func testDockQueueShowsCurrentItemAndRoutesUpcomingSelectionAndClose() throws {
+        _ = NSApplication.shared
+        let bounds = NSRect(x:0,y:0,width:800,height:560)
+        let hud = HUDOverlayView(frame: bounds)
+        let first = "/fake/Video 1.mp4"
+        let second = "/fake/Video 2.mp4"
+        let snapshot = HUDQueueSnapshot(paths: [first, second], currentPath: first)
+        hud.queueSnapshot = { snapshot }
+        var selected: String?
+        hud.onQueueSelection = { selected = $0 }
+        hud.setFileLoaded(true)
+        defer { hud.setFileLoaded(false) }
+        hud.revealControls()
+        hud.layoutSubtreeIfNeeded()
+        func children(_ view: NSView) -> [NSView] {
+            view.subviews.flatMap { [$0] + children($0) }
+        }
+        let dock = try XCTUnwrap(children(hud).first { $0.identifier?.rawValue == "HUDDockLeft" })
+        let queue = try XCTUnwrap(children(dock).compactMap { $0 as? NSButton }
+            .first { $0.accessibilityLabel() == "Playlist" })
+        XCTAssertFalse(queue.isHiddenOrHasHiddenAncestor)
+        XCTAssertEqual(queue.toolTip, "Playlist")
+        queue.performClick(nil)
+        let sidebar = try XCTUnwrap(hud.subviews.compactMap { $0 as? HUDQueueSidebar }.first)
+        XCTAssertEqual(sidebar.accessibilityLabel(), "Playlist")
+        XCTAssertTrue(children(sidebar).contains { $0.accessibilityLabel() == "2 items in playlist" })
+        let panelDock = try XCTUnwrap(hud.subviews.compactMap { $0 as? HUDBottomDock }.first)
+        XCTAssertGreaterThan(sidebar.frame.minY - panelDock.frame.maxY, 16)
+        let coffee = try XCTUnwrap(children(hud).compactMap { $0 as? NSButton }
+            .first { $0.accessibilityLabel() == "Support on Buy Me a Coffee" })
+        let rowBottom = coffee.convert(coffee.bounds, to: hud).minY
+        XCTAssertEqual(rowBottom - sidebar.frame.maxY, 16, accuracy: 0.1)
+        XCTAssertLessThan(sidebar.frame.height, 170)
+        XCTAssertGreaterThan(sidebar.frame.height, 116)
+        sidebar.layoutSubtreeIfNeeded()
+        let scroll = try XCTUnwrap(children(sidebar).compactMap { $0 as? NSScrollView }.first)
+        XCTAssertGreaterThanOrEqual(scroll.contentView.bounds.height, 92)
+        XCTAssertEqual(scroll.documentView?.frame.height, 92)
+        let buttons = children(sidebar).compactMap { $0 as? NSButton }
+        let current = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "Video 1" })
+        XCTAssertEqual(current.accessibilityValue() as? String, "Playing now")
+        XCTAssertFalse(current.isEnabled)
+        let next = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "Video 2" })
+        XCTAssertFalse(current.isBordered)
+        XCTAssertFalse(next.isBordered)
+        XCTAssertNotEqual(current.layer?.backgroundColor, next.layer?.backgroundColor)
+        XCTAssertEqual(next.frame.width, scroll.contentView.bounds.width, accuracy: 0.1)
+        next.performClick(nil)
+        XCTAssertEqual(selected, second)
+        let close = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "Close playlist" })
+        close.performClick(nil)
+        XCTAssertFalse(hud.isQueueOpen)
+        XCTAssertNil(sidebar.superview)
+    }
+
+    @MainActor
+    func testLongQueueUsesAvailableHeightAndScrolls() throws {
+        _ = NSApplication.shared
+        let sidebar = HUDQueueSidebar()
+        let files = (1...20).map { "/fake/Video \($0).mp4" }
+        let available = try XCTUnwrap(HUDQueueSidebar.frame(
+            in: NSRect(x: 0, y: 0, width: 800, height: 560), headerBottom: 496, dockTop: 100))
+        sidebar.update(HUDQueueSnapshot(paths: files, currentPath: files[0]), currentDuration: nil)
+        sidebar.frame = sidebar.fittedFrame(in: available)
+        sidebar.layoutSubtreeIfNeeded()
+        func children(_ view: NSView) -> [NSView] {
+            view.subviews.flatMap { [$0] + children($0) }
+        }
+        let scroll = try XCTUnwrap(children(sidebar).compactMap { $0 as? NSScrollView }.first)
+        let document = try XCTUnwrap(scroll.documentView)
+        XCTAssertEqual(sidebar.frame, available)
+        XCTAssertGreaterThan(document.frame.height, scroll.contentView.bounds.height)
+    }
+
+    @MainActor
+    func testCompletedRowUsesOnlyATrailingIconAndStillAnnouncesDone() throws {
+        _ = NSApplication.shared
+        let sidebar = HUDQueueSidebar()
+        let files = (1...3).map { "/fake/Video \($0).mp4" }
+        sidebar.update(HUDQueueSnapshot(paths: files, currentPath: files[1], completed: [files[0]]),
+                       currentDuration: nil)
+        sidebar.frame = sidebar.fittedFrame(in: NSRect(x: 0, y: 0, width: 320, height: 420))
+        sidebar.layoutSubtreeIfNeeded()
+        func children(_ view: NSView) -> [NSView] {
+            view.subviews.flatMap { [$0] + children($0) }
+        }
+        let indicators = children(sidebar).filter { $0.identifier?.rawValue == "HUDQueueDoneIndicator" }
+        XCTAssertEqual(indicators.count, 1)
+        let icon = try XCTUnwrap(indicators.first as? NSImageView)
+        XCTAssertNotNil(icon.image)
+        let row = try XCTUnwrap(icon.superview as? NSButton)
+        XCTAssertEqual(row.accessibilityLabel(), "Video 1")
+        XCTAssertEqual(row.accessibilityValue() as? String, "Done")
+        XCTAssertEqual(icon.alignmentRect(forFrame: icon.frame).maxX, row.bounds.maxX - 10, accuracy: 0.1)
+        XCTAssertFalse(children(row).compactMap { $0 as? NSTextField }.contains { $0.stringValue == "Done" })
+        XCTAssertNil(icon.hitTest(.zero))
+    }
+
+    func testQueueDoesNotOverlapHUDInShortWindows() {
+        XCTAssertNil(HUDQueueSidebar.frame(in: NSRect(x:0,y:0,width:800,height:190), headerBottom: 125, dockTop: 80))
+        let shifted = HUDQueueSidebar.frame(in: NSRect(x:0,y:0,width:800,height:560),
+                                             headerBottom: 470, dockTop: 96)
+        XCTAssertEqual(shifted?.minY, 112)
+        XCTAssertEqual(shifted?.maxY, 454)
+        XCTAssertEqual(HUDQueueSidebar.durationLabel(3723), "1:02:03")
+        XCTAssertEqual(HUDQueueSidebar.durationLabel(83), "1:23")
+        XCTAssertNil(HUDQueueSidebar.durationLabel(.infinity))
+    }
+}

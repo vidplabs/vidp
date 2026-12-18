@@ -183,6 +183,13 @@ final class HUDOverlayView: NSView {
     private var forwardGlass: HUDControlSurface!
     private var settingsGlass: HUDControlSurface!
     private var nextGlass: HUDControlSurface!
+    private var queueGlass: HUDControlSurface!
+    private var queueSidebar: HUDQueueSidebar?
+    private var queueSidebarFrame: NSRect?
+    private weak var queuePreviousFocus: NSView?
+    var isQueueOpen: Bool { queueSidebar != nil }
+    var queueSnapshot: (() -> HUDQueueSnapshot?)?
+    var onQueueSelection: ((String) -> Void)?
     private var muteGlass: HUDControlSurface!
     // These SF Symbol names are counterintuitive: the first draws outward arrows.
     private static let fullscreenEnterSymbol = "arrow.down.left.and.arrow.up.right"
@@ -386,6 +393,11 @@ final class HUDOverlayView: NSView {
         nextGlass.button.image = nil
         centerTopBarContent(nextContent, in: nextGlass.button)
         nextGlass.view.isHidden = true
+        queueGlass = makeTransportButton(symbol: "list.bullet", label: "Playlist",
+                                         pointSize: 15, diameter: diameter, action: #selector(queueTapped))
+        queueGlass.button.toolTip = "Playlist"
+        queueGlass.view.identifier = NSUserInterfaceItemIdentifier("HUDDockQueue")
+        queueGlass.view.isHidden = true
 
         settingsGlass = makeTransportButton(
             symbol: "gearshape", label: "Settings", pointSize: 15, diameter: diameter,
@@ -408,7 +420,7 @@ final class HUDOverlayView: NSView {
             row.translatesAutoresizingMaskIntoConstraints = false
             return row
         }
-        let left = group([muteGlass.view, nextGlass.view], name: "HUDDockLeft")
+        let left = group([muteGlass.view, nextGlass.view, queueGlass.view], name: "HUDDockLeft")
         let right = group([audioGlass.view, subsGlass.view, settingsGlass.view, pipGlass.view, fullscreenGlass.view], name: "HUDDockRight")
         let bottomRightRow = NSView()
         bottomRightRow.addSubview(left)
@@ -465,21 +477,6 @@ final class HUDOverlayView: NSView {
 
     override func layout() {
         super.layout()
-        let nextWidth = nextGlass.view.isHidden ? 0 : nextGlass.widthConstraint.constant
-        let trackWidth = (audioOptionsAvailable ? audioGlass.widthConstraint.constant + HUDMetrics.smallGap : 0)
-            + (subtitleOptionsAvailable ? subsGlass.widthConstraint.constant + HUDMetrics.smallGap : 0)
-        let volumeBudget = HUDBottomDock.availableVolumeWidth(
-            windowWidth: bounds.width, nextWidth: nextWidth, trackWidth: trackWidth)
-        docksTracksInOverflow = trackWidth > 0 && volumeBudget < HUDBottomDock.minimumVolumeWidth
-        let hideAudio = !audioOptionsAvailable || docksTracksInOverflow
-        let hideSubtitles = !subtitleOptionsAvailable || docksTracksInOverflow
-        if audioGlass.view.isHidden != hideAudio { audioGlass.view.isHidden = hideAudio }
-        if subsGlass.view.isHidden != hideSubtitles { subsGlass.view.isHidden = hideSubtitles }
-        let volumeWidth = HUDBottomDock.volumeCapsuleWidth(
-            windowWidth: bounds.width, nextWidth: nextWidth, trackWidth: docksTracksInOverflow ? 0 : trackWidth)
-        if muteGlass.widthConstraint.constant != volumeWidth {
-            muteGlass.widthConstraint.constant = volumeWidth
-        }
         let trafficLightsDepth: CGFloat?
         if let window, !window.styleMask.contains(.fullScreen) {
             trafficLightsDepth = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
@@ -491,6 +488,38 @@ final class HUDOverlayView: NSView {
         }
         let defaultHeader = HUDTopBarLayout(width: bounds.width, trafficLightsDepth: trafficLightsDepth)
         let dockLayout = HUDBottomDock.Layout(bounds: bounds, topInset: defaultHeader.topInset)
+        let headerBottom = bounds.maxY - defaultHeader.topInset - HUDTopBarLayout.height
+        let sidebarFrame = HUDQueueSidebar.frame(in: bounds, headerBottom: headerBottom,
+                                                 dockTop: dockLayout.frame.maxY)
+        queueSidebarFrame = sidebarFrame
+        let nextWidth = nextGlass.view.isHidden ? 0 : nextGlass.widthConstraint.constant
+        let withQueue = nextWidth + queueGlass.widthConstraint.constant + (nextWidth > 0 ? HUDMetrics.smallGap : 0)
+        let canShowQueue = isFileLoaded && sidebarFrame != nil
+            && HUDBottomDock.availableVolumeWidth(windowWidth: bounds.width, nextWidth: withQueue, trackWidth: 0)
+                >= HUDBottomDock.minimumVolumeWidth
+        if queueGlass.view.isHidden == canShowQueue { queueGlass.view.isHidden = !canShowQueue }
+        let leftControlsWidth = canShowQueue ? withQueue : nextWidth
+        if let queueSidebar {
+            if canShowQueue, let sidebarFrame {
+                queueSidebar.frame = queueSidebar.fittedFrame(in: sidebarFrame)
+            } else {
+                dismissQueueSidebar()
+            }
+        }
+        let trackWidth = (audioOptionsAvailable ? audioGlass.widthConstraint.constant + HUDMetrics.smallGap : 0)
+            + (subtitleOptionsAvailable ? subsGlass.widthConstraint.constant + HUDMetrics.smallGap : 0)
+        let volumeBudget = HUDBottomDock.availableVolumeWidth(
+            windowWidth: bounds.width, nextWidth: leftControlsWidth, trackWidth: trackWidth)
+        docksTracksInOverflow = trackWidth > 0 && volumeBudget < HUDBottomDock.minimumVolumeWidth
+        let hideAudio = !audioOptionsAvailable || docksTracksInOverflow
+        let hideSubtitles = !subtitleOptionsAvailable || docksTracksInOverflow
+        if audioGlass.view.isHidden != hideAudio { audioGlass.view.isHidden = hideAudio }
+        if subsGlass.view.isHidden != hideSubtitles { subsGlass.view.isHidden = hideSubtitles }
+        let volumeWidth = HUDBottomDock.volumeCapsuleWidth(
+            windowWidth: bounds.width, nextWidth: leftControlsWidth, trackWidth: docksTracksInOverflow ? 0 : trackWidth)
+        if muteGlass.widthConstraint.constant != volumeWidth {
+            muteGlass.widthConstraint.constant = volumeWidth
+        }
         if dockBottomConstraint.constant != -dockLayout.inset {
             dockBottomConstraint.constant = -dockLayout.inset
         }
@@ -960,6 +989,48 @@ final class HUDOverlayView: NSView {
         updateControlAccessibility()
     }
 
+    @objc private func queueTapped() { toggleQueueSidebar() }
+
+    func toggleQueueSidebar() {
+        if isQueueOpen { dismissQueueSidebar(); return }
+        guard isFileLoaded, !isPlaybackMenuOpen, let snapshot = queueSnapshot?() else { return }
+        layoutSubtreeIfNeeded()
+        guard !queueGlass.view.isHidden, let frame = queueSidebarFrame else { return }
+        dismissSettingsPopover()
+        queuePreviousFocus = window?.firstResponder as? NSView
+        revealControls()
+        let sidebar = HUDQueueSidebar()
+        sidebar.frame = frame
+        sidebar.onClose = { [weak self] in self?.dismissQueueSidebar() }
+        sidebar.onSelect = { [weak self] path in self?.onQueueSelection?(path) }
+        queueSidebar = sidebar
+        addSubview(sidebar, positioned: .above, relativeTo: nil)
+        sidebar.update(snapshot, currentDuration: playerView?.doubleProperty("duration"))
+        sidebar.frame = sidebar.fittedFrame(in: frame)
+        window?.makeFirstResponder(sidebar)
+        queueGlass.button.setAccessibilityValue("Open")
+        hideTimer?.invalidate()
+    }
+
+    func dismissQueueSidebar(restoreFocus: Bool = true) {
+        guard let sidebar = queueSidebar else { return }
+        let previousFocus = queuePreviousFocus
+        queuePreviousFocus = nil
+        queueSidebar = nil
+        sidebar.removeFromSuperview()
+        queueGlass.button.setAccessibilityValue("Closed")
+        if restoreFocus, let window {
+            if let previousFocus, previousFocus.window === window,
+               !previousFocus.isHiddenOrHasHiddenAncestor,
+               window.makeFirstResponder(previousFocus) {
+                // Preserve keyboard navigation when opened from the dock.
+            } else {
+                window.makeFirstResponder(playerView)
+            }
+        }
+        resetHideTimer()
+    }
+
     @objc private func settingsTapped() { toggleSettingsPopover() }
 
     func toggleSettingsPopover() {
@@ -968,6 +1039,7 @@ final class HUDOverlayView: NSView {
             return
         }
         guard isFileLoaded, !isPlaybackMenuOpen else { return }
+        dismissQueueSidebar()
         settingsPreviousFocus = window?.firstResponder as? NSView
         revealControls()
         layoutSubtreeIfNeeded()
@@ -1136,6 +1208,7 @@ final class HUDOverlayView: NSView {
         var view: NSView? = hit
         while let current = view {
             if current === self { return true }
+            if current === queueSidebar { return false }
             if current is NSControl && !(current is NSTextField) { return false }
             if controlSurfaces.contains(where: { $0.view === current }) { return false }
             view = current.superview
@@ -1185,7 +1258,7 @@ final class HUDOverlayView: NSView {
         if shouldShow {
             revealControls()
         } else if controlsVisible {
-            guard !isPlaybackMenuOpen, !isSettingsPopoverOpen, !NSWorkspace.shared.isVoiceOverEnabled else { return }
+            guard !isPlaybackMenuOpen, !isSettingsPopoverOpen, !isQueueOpen, !NSWorkspace.shared.isVoiceOverEnabled else { return }
             if let focusedView = window?.firstResponder as? NSView,
                focusedView.isDescendant(of: self), let playerView {
                 window?.makeFirstResponder(playerView)
@@ -1300,7 +1373,7 @@ final class HUDOverlayView: NSView {
 
     private func startHideTimer() {
         hideTimer?.invalidate()
-        guard controlsVisible, !isPaused, !isPlaybackMenuOpen, !isSettingsPopoverOpen else { return }
+        guard controlsVisible, !isPaused, !isPlaybackMenuOpen, !isSettingsPopoverOpen, !isQueueOpen else { return }
         hideTimer = Timer.scheduledTimer(withTimeInterval: hideDelay, repeats: false) { [weak self] _ in
             guard let self, self.isFileLoaded else { return }
             // Focused or VoiceOver-driven controls stay up; check again later so
@@ -1314,7 +1387,7 @@ final class HUDOverlayView: NSView {
     }
 
     private var shouldKeepControlsVisible: Bool {
-        if isPlaybackMenuOpen || isSettingsPopoverOpen || NSWorkspace.shared.isVoiceOverEnabled { return true }
+        if isPlaybackMenuOpen || isSettingsPopoverOpen || isQueueOpen || NSWorkspace.shared.isVoiceOverEnabled { return true }
         guard let focusedView = window?.firstResponder as? NSView else { return false }
         return focusedView.isDescendant(of: self)
     }
@@ -1366,7 +1439,10 @@ final class HUDOverlayView: NSView {
             updateSettingsSpeed(playerView?.doubleProperty("speed") ?? 1.0)
             if NSWorkspace.shared.isVoiceOverEnabled { revealControls() }
         }
+        needsLayout = true
         if !loaded {
+            dismissQueueSidebar(restoreFocus: false)
+            queueGlass.view.isHidden = true
             dismissSettingsPopover(restoreFocus: false)
             hideTimer?.invalidate()
             controlsVisible = false

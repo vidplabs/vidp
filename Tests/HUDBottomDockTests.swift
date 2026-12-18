@@ -163,7 +163,7 @@ final class HUDBottomDockTests: XCTestCase {
         XCTAssertEqual(mute.accessibilityLabel(), "Unmute")
         hud.updateDockVolume(63, muted: false)
         XCTAssertEqual(slider.doubleValue, 63)
-        let next = try XCTUnwrap(left.arrangedSubviews.last)
+        let next = try XCTUnwrap(left.arrangedSubviews.dropFirst().first)
         XCTAssertTrue(next.isHidden)
         XCTAssertTrue(descendants(next).compactMap { $0 as? NSTextField }.contains { $0.stringValue == "Next" })
         let buttons = right.arrangedSubviews.filter { !$0.isHidden }.compactMap { surface in
