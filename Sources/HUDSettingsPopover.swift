@@ -6,7 +6,8 @@ import AppKit
 /// In-window, anchored above the gear. AppKit draws the glass and controls.
 final class HUDSettingsPopover: NSView {
     static let width: CGFloat = 320
-    static let height: CGFloat = 105
+    static let playbackHeight: CGFloat = 105
+    static let height = playbackHeight + HUDSubtitleSettingsView.visibleHeight
     static let gap: CGFloat = 12
     static let radius: CGFloat = 16
     static let padding: CGFloat = 12
@@ -15,6 +16,7 @@ final class HUDSettingsPopover: NSView {
 
     private let autoPiPSwitch = HUDPointingSwitch()
     private let speedControl = HUDPointingSegments(frame: .zero)
+    private let subtitleSettings = HUDSubtitleSettingsView()
     private let surface: NSView
     var onAutoPiPChange: ((Bool) -> Void)?
     var onSpeedChange: ((Double) -> Void)?
@@ -59,6 +61,7 @@ final class HUDSettingsPopover: NSView {
             content.bottomAnchor.constraint(equalTo: surface.bottomAnchor),
         ])
 
+        autoPiPSwitch.controlSize = .small
         autoPiPSwitch.target = self
         autoPiPSwitch.action = #selector(autoPiPChanged)
         autoPiPSwitch.setAccessibilityLabel("Auto Picture in Picture")
@@ -69,19 +72,20 @@ final class HUDSettingsPopover: NSView {
         pipRow.alignment = .centerY
         pipRow.spacing = Self.spacing
 
-        let speedLabels = ["0.5×", "1×", "1.25×", "1.5×", "2×"]
+        let speedLabels = ["0.5x", "1x", "1.25x", "1.5x", "2x"]
         speedControl.segmentCount = speedLabels.count
         speedControl.trackingMode = .selectOne
         speedControl.segmentDistribution = .fillEqually
         for (index, label) in speedLabels.enumerated() {
             speedControl.setLabel(label, forSegment: index)
         }
+        speedControl.controlSize = .small
         speedControl.target = self
         speedControl.action = #selector(speedChanged)
         speedControl.setAccessibilityLabel("Playback speed")
         let speedLabel = NSTextField(labelWithString: "Playback speed")
         speedLabel.setAccessibilityHidden(true)
-        let stack = NSStackView(views: [pipRow, speedLabel, speedControl])
+        let stack = NSStackView(views: [pipRow, speedLabel, speedControl, subtitleSettings])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = Self.spacing
@@ -94,10 +98,15 @@ final class HUDSettingsPopover: NSView {
             stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -Self.padding),
             pipRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             speedControl.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            subtitleSettings.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            subtitleSettings.heightAnchor.constraint(equalToConstant: HUDSubtitleSettingsView.visibleHeight - Self.spacing),
         ])
         nextKeyView = autoPiPSwitch
         autoPiPSwitch.nextKeyView = speedControl
-        speedControl.nextKeyView = autoPiPSwitch
+        let controls = [autoPiPSwitch, speedControl, subtitleSettings.resetButton] as [NSView] + subtitleSettings.keyboardControls
+        for (control, next) in zip(controls, controls.dropFirst() + [autoPiPSwitch]) {
+            control.nextKeyView = next
+        }
     }
 
     @available(*, unavailable)
@@ -110,7 +119,10 @@ final class HUDSettingsPopover: NSView {
         return NSRect(x: x, y: anchor.maxY + gap, width: panelWidth, height: height)
     }
 
-    func updateAutoPiP(_ enabled: Bool) { autoPiPSwitch.state = enabled ? .on : .off }
+    func updateAutoPiP(_ enabled: Bool) {
+        autoPiPSwitch.state = enabled ? .on : .off
+        subtitleSettings.refresh()
+    }
 
     func updateSpeed(_ speed: Double) {
         speedControl.selectedSegment = Self.speeds.firstIndex { abs($0 - speed) < 0.0001 } ?? -1

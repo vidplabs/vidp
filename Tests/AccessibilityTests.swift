@@ -239,7 +239,7 @@ final class AccessibilityTests: XCTestCase {
         let control = try XCTUnwrap(descendants(of: popover).compactMap { $0 as? NSSegmentedControl }.first)
         XCTAssertEqual(control.accessibilityLabel(), "Playback speed")
         XCTAssertEqual((0..<control.segmentCount).compactMap { control.label(forSegment: $0) },
-                       ["0.5×", "1×", "1.25×", "1.5×", "2×"])
+                       ["0.5x", "1x", "1.25x", "1.5x", "2x"])
         popover.updateSpeed(1.75)
         XCTAssertEqual(control.selectedSegment, -1)
         popover.updateSpeed(0.75)

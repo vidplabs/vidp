@@ -1,0 +1,75 @@
+// SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import AppKit
+import XCTest
+@testable import Vidp
+
+final class HUDSubtitlePresetsTests: XCTestCase {
+    @MainActor
+    func testNativePresetControlsHaveExpectedOptionsAndLabels() {
+        _ = NSApplication.shared
+        let view = HUDSubtitleSettingsView()
+        let controls = view.keyboardControls
+        XCTAssertTrue(view.resetButton.isBordered)
+        XCTAssertEqual(view.resetButton.bezelStyle, .roundRect)
+        XCTAssertEqual(view.resetButton.focusRingType, .exterior)
+        XCTAssertEqual(controls.count, 9)
+        XCTAssertEqual(controls.compactMap { $0.accessibilityLabel() },
+                       ["Font", "Colour", "Size", "Italic", "Bold",
+                        "Border colour", "Border width", "Shadow", "Shadow width"])
+        let segments = controls.compactMap { $0 as? NSSegmentedControl }
+        let actual = segments.map { segment in
+            (0..<segment.segmentCount).compactMap { segment.label(forSegment: $0) }
+        }
+        XCTAssertEqual(actual, [["Sans", "Display", "Mono"], ["White", "Yellow", "Blue", "Coral"],
+                                ["S", "M", "L", "XL"], ["Black", "Slate", "None"],
+                                ["0 px", "1 px", "2 px", "3 px"], ["None", "Soft", "Drop"],
+                                ["1 px", "2 px", "4 px"]])
+    }
+
+    @MainActor
+    func testKeyboardCycleIncludesSubtitlePresetsAndReturnsToAutoPiP() throws {
+        _ = NSApplication.shared
+        let panel = HUDSettingsPopover()
+        var view = try XCTUnwrap(panel.nextKeyView)
+        var labels: [String] = []
+        for _ in 0..<12 {
+            labels.append(view.accessibilityLabel() ?? "")
+            XCTAssertEqual((view as? NSControl)?.controlSize, .small)
+            view = try XCTUnwrap(view.nextKeyView)
+        }
+        XCTAssertEqual(labels, ["Auto Picture in Picture", "Playback speed", "Reset Subtitle Appearance", "Font", "Colour", "Size",
+                                "Italic", "Bold", "Border colour", "Border width", "Shadow", "Shadow width"])
+        XCTAssertTrue(view === panel.nextKeyView)
+    }
+
+    func testResetOnlyRestoresSubtitleAppearanceDefaults() throws {
+        let suite = "HUDSubtitlePresetsTests.\(UUID())"
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { settings.removePersistentDomain(forName: suite) }
+        AppSettings.registerDefaults(in: settings)
+        XCTAssertTrue(AppSettings.subtitleAppearanceIsDefault(in: settings))
+        settings.set("Menlo", forKey: "subFontName")
+        settings.set(46.0, forKey: "subFontSize")
+        settings.set("Soft", forKey: "subShadowStyle")
+        settings.set(4.0, forKey: "subShadowOffset")
+        settings.set(false, forKey: "autoPictureInPicture")
+        XCTAssertFalse(AppSettings.subtitleAppearanceIsDefault(in: settings))
+        AppSettings.resetSubtitleAppearance(in: settings)
+        XCTAssertTrue(AppSettings.subtitleAppearanceIsDefault(in: settings))
+        XCTAssertEqual(settings.double(forKey: "subFontSize"), 30)
+        XCTAssertNil(settings.string(forKey: "subShadowStyle"))
+        XCTAssertFalse(settings.bool(forKey: "autoPictureInPicture"))
+    }
+
+    func testSubtitleShadowOptionsKeepWidthAndHaveDistinctOpacity() {
+        typealias Shadow = HUDSubtitlePresets.Shadow
+        XCTAssertEqual(Shadow.none.effectiveOffset(4), 0)
+        XCTAssertEqual(Shadow.soft.effectiveOffset(4), 4)
+        XCTAssertEqual(Shadow.drop.effectiveOffset(4), 4)
+        XCTAssertEqual(AppSettings.color(fromMPV: Shadow.none.mpvColor)?.alphaComponent, 0)
+        XCTAssertNotEqual(Shadow.soft.mpvColor, Shadow.drop.mpvColor)
+        XCTAssertEqual(HUDSubtitlePresets.colorIndex("1/1/1/1", in: HUDSubtitlePresets.colors), 0)
+    }
+}
