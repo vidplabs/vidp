@@ -81,15 +81,37 @@ class HUDPointingButton: PlayerControlButton {
 }
 
 final class HUDPointingSwitch: NSSwitch {
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addHUDPointingHandCursorRect()
+    private let hover = HUDControlHover()
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        hover.install(on: self)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if !hover.update(event, for: self) { super.cursorUpdate(with: event) }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        _ = hover.update(event, for: self)
     }
 }
 
 final class HUDPointingSegments: NSSegmentedControl {
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addHUDPointingHandCursorRect()
+    private let hover = HUDControlHover()
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        hover.install(on: self)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if !hover.update(event, for: self) { super.cursorUpdate(with: event) }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        _ = hover.update(event, for: self)
     }
 }

@@ -22,24 +22,43 @@ enum AppSettings {
         static let subBorderColor = "subBorderColor"
         static let subBorderSize = "subBorderSize"
         static let subShadowOffset = "subShadowOffset"
+        static let subShadowStyle = "subShadowStyle"
     }
 
     // MARK: - Defaults
     // Registration domain: the typed accessors below need no fallback logic, and
     // registered values are volatile so they never reach disk. Called once from
     // main.swift, before anything reads a setting.
-    static func registerDefaults() {
-        d.register(defaults: [
-            K.autoPictureInPicture: true,
-            K.subFontName: "",
-            K.subBold: true,
-            K.subItalic: true,
-            K.subFontSize: 30.0,
-            K.subColor: "1.0/1.0/1.0/1.0",
-            K.subBorderColor: "0.0/0.0/0.0/1.0",
-            K.subBorderSize: 3.0,
-            K.subShadowOffset: 0.0,
-        ])
+    private static let subtitleDefaults: [String: Any] = [
+        K.subFontName: "",
+        K.subBold: true,
+        K.subItalic: true,
+        K.subFontSize: 30.0,
+        K.subColor: "1.0/1.0/1.0/1.0",
+        K.subBorderColor: "0.0/0.0/0.0/1.0",
+        K.subBorderSize: 3.0,
+        K.subShadowOffset: 0.0,
+    ]
+
+    static func registerDefaults(in defaults: UserDefaults = .standard) {
+        var values = subtitleDefaults
+        values[K.autoPictureInPicture] = true
+        defaults.register(defaults: values)
+    }
+
+    static func subtitleAppearanceIsDefault(in defaults: UserDefaults = .standard) -> Bool {
+        for (key, defaultValue) in subtitleDefaults {
+            guard let saved = defaults.object(forKey: key) else { continue }
+            if key == K.subFontName, saved as? String == HUDSubtitlePresets.fonts[0] { continue }
+            if !(saved as? NSObject ?? NSObject()).isEqual(defaultValue) { return false }
+        }
+        return defaults.string(forKey: K.subShadowStyle).map { $0 == HUDSubtitlePresets.Shadow.none.rawValue } ?? true
+    }
+
+    static func resetSubtitleAppearance(in defaults: UserDefaults = .standard) {
+        for key in subtitleDefaults.keys { defaults.removeObject(forKey: key) }
+        defaults.removeObject(forKey: K.subShadowStyle)
+        if defaults === d { notify() }
     }
 
     // MARK: - Read
@@ -59,6 +78,18 @@ enum AppSettings {
     static var subBorderColor: String { d.string(forKey: K.subBorderColor) ?? "" }
     static var subBorderSize: Double { d.double(forKey: K.subBorderSize) }
     static var subShadowOffset: Double { d.double(forKey: K.subShadowOffset) }
+    static var subShadowStyle: HUDSubtitlePresets.Shadow { shadowStyle(in: d) }
+
+    static func shadowStyle(in defaults: UserDefaults) -> HUDSubtitlePresets.Shadow {
+        if let raw = defaults.string(forKey: K.subShadowStyle),
+           let style = HUDSubtitlePresets.Shadow(rawValue: raw) { return style }
+        return defaults.double(forKey: K.subShadowOffset) > 0 ? .drop : .none
+    }
+
+    static func allowsSubtitleBorderWidth(in defaults: UserDefaults = .standard) -> Bool {
+        let color = defaults.string(forKey: K.subBorderColor) ?? ""
+        return (Self.color(fromMPV: color)?.alphaComponent ?? 1) > 0 && defaults.double(forKey: K.subBorderSize) > 0
+    }
     static var subOverrideASS: Bool { true }
 
     // MARK: - Write
@@ -68,9 +99,28 @@ enum AppSettings {
     static func setSubItalic(_ v: Bool) { d.set(v, forKey: K.subItalic); notify() }
     static func setSubFontSize(_ v: Double) { d.set(v, forKey: K.subFontSize); notify() }
     static func setSubColor(_ v: String) { d.set(v, forKey: K.subColor); notify() }
-    static func setSubBorderColor(_ v: String) { d.set(v, forKey: K.subBorderColor); notify() }
-    static func setSubBorderSize(_ v: Double) { d.set(v, forKey: K.subBorderSize); notify() }
-    static func setSubShadowOffset(_ v: Double) { d.set(v, forKey: K.subShadowOffset); notify() }
+    static func setSubBorderColor(_ v: String, in defaults: UserDefaults = .standard) {
+        defaults.set(v, forKey: K.subBorderColor)
+        if (color(fromMPV: v)?.alphaComponent ?? 1) > 0, defaults.double(forKey: K.subBorderSize) <= 0 {
+            defaults.set(HUDSubtitlePresets.borderWidths[0], forKey: K.subBorderSize)
+        }
+        if defaults === d { notify() }
+    }
+    static func setSubBorderSize(_ v: Double, in defaults: UserDefaults = .standard) {
+        guard allowsSubtitleBorderWidth(in: defaults) else { return }
+        defaults.set(v, forKey: K.subBorderSize)
+        if defaults === d { notify() }
+    }
+    static func setSubShadowOffset(_ v: Double, in defaults: UserDefaults = .standard) {
+        guard shadowStyle(in: defaults) != .none else { return }
+        defaults.set(v, forKey: K.subShadowOffset)
+        if defaults === d { notify() }
+    }
+    static func setSubShadowStyle(_ v: HUDSubtitlePresets.Shadow) {
+        d.set(v.rawValue, forKey: K.subShadowStyle)
+        if v != .none, subShadowOffset <= 0 { d.set(1.0, forKey: K.subShadowOffset) }
+        notify()
+    }
 
     // MARK: - Font helpers
     /// Parses mpv's "r/g/b/a" notation (alpha optional); nil when unparseable —
@@ -115,7 +165,8 @@ enum AppSettings {
             ("sub-color", subColor),
             ("sub-border-color", subBorderColor),
             ("sub-border-size", String(Int(subBorderSize))),
-            ("sub-shadow-offset", String(Int(subShadowOffset))),
+            ("sub-shadow-color", subShadowStyle.mpvColor),
+            ("sub-shadow-offset", String(Int(subShadowStyle.effectiveOffset(subShadowOffset)))),
             ("sub-ass-override", subOverrideASS ? "force" : "no"),
         ]
     }
