@@ -72,6 +72,7 @@ final class HUDSettingsPopover: NSView {
         let speedLabels = ["0.5×", "1×", "1.25×", "1.5×", "2×"]
         speedControl.segmentCount = speedLabels.count
         speedControl.trackingMode = .selectOne
+        speedControl.segmentDistribution = .fillEqually
         for (index, label) in speedLabels.enumerated() {
             speedControl.setLabel(label, forSegment: index)
         }
