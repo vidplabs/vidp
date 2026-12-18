@@ -290,12 +290,15 @@ final class PlayerView: NSView {
     }
 
     func adjustVolume(delta: Int) {
+        setVolumeLevel(Int(intProperty("volume") ?? 100) + delta)
+    }
+
+    func setVolumeLevel(_ level: Int) {
         if boolProperty("mute") == true {
             try? playbackEngine.setMuted(false)
             delegate?.playerDidToggleMute(false)
         }
-        let current = Int(intProperty("volume") ?? 100)
-        let new = min(100, max(0, current + delta))
+        let new = min(100, max(0, level))
         try? playbackEngine.setVolume(Double(new))
         delegate?.playerDidAdjustVolume(new)
     }

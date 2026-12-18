@@ -8,8 +8,16 @@ final class HUDBottomDock: NSView {
     static let padding: CGFloat = 16
     static let rowGap: CGFloat = 12
     static let scrubberHeight: CGFloat = 24
-    static let controlHeight: CGFloat = 40
+    static let controlHeight: CGFloat = 36
     static let height = 2 * padding + rowGap + scrubberHeight + controlHeight
+
+    static func volumeCapsuleWidth(windowWidth: CGFloat, nextWidth: CGFloat) -> CGFloat {
+        let innerWidth = windowWidth - 2 * (HUDMetrics.inset + padding)
+        let rightWidth = 3 * controlHeight + 2 * HUDMetrics.smallGap
+        let nextSpace = nextWidth > 0 ? nextWidth + HUDMetrics.smallGap : 0
+        let available = innerWidth - rightWidth - nextSpace - HUDMetrics.smallGap
+        return max(78, min(150, available))
+    }
 
     struct Layout {
         let inset: CGFloat
@@ -71,7 +79,7 @@ final class HUDBottomDock: NSView {
             scrubberRow.heightAnchor.constraint(equalToConstant: Self.scrubberHeight),
             controlRow.heightAnchor.constraint(equalToConstant: Self.controlHeight),
             controlRow.topAnchor.constraint(equalTo: scrubberRow.bottomAnchor, constant: Self.rowGap),
-            controlRow.leadingAnchor.constraint(greaterThanOrEqualTo: content.leadingAnchor, constant: Self.padding),
+            controlRow.leadingAnchor.constraint(equalTo: scrubberRow.leadingAnchor),
             controlRow.trailingAnchor.constraint(equalTo: scrubberRow.trailingAnchor),
             controlRow.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.padding),
         ])
@@ -174,5 +182,28 @@ final class HUDBufferedSliderCell: NSSliderCell {
         NSColor.white.withAlphaComponent(0.42).setFill()
         NSBezierPath(rect: NSRect(x: min(startX, endX), y: rect.minY,
                                  width: abs(endX - startX), height: rect.height)).fill()
+    }
+}
+
+
+final class HUDVolumeSlider: NSSlider {
+    var onFocus: (() -> Void)?
+    private var muted = false
+    private var savedLevel = 100
+
+    func update(level: Int, muted: Bool) {
+        savedLevel = min(100, max(0, level))
+        self.muted = muted
+        doubleValue = muted ? 0 : Double(savedLevel)
+        toolTip = muted ? "Muted" : "Volume: \(savedLevel)%"
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        onFocus?()
+        return super.becomeFirstResponder()
+    }
+
+    override func accessibilityValueDescription() -> String? {
+        muted ? "Muted. \(savedLevel) percent when unmuted." : "\(Int(doubleValue)) percent"
     }
 }
