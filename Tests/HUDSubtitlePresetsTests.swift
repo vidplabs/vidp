@@ -37,6 +37,13 @@ final class HUDSubtitlePresetsTests: XCTestCase {
         for _ in 0..<12 {
             labels.append(view.accessibilityLabel() ?? "")
             XCTAssertEqual((view as? NSControl)?.controlSize, .small)
+            let control = try XCTUnwrap(view as? NSControl)
+            control.updateTrackingAreas()
+            control.updateTrackingAreas()
+            let options: NSTrackingArea.Options = [.cursorUpdate, .mouseMoved, .activeInKeyWindow, .inVisibleRect]
+            XCTAssertEqual(control.trackingAreas.filter {
+                $0.owner === control && $0.options.contains(options)
+            }.count, 1, "Missing shared cursor tracking for \(control.accessibilityLabel() ?? "")")
             view = try XCTUnwrap(view.nextKeyView)
         }
         XCTAssertEqual(labels, ["Auto Picture in Picture", "Playback speed", "Reset Subtitle Appearance", "Font", "Colour", "Size",
