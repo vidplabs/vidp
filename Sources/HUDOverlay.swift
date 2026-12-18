@@ -66,9 +66,10 @@ class PlayerControlButton: NSButton {
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        addHUDPointingHandCursorRect()
+        if usesHUDCursorRect { addHUDPointingHandCursorRect() }
     }
 
+    var usesHUDCursorRect: Bool { true }
     var onFocus: (() -> Void)?
     var usesHUDVibrancy = false
 
@@ -674,7 +675,7 @@ final class HUDOverlayView: NSView {
     }
 
     private func makeVolumeCapsule(height: CGFloat) -> HUDControlSurface {
-        let button = PlayerControlButton(frame: .zero)
+        let button = HUDPointingButton(frame: .zero)
         button.target = self
         button.action = #selector(muteTapped)
         button.onFocus = { [weak self] in self?.revealControls() }

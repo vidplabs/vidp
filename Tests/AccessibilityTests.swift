@@ -27,14 +27,15 @@ final class AccessibilityTests: XCTestCase {
     }
 
     @MainActor
-    func testHUDSlidersInstallOneCursorTrackingAreaEach() {
+    func testHUDSlidersMuteAndTimestampRefreshTheCursorOnMouseMovement() {
         let frame = NSRect(x: 0, y: 0, width: 100, height: 24)
-        for slider in [ScrubSlider(frame: frame), HUDVolumeSlider(frame: frame)] as [HUDPointingSlider] {
-            slider.updateTrackingAreas()
-            slider.updateTrackingAreas()
-            let areas = slider.trackingAreas.filter { $0.owner === slider && $0.options.contains(.cursorUpdate) }
-            XCTAssertTrue(areas.contains { $0.options.contains([.activeInKeyWindow, .inVisibleRect]) })
-            XCTAssertEqual(areas.filter { $0.options.contains([.activeInKeyWindow, .inVisibleRect]) }.count, 1)
+        for control in [ScrubSlider(frame: frame), HUDVolumeSlider(frame: frame), HUDPointingButton(frame: frame), HUDTimeButton()] as [NSControl] {
+            control.updateTrackingAreas()
+            control.updateTrackingAreas()
+            let areas = control.trackingAreas.filter {
+                $0.owner === control && $0.options.contains([.cursorUpdate, .mouseMoved, .activeInKeyWindow, .inVisibleRect])
+            }
+            XCTAssertEqual(areas.count, 1)
         }
     }
 

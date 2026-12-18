@@ -71,7 +71,7 @@ final class HUDBottomDock: NSView {
 
 }
 
-final class HUDTimeButton: PlayerControlButton {
+final class HUDTimeButton: HUDPointingButton {
     private static let remainingKey = "hudShowsRemainingTime"
     private let defaults: UserDefaults
     private var position: Double = 0
