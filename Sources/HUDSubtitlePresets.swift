@@ -5,7 +5,7 @@ import AppKit
 
 enum HUDSubtitlePresets {
     static let fonts = ["Helvetica Neue", "Georgia", "Menlo"]
-    static let colors = ["1.0/1.0/1.0/1.0", "1.0/0.86/0.26/1.0", "0.55/0.75/1.0/1.0", "1.0/0.54/0.46/1.0"]
+    static let colors = ["1.0/1.0/1.0/1.0", "0.965/0.867/0.604/1.0", "0.55/0.75/1.0/1.0", "1.0/0.54/0.46/1.0"]
     static let sizes: [Double] = [24, 30, 38, 46]
     static let borderColors = ["0.0/0.0/0.0/1.0", "0.2/0.25/0.33/1.0", "0.0/0.0/0.0/0.0"]
     static let borderWidths: [Double] = [1, 2, 3]
