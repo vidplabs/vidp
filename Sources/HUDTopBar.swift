@@ -6,7 +6,7 @@ import AppKit
 struct HUDTopBarLayout {
     static let height: CGFloat = 36
     static let trafficLightsGap: CGFloat = 4
-    static let supportPadding: CGFloat = 12
+    static let supportPadding = HUDMetrics.capsulePadding
     static let supportIconSize: CGFloat = 18
     static let supportGap: CGFloat = 6
     static let supportTitle = "Buy me a coffee"
@@ -76,7 +76,7 @@ final class HUDMetadataBadge: NSTextField {
 
 /// Display only: metadata never consumes a click intended for the video.
 final class HUDMetadataCapsule: NSView {
-    static let horizontalPadding: CGFloat = 12
+    static let horizontalPadding = HUDMetrics.capsulePadding
     private let title = NSTextField(labelWithString: "")
     private let yearSeparator = NSTextField(labelWithString: "·")
     private let year = NSTextField(labelWithString: "")

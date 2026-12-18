@@ -1031,6 +1031,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
+        hudOverlay.updateFullscreenControl(isFullscreen: true)
         hudOverlay.needsLayout = true
         resumeTrackingFullscreenSpace()
     }
@@ -1048,6 +1049,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
+        hudOverlay.updateFullscreenControl(isFullscreen: false)
         hudOverlay.needsLayout = true
         // Un-hide regardless of why we exited (alpha is 1 in normal paths).
         window.alphaValue = 1
@@ -1285,7 +1287,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         guard let path = currentFilePath else { return }
         hudOverlay.setFileLoaded(true)
         hudOverlay.refreshTrackButtons()
-        hudOverlay.updateMuteIcon(muted: playerView.boolProperty("mute") ?? false)
+        hudOverlay.updateDockVolume(Int(playerView.doubleProperty("volume") ?? 100),
+                                    muted: playerView.boolProperty("mute") ?? false)
         restorePosition(for: path)
         updateNowPlayingInfo()
         // Fallback when no size event arrives (audio-only); delayed so it can't
@@ -1299,7 +1302,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func playerDidAdjustVolume(_ volume: Int) {
-        hudOverlay.updateMuteIcon(muted: playerView.boolProperty("mute") ?? false)
+        hudOverlay.updateDockVolume(volume, muted: playerView.boolProperty("mute") ?? false)
         hudOverlay.showVolumeIndicator(volume)
     }
 

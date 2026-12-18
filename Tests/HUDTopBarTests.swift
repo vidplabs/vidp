@@ -215,7 +215,7 @@ final class HUDTopBarTests: XCTestCase {
         let header = try XCTUnwrap(hud.subviews.first {
             $0.identifier?.rawValue == "HUDTopBarActions"
         } as? NSStackView)
-        XCTAssertEqual(row.arrangedSubviews.filter { !$0.isHidden }.count, 5)
+        XCTAssertEqual(row.arrangedSubviews.filter { !$0.isHidden }.count, 3)
         XCTAssertTrue(row.isHidden)
         let overflow = try XCTUnwrap(header.views.first)
         XCTAssertFalse(overflow.isHidden)
@@ -227,14 +227,12 @@ final class HUDTopBarTests: XCTestCase {
             ["type": "audio", "id": Int64(1), "selected": Int64(1)],
             ["type": "audio", "id": Int64(2)],
             ["type": "sub", "id": Int64(3)],
-        ], currentSpeed: 1.25, muted: true)
+        ], currentSpeed: 1.25)
         XCTAssertEqual(menu.items.map(\.title),
-                       ["Unmute", "Audio tracks", "Subtitles", "Playback speed", "Picture in Picture"])
-        XCTAssertEqual(menu.items[1].submenu?.items.map(\.tag), [1, 2])
-        XCTAssertEqual(menu.items[2].submenu?.items.map(\.tag), [0, 3])
-        XCTAssertEqual(menu.items[3].submenu?.items.first { $0.state == .on }?.title, "1.25x")
-        XCTAssertNotNil(menu.items.first?.action)
-        XCTAssertNotNil(menu.items.last?.action)
+                       ["Audio tracks", "Subtitles", "Playback speed"])
+        XCTAssertEqual(menu.items[0].submenu?.items.map(\.tag), [1, 2])
+        XCTAssertEqual(menu.items[1].submenu?.items.map(\.tag), [0, 3])
+        XCTAssertEqual(menu.items[2].submenu?.items.first { $0.state == .on }?.title, "1.25x")
 
         window.setContentSize(NSSize(width: 480, height: 500))
         window.contentView?.layoutSubtreeIfNeeded()

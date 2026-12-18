@@ -54,13 +54,13 @@ final class HUDBottomDockTests: XCTestCase {
             let slider = try XCTUnwrap(descendants(dock).compactMap { $0 as? ScrubSlider }.first)
             let scrubber = try XCTUnwrap(slider.superview)
             let fullscreen = try XCTUnwrap(descendants(dock).compactMap { $0 as? NSButton }
-                .first { $0.accessibilityLabel() == "Toggle full screen" })
+                .first { $0.accessibilityLabel() == "Enter full screen" })
             let controlRow = try XCTUnwrap(descendants(dock).first {
                 $0.identifier?.rawValue == "HUDDockControlRow"
             })
             let scrubberFrame = scrubber.convert(scrubber.bounds, to: dock)
             let controlsFrame = controlRow.convert(controlRow.bounds, to: dock)
-            XCTAssertEqual(dock.frame.height, 108, accuracy: 0.2)
+            XCTAssertEqual(dock.frame.height, 104, accuracy: 0.2)
             XCTAssertEqual(scrubberFrame.minX, 16, accuracy: 0.2)
             XCTAssertEqual(dock.bounds.maxY - scrubberFrame.maxY, 16, accuracy: 0.2)
             XCTAssertEqual(scrubberFrame.minY - controlsFrame.maxY, 12, accuracy: 0.2)
@@ -89,8 +89,13 @@ final class HUDBottomDockTests: XCTestCase {
                     $0.identifier?.rawValue == "HUDAuxiliaryActions"
                 })
                 XCTAssertTrue(auxiliary.isHidden)
-                XCTAssertTrue(hud.makeAuxiliaryMenu(tracks: [], currentSpeed: 1, muted: false).items
-                    .contains { $0.title == "Picture in Picture" && $0.action != nil })
+                let pip = try XCTUnwrap(descendants(dock).compactMap { $0 as? NSButton }
+                    .first { $0.accessibilityLabel() == "Toggle Picture in Picture" })
+                XCTAssertFalse(pip.isHiddenOrHasHiddenAncestor)
+                var pipToggled = false
+                hud.onPiPToggle = { pipToggled = true }
+                pip.performClick(nil)
+                XCTAssertTrue(pipToggled)
                 var toggled = false
                 hud.onFullscreenToggle = { toggled = true }
                 fullscreen.performClick(nil)
@@ -98,4 +103,98 @@ final class HUDBottomDockTests: XCTestCase {
             }
         }
     }
+
+    @MainActor
+    func testPlaybackActionsMoveToDockAndVolumeReflectsMuteAndLevel() throws {
+        _ = NSApplication.shared
+        let hud = HUDOverlayView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        hud.setFileLoaded(true)
+        defer { hud.setFileLoaded(false) }
+        hud.setPaused(true)
+        hud.layoutSubtreeIfNeeded()
+        func descendants(_ view: NSView) -> [NSView] {
+            view.subviews.flatMap { [$0] + descendants($0) }
+        }
+        let views = descendants(hud)
+        let left = try XCTUnwrap(views.first { $0.identifier?.rawValue == "HUDDockLeft" } as? NSStackView)
+        let right = try XCTUnwrap(views.first { $0.identifier?.rawValue == "HUDDockRight" } as? NSStackView)
+        let capsule = try XCTUnwrap(left.arrangedSubviews.first)
+        let slider = try XCTUnwrap(descendants(capsule).compactMap { $0 as? HUDVolumeSlider }.first)
+        let mute = try XCTUnwrap(descendants(capsule).compactMap { $0 as? NSButton }.first)
+        XCTAssertEqual(capsule.frame.height, 36, accuracy: 0.1)
+        XCTAssertEqual(capsule.frame.width, 150, accuracy: 0.1)
+        // Auto Layout constrains alignment rects. macOS 15 gives NSSlider a
+        // wider view frame than the constrained rect to accommodate its chrome.
+        let muteFrame = try XCTUnwrap(mute.superview).convert(mute.alignmentRect(forFrame: mute.frame), to: capsule)
+        let sliderFrame = try XCTUnwrap(slider.superview).convert(slider.alignmentRect(forFrame: slider.frame), to: capsule)
+        XCTAssertEqual(sliderFrame.width, 96, accuracy: 0.1)
+        XCTAssertEqual(muteFrame.minX, HUDMetrics.capsulePadding, accuracy: 0.1)
+        XCTAssertEqual(capsule.bounds.maxX - sliderFrame.maxX, HUDMetrics.capsulePadding, accuracy: 0.1)
+        XCTAssertEqual(slider.accessibilityLabel(), "Volume")
+        XCTAssertEqual(slider.trackFillColor, .white)
+        XCTAssertNotNil(slider.toolTip)
+        XCTAssertNotNil(slider.action)
+        XCTAssertTrue(slider.target === hud)
+        hud.updateDockVolume(63, muted: false)
+        XCTAssertEqual(slider.doubleValue, 63)
+        XCTAssertEqual(mute.accessibilityLabel(), "Mute")
+        hud.updateDockVolume(63, muted: true)
+        XCTAssertEqual(slider.doubleValue, 0)
+        XCTAssertEqual(slider.accessibilityValueDescription(), "Muted. 63 percent when unmuted.")
+        XCTAssertEqual(mute.accessibilityLabel(), "Unmute")
+        hud.updateDockVolume(63, muted: false)
+        XCTAssertEqual(slider.doubleValue, 63)
+        let next = try XCTUnwrap(left.arrangedSubviews.last)
+        XCTAssertTrue(next.isHidden)
+        XCTAssertTrue(descendants(next).compactMap { $0 as? NSTextField }.contains { $0.stringValue == "Next" })
+        let buttons = right.arrangedSubviews.compactMap { surface in
+            descendants(surface).compactMap { $0 as? NSButton }.first
+        }
+        XCTAssertEqual(buttons.compactMap { $0.accessibilityLabel() },
+                       ["Settings", "Toggle Picture in Picture", "Enter full screen"])
+        for surface in right.arrangedSubviews { XCTAssertEqual(surface.frame.height, 36, accuracy: 0.1) }
+        XCTAssertNotNil(buttons.last?.image)
+        XCTAssertTrue(buttons.allSatisfy { $0.focusRingType != .none })
+        XCTAssertTrue(slider.acceptsFirstResponder)
+        hud.updateFullscreenControl(isFullscreen: true)
+        XCTAssertNotNil(buttons.last?.image)
+        XCTAssertEqual(buttons.last?.toolTip, "Exit full screen")
+    }
+
+
+    @MainActor
+    func testTimelineUsesSystemAccentUnlessCustomColorIsSet() throws {
+        _ = NSApplication.shared
+        let defaults = UserDefaults.standard
+        let domain = UserDefaults.argumentDomain
+        let previous = defaults.volatileDomain(forName: domain)
+        defer {
+            defaults.removeVolatileDomain(forName: domain)
+            if !previous.isEmpty { defaults.setVolatileDomain(previous, forName: domain) }
+        }
+        func setColor(_ color: String) {
+            defaults.removeVolatileDomain(forName: domain)
+            var values = previous
+            values["progressColor"] = color
+            defaults.setVolatileDomain(values, forName: domain)
+            NotificationCenter.default.post(name: .appSettingsDidChange, object: nil)
+        }
+        func descendants(_ view: NSView) -> [NSView] {
+            view.subviews.flatMap { [$0] + descendants($0) }
+        }
+        setColor("")
+        let hud = HUDOverlayView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        let sliders = descendants(hud).compactMap { $0 as? NSSlider }
+        let timeline = try XCTUnwrap(sliders.first { $0 is ScrubSlider })
+        let volume = try XCTUnwrap(sliders.first { $0 is HUDVolumeSlider })
+        XCTAssertNil(timeline.trackFillColor)
+        XCTAssertEqual(volume.trackFillColor, .white)
+        setColor("1.0/0.0/0.0/1.0")
+        XCTAssertEqual(timeline.trackFillColor, AppSettings.progressNSColor)
+        XCTAssertNotNil(timeline.trackFillColor)
+        XCTAssertEqual(volume.trackFillColor, .white)
+        setColor("")
+        XCTAssertNil(timeline.trackFillColor)
+    }
+
 }
