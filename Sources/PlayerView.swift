@@ -419,6 +419,7 @@ final class PlayerView: NSView {
         mpv_observe_property(mpv, 0, "height", MPV_FORMAT_INT64)
         mpv_observe_property(mpv, 0, "pause", MPV_FORMAT_FLAG)
         mpv_observe_property(mpv, 0, "speed", MPV_FORMAT_DOUBLE)
+        mpv_observe_property(mpv, 0, "sid", MPV_FORMAT_NODE)
         // Natural EOF never sends END_FILE under keep-open=always;
         // eof-reached flipping true is the real end-of-file signal.
         mpv_observe_property(mpv, 0, "eof-reached", MPV_FORMAT_FLAG)
@@ -581,6 +582,10 @@ final class PlayerView: NSView {
                             DispatchQueue.main.async { [weak self] in
                                 self?.delegate?.playerDidChangeSpeed(speed)
                             }
+                        } else if name == "sid" {
+                            DispatchQueue.main.async { [weak self] in
+                                self?.delegate?.playerDidChangeSubtitleTrack()
+                            }
                         } else if name == "eof-reached" {
                             if self?.boolProperty("eof-reached") == true {
                                 DispatchQueue.main.async {
@@ -648,8 +653,8 @@ final class PlayerView: NSView {
         switch event {
         case .mediaLoaded:
             lastPaused = boolProperty("pause") ?? true
-            delegate?.playerDidFileLoad()
             restoreSavedTracks()
+            delegate?.playerDidFileLoad()
         case .stateChanged(let state):
             // Use mpv's live pause state. Commands such as volume or seek also emit
             // state changes; only a real pause change should reach the UI.

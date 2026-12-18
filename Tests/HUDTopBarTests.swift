@@ -207,7 +207,10 @@ final class HUDTopBarTests: XCTestCase {
 
     @MainActor
     func testCompactWindowMovesAllAuxiliaryControlsIntoMenuAndRestoresRowOnResize() throws {
-        let (window, hud) = mountHUD(width: 480, height: 270, filename: "Up.mkv")
+        let (window, hud) = mountHUD(width: 400, height: 190, filename: "Up.mkv")
+        hud.updateTrackAvailability(audio: true, subtitles: true, subtitlesEnabled: true)
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.contentView?.layoutSubtreeIfNeeded()
         defer { withExtendedLifetime(window) { hud.setFileLoaded(false) } }
         let row = try XCTUnwrap(hud.subviews.first {
             $0.identifier?.rawValue == "HUDAuxiliaryActions"
@@ -215,7 +218,7 @@ final class HUDTopBarTests: XCTestCase {
         let header = try XCTUnwrap(hud.subviews.first {
             $0.identifier?.rawValue == "HUDTopBarActions"
         } as? NSStackView)
-        XCTAssertEqual(row.arrangedSubviews.filter { !$0.isHidden }.count, 3)
+        XCTAssertEqual(row.arrangedSubviews.filter { !$0.isHidden }.count, 1)
         XCTAssertTrue(row.isHidden)
         let overflow = try XCTUnwrap(header.views.first)
         XCTAssertFalse(overflow.isHidden)
@@ -234,7 +237,7 @@ final class HUDTopBarTests: XCTestCase {
         XCTAssertEqual(menu.items[1].submenu?.items.map(\.tag), [0, 3])
         XCTAssertEqual(menu.items[2].submenu?.items.first { $0.state == .on }?.title, "1.25x")
 
-        window.setContentSize(NSSize(width: 480, height: 500))
+        window.setContentSize(NSSize(width: 800, height: 500))
         window.contentView?.layoutSubtreeIfNeeded()
         window.contentView?.layoutSubtreeIfNeeded()
         XCTAssertFalse(row.isHidden)

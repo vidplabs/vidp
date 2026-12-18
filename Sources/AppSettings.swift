@@ -41,7 +41,7 @@ enum AppSettings {
             K.hudBold: true,
             K.hudItalic: false,
             K.hudBorderSize: 0.0,
-            K.progressColor: "", // No explicit color: use the macOS accent.
+            K.progressColor: "", // No explicit color: use the default white fill.
             K.subFontName: "",
             K.subBold: true,
             K.subItalic: true,
@@ -99,7 +99,7 @@ enum AppSettings {
     }
 
     // MARK: - Font helpers
-    static var progressNSColor: NSColor? { color(fromMPV: progressColor) }
+    static var progressNSColor: NSColor { color(fromMPV: progressColor) ?? .white }
 
     /// Parses mpv's "r/g/b/a" notation (alpha optional); nil when unparseable —
     /// "" splits to zero parts and falls out of the same guard.

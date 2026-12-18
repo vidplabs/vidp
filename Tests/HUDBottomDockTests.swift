@@ -60,11 +60,11 @@ final class HUDBottomDockTests: XCTestCase {
             })
             let scrubberFrame = scrubber.convert(scrubber.bounds, to: dock)
             let controlsFrame = controlRow.convert(controlRow.bounds, to: dock)
-            XCTAssertEqual(dock.frame.height, 104, accuracy: 0.2)
-            XCTAssertEqual(scrubberFrame.minX, 16, accuracy: 0.2)
-            XCTAssertEqual(dock.bounds.maxY - scrubberFrame.maxY, 16, accuracy: 0.2)
+            XCTAssertEqual(dock.frame.height, 72, accuracy: 0.2)
+            XCTAssertEqual(scrubberFrame.minX, 0, accuracy: 0.2)
+            XCTAssertEqual(dock.bounds.maxY - scrubberFrame.maxY, 0, accuracy: 0.2)
             XCTAssertEqual(scrubberFrame.minY - controlsFrame.maxY, 12, accuracy: 0.2)
-            XCTAssertEqual(controlsFrame.minY, 16, accuracy: 0.2)
+            XCTAssertEqual(controlsFrame.minY, 0, accuracy: 0.2)
             XCTAssertGreaterThan(slider.bounds.width, 50)
             let cell = try XCTUnwrap(slider.cell as? HUDBufferedSliderCell)
             slider.setBufferedEnd(150, position: 100, duration: 200)
@@ -75,11 +75,10 @@ final class HUDBottomDockTests: XCTestCase {
             XCTAssertEqual(slider.maxValue, 1)
             XCTAssertNotNil(slider.action)
             XCTAssertTrue(slider.target === hud)
-            if #available(macOS 26, *) {
-                XCTAssertEqual((dock.subviews.first as? NSGlassEffectView)?.cornerRadius, 24)
-            } else {
-                XCTAssertEqual((dock.subviews.first as? NSVisualEffectView)?.material, .hudWindow)
-            }
+            XCTAssertEqual(dock.subviews.count, 2)
+            XCTAssertTrue(scrubber.superview === dock)
+            XCTAssertTrue(controlRow.superview === dock)
+            XCTAssertEqual(scrubberFrame.maxX, dock.bounds.maxX, accuracy: 0.2)
             if size.height >= 270 {
                 XCTAssertFalse(hud.transportStack.frame.intersects(dock.frame),
                                "At \(size), transport \(hud.transportStack.frame) should clear dock \(dock.frame)")
@@ -147,7 +146,7 @@ final class HUDBottomDockTests: XCTestCase {
         let next = try XCTUnwrap(left.arrangedSubviews.last)
         XCTAssertTrue(next.isHidden)
         XCTAssertTrue(descendants(next).compactMap { $0 as? NSTextField }.contains { $0.stringValue == "Next" })
-        let buttons = right.arrangedSubviews.compactMap { surface in
+        let buttons = right.arrangedSubviews.filter { !$0.isHidden }.compactMap { surface in
             descendants(surface).compactMap { $0 as? NSButton }.first
         }
         XCTAssertEqual(buttons.compactMap { $0.accessibilityLabel() },
@@ -163,7 +162,7 @@ final class HUDBottomDockTests: XCTestCase {
 
 
     @MainActor
-    func testTimelineUsesSystemAccentUnlessCustomColorIsSet() throws {
+    func testTimelineUsesWhiteUnlessCustomColorIsSet() throws {
         _ = NSApplication.shared
         let defaults = UserDefaults.standard
         let domain = UserDefaults.argumentDomain
@@ -187,14 +186,50 @@ final class HUDBottomDockTests: XCTestCase {
         let sliders = descendants(hud).compactMap { $0 as? NSSlider }
         let timeline = try XCTUnwrap(sliders.first { $0 is ScrubSlider })
         let volume = try XCTUnwrap(sliders.first { $0 is HUDVolumeSlider })
-        XCTAssertNil(timeline.trackFillColor)
+        XCTAssertEqual(timeline.trackFillColor, .white)
         XCTAssertEqual(volume.trackFillColor, .white)
         setColor("1.0/0.0/0.0/1.0")
         XCTAssertEqual(timeline.trackFillColor, AppSettings.progressNSColor)
-        XCTAssertNotNil(timeline.trackFillColor)
+        XCTAssertNotEqual(timeline.trackFillColor, .white)
         XCTAssertEqual(volume.trackFillColor, .white)
         setColor("")
-        XCTAssertNil(timeline.trackFillColor)
+        XCTAssertEqual(timeline.trackFillColor, .white)
+    }
+
+
+    @MainActor
+    func testAvailableTrackPillsAreLabelledAndSubtitleStateChanges() throws {
+        _ = NSApplication.shared
+        let hud = HUDOverlayView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        hud.setFileLoaded(true)
+        defer { hud.setFileLoaded(false) }
+        hud.updateTrackAvailability(audio: true, subtitles: true, subtitlesEnabled: true)
+        hud.layoutSubtreeIfNeeded()
+        hud.layoutSubtreeIfNeeded()
+        func descendants(_ view: NSView) -> [NSView] {
+            view.subviews.flatMap { [$0] + descendants($0) }
+        }
+        let right = try XCTUnwrap(descendants(hud).first { $0.identifier?.rawValue == "HUDDockRight" } as? NSStackView)
+        let buttons = right.arrangedSubviews.compactMap { shell in
+            descendants(shell).compactMap { $0 as? NSButton }.first
+        }
+        XCTAssertEqual(buttons.compactMap { $0.accessibilityLabel() },
+                       ["Audio tracks", "Subtitles", "Settings", "Toggle Picture in Picture", "Enter full screen"])
+        XCTAssertFalse(right.arrangedSubviews[0].isHidden)
+        XCTAssertFalse(right.arrangedSubviews[1].isHidden)
+        XCTAssertEqual(right.arrangedSubviews[1].frame.height, 36, accuracy: 0.1)
+        XCTAssertEqual(buttons[1].accessibilityValue() as? String, "On")
+        hud.updateTrackAvailability(audio: true, subtitles: true, subtitlesEnabled: false)
+        XCTAssertEqual(buttons[1].accessibilityValue() as? String, "Off")
+
+        hud.frame.size.width = 400
+        hud.needsLayout = true
+        hud.layoutSubtreeIfNeeded()
+        hud.layoutSubtreeIfNeeded()
+        XCTAssertTrue(right.arrangedSubviews[0].isHidden)
+        XCTAssertTrue(right.arrangedSubviews[1].isHidden)
+        let header = try XCTUnwrap(hud.subviews.first { $0.identifier?.rawValue == "HUDTopBarActions" } as? NSStackView)
+        XCTAssertFalse(try XCTUnwrap(header.arrangedSubviews.first).isHidden)
     }
 
 }
