@@ -32,7 +32,7 @@ final class HUDLayoutShellTests: XCTestCase {
             }
 
             let controls = hud.transportStack.arrangedSubviews
-            XCTAssertEqual(controls.map { $0.frame.width }, [56, 80, 56])
+            XCTAssertEqual(controls.map { $0.frame.width }, [56, 86, 56])
             XCTAssertEqual(hud.transportStack.spacing, 24)
             XCTAssertEqual(hud.transportStack.frame.midX, width / 2, accuracy: 0.1)
 
