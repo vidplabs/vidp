@@ -71,7 +71,7 @@ final class HUDBottomDock: NSView {
 
 }
 
-final class HUDTimeButton: PlayerControlButton {
+final class HUDTimeButton: HUDPointingButton {
     private static let remainingKey = "hudShowsRemainingTime"
     private let defaults: UserDefaults
     private var position: Double = 0
@@ -153,7 +153,7 @@ final class HUDBufferedSliderCell: NSSliderCell {
 }
 
 
-final class HUDVolumeSlider: NSSlider {
+final class HUDVolumeSlider: HUDPointingSlider {
     var onFocus: (() -> Void)?
     private var muted = false
     private var savedLevel = 100

@@ -107,10 +107,7 @@ final class HUDBottomDockTests: XCTestCase {
                                "At \(size), transport \(hud.transportStack.frame) should clear dock \(dock.frame)")
             }
             if size.height == 190 {
-                let auxiliary = try XCTUnwrap(hud.subviews.first {
-                    $0.identifier?.rawValue == "HUDAuxiliaryActions"
-                })
-                XCTAssertTrue(auxiliary.isHidden)
+                XCTAssertNil(hud.subviews.first { $0.identifier?.rawValue == "HUDAuxiliaryActions" })
                 let pip = try XCTUnwrap(descendants(dock).compactMap { $0 as? NSButton }
                     .first { $0.accessibilityLabel() == "Toggle Picture in Picture" })
                 XCTAssertFalse(pip.isHiddenOrHasHiddenAncestor)
@@ -185,7 +182,7 @@ final class HUDBottomDockTests: XCTestCase {
 
 
     @MainActor
-    func testTimelineUsesWhiteUnlessCustomColorIsSet() throws {
+    func testTimelineIgnoresRetiredCustomColor() throws {
         _ = NSApplication.shared
         let defaults = UserDefaults.standard
         let domain = UserDefaults.argumentDomain
@@ -212,13 +209,42 @@ final class HUDBottomDockTests: XCTestCase {
         XCTAssertEqual(timeline.trackFillColor, .white)
         XCTAssertEqual(volume.trackFillColor, .white)
         setColor("1.0/0.0/0.0/1.0")
-        XCTAssertEqual(timeline.trackFillColor, AppSettings.progressNSColor)
-        XCTAssertNotEqual(timeline.trackFillColor, .white)
+        XCTAssertEqual(timeline.trackFillColor, .white)
         XCTAssertEqual(volume.trackFillColor, .white)
         setColor("")
         XCTAssertEqual(timeline.trackFillColor, .white)
     }
 
+
+    @MainActor
+    func testSettingsGearOpensAnchoredPopoverWithoutResizingPlayer() throws {
+        _ = NSApplication.shared
+        let hud = HUDOverlayView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        hud.setFileLoaded(true)
+        defer { hud.setFileLoaded(false) }
+        hud.setPaused(true)
+        hud.layoutSubtreeIfNeeded()
+        func descendants(_ view: NSView) -> [NSView] {
+            view.subviews.flatMap { [$0] + descendants($0) }
+        }
+        let gear = try XCTUnwrap(descendants(hud).compactMap { $0 as? NSButton }
+            .first { $0.accessibilityLabel() == "Settings" })
+        let before = hud.frame
+        gear.performClick(nil)
+        hud.layoutSubtreeIfNeeded()
+        let popover = try XCTUnwrap(hud.subviews.compactMap { $0 as? HUDSettingsPopover }.first)
+        let gearSurface = try XCTUnwrap(descendants(hud).first { $0.identifier?.rawValue == "HUDDockSettings" })
+        let gearFrame = gearSurface.convert(gearSurface.bounds, to: hud)
+        XCTAssertEqual(gearFrame.height, 36, accuracy: 0.1)
+        XCTAssertEqual(hud.frame, before)
+        XCTAssertEqual(popover.frame.width, 320, accuracy: 0.1)
+        XCTAssertEqual(popover.frame.minY - gearFrame.maxY, 12, accuracy: 0.1)
+        XCTAssertEqual(popover.frame.maxX, gearFrame.maxX, accuracy: 0.1)
+        XCTAssertTrue(hud.isSettingsPopoverOpen)
+        gear.performClick(nil)
+        XCTAssertFalse(hud.isSettingsPopoverOpen)
+        XCTAssertNil(popover.superview)
+    }
 
     @MainActor
     func testAvailableTrackPillsAreLabelledAndSubtitleStateChanges() throws {

@@ -14,11 +14,6 @@ enum AppSettings {
     // MARK: - Keys
     private enum K {
         static let autoPictureInPicture = "autoPictureInPicture"
-        static let hudFontName = "hudFontName"
-        static let hudBold = "hudBold"
-        static let hudItalic = "hudItalic"
-        static let hudBorderSize = "hudBorderSize"
-        static let progressColor = "progressColor"
         static let subFontName = "subFontName"
         static let subBold = "subBold"
         static let subItalic = "subItalic"
@@ -27,7 +22,6 @@ enum AppSettings {
         static let subBorderColor = "subBorderColor"
         static let subBorderSize = "subBorderSize"
         static let subShadowOffset = "subShadowOffset"
-        static let subOverrideASS = "subOverrideASS"
     }
 
     // MARK: - Defaults
@@ -37,11 +31,6 @@ enum AppSettings {
     static func registerDefaults() {
         d.register(defaults: [
             K.autoPictureInPicture: true,
-            K.hudFontName: "",
-            K.hudBold: true,
-            K.hudItalic: false,
-            K.hudBorderSize: 0.0,
-            K.progressColor: "", // No explicit color: use the default white fill.
             K.subFontName: "",
             K.subBold: true,
             K.subItalic: true,
@@ -50,17 +39,18 @@ enum AppSettings {
             K.subBorderColor: "0.0/0.0/0.0/1.0",
             K.subBorderSize: 3.0,
             K.subShadowOffset: 0.0,
-            K.subOverrideASS: true,
         ])
     }
 
     // MARK: - Read
     static var autoPictureInPicture: Bool { d.bool(forKey: K.autoPictureInPicture) }
-    static var hudFontName: String { d.string(forKey: K.hudFontName) ?? "" }
-    static var hudBold: Bool { d.bool(forKey: K.hudBold) }
-    static var hudItalic: Bool { d.bool(forKey: K.hudItalic) }
-    static var hudBorderSize: Double { d.double(forKey: K.hudBorderSize) }
-    static var progressColor: String { d.string(forKey: K.progressColor) ?? "" }
+
+    // Retired HUD appearance preferences always use their defaults.
+    static var hudFontName: String { "" }
+    static var hudBold: Bool { true }
+    static var hudItalic: Bool { false }
+    static var hudBorderSize: Double { 0 }
+    static let progressNSColor = NSColor.white
     static var subFontName: String { d.string(forKey: K.subFontName) ?? "" }
     static var subBold: Bool { d.bool(forKey: K.subBold) }
     static var subItalic: Bool { d.bool(forKey: K.subItalic) }
@@ -69,15 +59,10 @@ enum AppSettings {
     static var subBorderColor: String { d.string(forKey: K.subBorderColor) ?? "" }
     static var subBorderSize: Double { d.double(forKey: K.subBorderSize) }
     static var subShadowOffset: Double { d.double(forKey: K.subShadowOffset) }
-    static var subOverrideASS: Bool { d.bool(forKey: K.subOverrideASS) }
+    static var subOverrideASS: Bool { true }
 
     // MARK: - Write
     static func setAutoPictureInPicture(_ v: Bool) { d.set(v, forKey: K.autoPictureInPicture); notify() }
-    static func setHudFontName(_ v: String) { d.set(v, forKey: K.hudFontName); notify() }
-    static func setHudBold(_ v: Bool) { d.set(v, forKey: K.hudBold); notify() }
-    static func setHudItalic(_ v: Bool) { d.set(v, forKey: K.hudItalic); notify() }
-    static func setHudBorderSize(_ v: Double) { d.set(v, forKey: K.hudBorderSize); notify() }
-    static func setProgressColor(_ v: String) { d.set(v, forKey: K.progressColor); notify() }
     static func setSubFontName(_ v: String) { d.set(v, forKey: K.subFontName); notify() }
     static func setSubBold(_ v: Bool) { d.set(v, forKey: K.subBold); notify() }
     static func setSubItalic(_ v: Bool) { d.set(v, forKey: K.subItalic); notify() }
@@ -86,21 +71,8 @@ enum AppSettings {
     static func setSubBorderColor(_ v: String) { d.set(v, forKey: K.subBorderColor); notify() }
     static func setSubBorderSize(_ v: Double) { d.set(v, forKey: K.subBorderSize); notify() }
     static func setSubShadowOffset(_ v: Double) { d.set(v, forKey: K.subShadowOffset); notify() }
-    static func setSubOverrideASS(_ v: Bool) { d.set(v, forKey: K.subOverrideASS); notify() }
-
-    // MARK: - Reset
-    static func resetAll() {
-        for key in [K.autoPictureInPicture, K.hudFontName, K.hudBold, K.hudItalic, K.hudBorderSize, K.progressColor,
-                    K.subFontName, K.subBold, K.subItalic, K.subFontSize, K.subColor,
-                    K.subBorderColor, K.subBorderSize, K.subShadowOffset, K.subOverrideASS] {
-            d.removeObject(forKey: key)
-        }
-        notify()
-    }
 
     // MARK: - Font helpers
-    static var progressNSColor: NSColor { color(fromMPV: progressColor) ?? .white }
-
     /// Parses mpv's "r/g/b/a" notation (alpha optional); nil when unparseable —
     /// "" splits to zero parts and falls out of the same guard.
     static func color(fromMPV str: String) -> NSColor? {

@@ -41,7 +41,7 @@ final class HUDTopBarTests: XCTestCase {
     }
 
     @MainActor
-    func testOutlineAppliedAfterSettingsChangeAndNewMedia() throws {
+    func testRetiredOutlineSettingIsIgnoredForCurrentAndNewMedia() throws {
         _ = NSApplication.shared
         let defaults = UserDefaults.standard
         let domain = UserDefaults.argumentDomain
@@ -70,13 +70,13 @@ final class HUDTopBarTests: XCTestCase {
         }
         XCTAssertEqual(blur(), 0)
         setOutline(10)
-        XCTAssertEqual(AppSettings.hudBorderSize, 10)
-        XCTAssertEqual(blur(), 20, "Changing Outline must affect the current title")
+        XCTAssertEqual(AppSettings.hudBorderSize, 0)
+        XCTAssertEqual(blur(), 0, "Retired Outline must not affect the current title")
 
         let newMedia = MediaNameParser.parse(filename: "Another.Movie.2025.mkv")
         hud.setMediaMetadata(newMedia, fallbackTitle: "Another Movie")
         XCTAssertEqual(title.stringValue, "Another Movie")
-        XCTAssertEqual(blur(), 20, "Outline must apply to newly opened titles")
+        XCTAssertEqual(blur(), 0, "Retired Outline must not affect newly opened titles")
 
         setOutline(0)
         XCTAssertEqual(blur(), 0, "Turning Outline off must remove the halo")
@@ -119,7 +119,6 @@ final class HUDTopBarTests: XCTestCase {
 
             let capsule = try XCTUnwrap(hud.subviews.first { $0 is HUDMetadataCapsule })
             let header = try XCTUnwrap(hud.subviews.first { $0.identifier?.rawValue == "HUDTopBarActions" } as? NSStackView)
-            let auxiliary = try XCTUnwrap(hud.subviews.first { $0.identifier?.rawValue == "HUDAuxiliaryActions" })
             let trafficRight = try XCTUnwrap(window.standardWindowButton(.zoomButton))
             XCTAssertEqual(capsule.frame.minX, 28, accuracy: 0.1)
             let trafficFrame = trafficRight.convert(trafficRight.bounds, to: hud)
@@ -130,8 +129,11 @@ final class HUDTopBarTests: XCTestCase {
             XCTAssertEqual(header.frame.height, 36, accuracy: 0.1)
             XCTAssertEqual(capsule.frame.height, 36, accuracy: 0.1)
             XCTAssertEqual(capsule.frame.midY, header.frame.midY, accuracy: 0.1)
-            XCTAssertLessThanOrEqual(auxiliary.frame.maxY, header.frame.minY - 11.9)
-            if width == 320 { XCTAssertEqual(header.views.dropFirst().first?.isHidden, true) }
+            if width == 320 {
+                let expected = HUDTopBarLayout(width: width, trafficLightsDepth: nil,
+                    includesOverflow: header.views.first?.isHidden == false)
+                XCTAssertEqual(header.views.dropFirst().first?.isHidden, !expected.showsSupport)
+            }
             if width >= 560 { XCTAssertEqual(header.views.dropFirst().first?.isHidden, false) }
             func descendants(of view: NSView) -> [NSView] {
                 view.subviews + view.subviews.flatMap { descendants(of: $0) }
@@ -158,9 +160,9 @@ final class HUDTopBarTests: XCTestCase {
             }
             let buttons = header.views.compactMap { descendants(of: $0).compactMap { $0 as? PlayerControlButton }.first }
             XCTAssertEqual(buttons.compactMap { $0.accessibilityLabel() }, [
-                "More playback controls", "Support on Buy Me a Coffee", "Lock player controls", "Close player and return to home screen",
+                "More playback controls", "Support on Buy Me a Coffee", "Close player and return to home screen",
             ])
-            XCTAssertFalse(try XCTUnwrap(buttons.dropFirst(2).first).isEnabled)
+            XCTAssertTrue(try XCTUnwrap(buttons.last).isEnabled)
             var closeCount = 0
             hud.onBack = { closeCount += 1 }
             try XCTUnwrap(buttons.last).performClick(nil)
@@ -206,20 +208,15 @@ final class HUDTopBarTests: XCTestCase {
     }
 
     @MainActor
-    func testCompactWindowMovesAllAuxiliaryControlsIntoMenuAndRestoresRowOnResize() throws {
+    func testCompactWindowMovesTrackControlsIntoMenuAndRestoresDockOnResize() throws {
         let (window, hud) = mountHUD(width: 400, height: 190, filename: "Up.mkv")
         hud.updateTrackAvailability(audio: true, subtitles: true, subtitlesEnabled: true)
         window.contentView?.layoutSubtreeIfNeeded()
         window.contentView?.layoutSubtreeIfNeeded()
         defer { withExtendedLifetime(window) { hud.setFileLoaded(false) } }
-        let row = try XCTUnwrap(hud.subviews.first {
-            $0.identifier?.rawValue == "HUDAuxiliaryActions"
-        } as? NSStackView)
         let header = try XCTUnwrap(hud.subviews.first {
             $0.identifier?.rawValue == "HUDTopBarActions"
         } as? NSStackView)
-        XCTAssertEqual(row.arrangedSubviews.filter { !$0.isHidden }.count, 1)
-        XCTAssertTrue(row.isHidden)
         let overflow = try XCTUnwrap(header.views.first)
         XCTAssertFalse(overflow.isHidden)
         let forward = try XCTUnwrap(hud.transportStack.arrangedSubviews.last)
@@ -230,17 +227,15 @@ final class HUDTopBarTests: XCTestCase {
             ["type": "audio", "id": Int64(1), "selected": Int64(1)],
             ["type": "audio", "id": Int64(2)],
             ["type": "sub", "id": Int64(3)],
-        ], currentSpeed: 1.25)
+        ])
         XCTAssertEqual(menu.items.map(\.title),
-                       ["Audio tracks", "Subtitles", "Playback speed"])
+                       ["Audio tracks", "Subtitles"])
         XCTAssertEqual(menu.items[0].submenu?.items.map(\.tag), [1, 2])
         XCTAssertEqual(menu.items[1].submenu?.items.map(\.tag), [0, 3])
-        XCTAssertEqual(menu.items[2].submenu?.items.first { $0.state == .on }?.title, "1.25x")
 
         window.setContentSize(NSSize(width: 800, height: 500))
         window.contentView?.layoutSubtreeIfNeeded()
         window.contentView?.layoutSubtreeIfNeeded()
-        XCTAssertFalse(row.isHidden)
         XCTAssertTrue(overflow.isHidden)
     }
 
