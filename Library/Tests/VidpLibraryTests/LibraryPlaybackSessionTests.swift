@@ -17,9 +17,9 @@ final class LibraryPlaybackSessionTests: XCTestCase {
         session.prepare()
         let migrated = expectation(description: "migration completes before lookup")
         session.load(paths: [path]) { states in
-            XCTAssertEqual(states[path]?.resumePosition, 90)
-            XCTAssertEqual(states[path]?.audioTrackID, 2)
-            XCTAssertEqual(states[path]?.subtitleTrackID, 0)
+            XCTAssertEqual(states?[path]?.resumePosition, 90)
+            XCTAssertEqual(states?[path]?.audioTrackID, 2)
+            XCTAssertEqual(states?[path]?.subtitleTrackID, 0)
             for prefix in ["pos:", "aid:", "sid:"] { XCTAssertNil(defaults.object(forKey: prefix + path)) }
             XCTAssertEqual(defaults.integer(forKey: "aid:last"), 3)
             XCTAssertEqual(defaults.integer(forKey: "sid:last"), 4)
@@ -36,9 +36,9 @@ final class LibraryPlaybackSessionTests: XCTestCase {
         let reopened = LibraryPlaybackSession(defaults: defaults, databaseURL: url)
         let loaded = expectation(description: "checkpoint resumes after reopen")
         reopened.load(paths: [path]) { states in
-            XCTAssertEqual(states[path]?.resumePosition, 190)
-            XCTAssertEqual(states[path]?.audioTrackID, 5)
-            XCTAssertEqual(states[path]?.subtitleTrackID, 0)
+            XCTAssertEqual(states?[path]?.resumePosition, 190)
+            XCTAssertEqual(states?[path]?.audioTrackID, 5)
+            XCTAssertEqual(states?[path]?.subtitleTrackID, 0)
             loaded.fulfill()
         }
         wait(for: [loaded], timeout: 5)
@@ -52,7 +52,7 @@ final class LibraryPlaybackSessionTests: XCTestCase {
         let session = LibraryPlaybackSession(defaults: defaults, databaseURL: url)
         let loaded = expectation(description: "read fails open")
         session.load(paths: [path]) { states in
-            XCTAssertTrue(states.isEmpty)
+            XCTAssertNil(states)
             XCTAssertEqual(defaults.double(forKey: "pos:" + path), 90)
             XCTAssertEqual(try? Data(contentsOf: url), corrupt)
             loaded.fulfill()
@@ -68,7 +68,7 @@ final class LibraryPlaybackSessionTests: XCTestCase {
         let session = LibraryPlaybackSession(defaults: defaults, databaseURL: url)
         let loaded = expectation(description: "recovery belongs to Library service")
         session.load(paths: [path]) { states in
-            XCTAssertTrue(states.isEmpty)
+            XCTAssertNil(states)
             XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
             XCTAssertEqual(try? String(contentsOf: marker, encoding: .utf8), archive)
             loaded.fulfill()

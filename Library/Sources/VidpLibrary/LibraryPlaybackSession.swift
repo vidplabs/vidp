@@ -23,13 +23,13 @@ public final class LibraryPlaybackSession: @unchecked Sendable {
         perform { _ in }
     }
 
-    public func load(paths: [String], completion: @escaping ([String: LibraryPlaybackState]) -> Void) {
+    public func load(paths: [String], completion: @escaping ([String: LibraryPlaybackState]?) -> Void) {
         queue.async {
             let states: [String: LibraryPlaybackState]
             do { states = try self.open().positions(for: paths) }
             catch {
                 NSLog("vidp: Library playback state unavailable (%@)", String(describing: type(of: error)))
-                DispatchQueue.main.async { completion([:]) }
+                DispatchQueue.main.async { completion(nil) }
                 return
             }
             DispatchQueue.main.async { completion(states) }

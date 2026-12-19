@@ -29,8 +29,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private let playbackLibrary = LibraryPlaybackSession()
     private var savedQueuePositions: [String: Double] = [:]
     private var playbackLoad = UUID()
-    private var pendingRestore = false
-    private var userSought = false
+    private var resumeGate = PlaybackResumeGate()
+    private var applyingSavedSeek = false
     private var chosenTracks: Set<LibraryPlaybackSession.Track> = []
     private var lastPlaybackDuration: Double?
     private var waitingForPlaybackFlush = false
@@ -149,8 +149,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
         hudOverlay.onBack = { [weak self] in self?.closeCurrentVideo() }
         hudOverlay.onSupport = { [weak self] in self?.showSupportDialog() }
-        playerView.onSeekRequested = { [weak self] in self?.userSought = true }
-        playerView.onSeekFinished = { [weak self] in self?.savePosition() }
+        playerView.onSeekRequested = { [weak self] in
+            guard let self, !self.applyingSavedSeek else { return }
+            self.resumeGate.startUserSeek()
+        }
+        playerView.onSeekFinished = { [weak self] in
+            guard let self else { return }
+            self.resumeGate.completeSeek()
+            self.savePosition()
+        }
         hudOverlay.onScrubEnded = { [weak self] in self?.savePosition() }
         hudOverlay.onTrackSelected = { [weak self] property, id in
             self?.saveTrack(property: property, id: id)
@@ -1090,8 +1097,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     private func resetPlaybackLoad() {
         playbackLoad = UUID()
-        pendingRestore = false
-        userSought = false
+        resumeGate = PlaybackResumeGate()
+        applyingSavedSeek = false
         chosenTracks.removeAll()
         lastPlaybackDuration = nil
         savedQueuePositions.removeAll()
@@ -1099,7 +1106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     private func savePosition(reachedEnd: Bool = false) {
         guard let path = loadedQueuePath, path == currentFilePath, path == playerView?.actualPlaybackPath,
-              reachedEnd || (!pendingRestore && hudOverlay?.isDraggingProgress != true
+              reachedEnd || (resumeGate.canCheckpoint && hudOverlay?.isDraggingProgress != true
                   && playerView?.boolProperty("seeking") != true),
               let duration = playerView?.doubleProperty("duration") ?? lastPlaybackDuration,
               duration.isFinite, duration > 0 else { return }
@@ -1120,7 +1127,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     private func restorePlayback(for path: String) {
         let load = playbackLoad
-        pendingRestore = true
         playerView.restoreSavedTracks()
         // Playback proceeds immediately. Never apply a stale resume if storage
         // is slow, a newer file has opened, or the viewer already sought.
@@ -1128,23 +1134,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         playbackLibrary.load(paths: [path]) { [weak self] states in
             guard let self, self.playbackLoad == load, self.loadedQueuePath == path,
                   self.playerView.actualPlaybackPath == path else { return }
-            for (key, state) in states where self.savedQueuePositions[key] == nil {
-                self.savedQueuePositions[key] = state.position
+            let state = states?[path]
+            if let state, self.savedQueuePositions[path] == nil {
+                self.savedQueuePositions[path] = state.position
             }
-            self.pendingRestore = false
-            if DispatchTime.now() <= deadline, let state = states[path] {
+            let isTimely = DispatchTime.now() <= deadline
+            let position = state?.resumePosition ?? 0
+            let duration = self.playerView.doubleProperty("duration")
+            // Legacy positions have no saved duration. Apply the watched rule
+            // using the loaded file before deciding whether a resume is usable.
+            let hasBookmark = position > 0 && (state?.duration != nil
+                || (duration.map { $0 <= 0 || (position / $0 < 0.9 && $0 - position >= 180) } ?? true))
+            let shouldSeek = self.resumeGate.resolveLookup(succeeded: states != nil,
+                hasBookmark: hasBookmark, beforeDeadline: isTimely, scrubbing: self.hudOverlay.isDraggingProgress)
+            if isTimely, let state {
                 self.playerView.restoreSavedTracks(audio: state.audioTrackID, subtitle: state.subtitleTrackID,
                     restoreAudio: !self.chosenTracks.contains(.audio),
                     restoreSubtitle: !self.chosenTracks.contains(.subtitle))
-                if !self.userSought, !self.hudOverlay.isDraggingProgress, state.resumePosition > 0 {
-                    let duration = self.playerView.doubleProperty("duration")
-                    // Legacy positions have no saved duration. Use the
-                    // current media duration to apply the same watched rule.
-                    if state.duration != nil || duration.map({ $0 <= 0 || (state.resumePosition / $0 < 0.9
-                        && $0 - state.resumePosition >= 180) }) ?? true {
-                        self.playerView.seekAbsolute(state.resumePosition)
-                    }
-                }
+            }
+            if shouldSeek {
+                self.applyingSavedSeek = true
+                defer { self.applyingSavedSeek = false }
+                self.playerView.seekAbsolute(position)
             }
         }
     }
@@ -1152,7 +1163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private func loadQueuePositions(paths: [String]) {
         let load = playbackLoad
         playbackLibrary.load(paths: paths) { [weak self] states in
-            guard let self, self.playbackLoad == load, self.hudOverlay.isQueueOpen else { return }
+            guard let self, let states, self.playbackLoad == load, self.hudOverlay.isQueueOpen else { return }
             for (path, state) in states where self.savedQueuePositions[path] == nil {
                 self.savedQueuePositions[path] = state.position
             }
