@@ -17,7 +17,7 @@ protocol PlayerDelegate: AnyObject {
     func playerView(_ playerView: PlayerView, didReceiveFile path: String)
     func playerDidAdjustVolume(_ volume: Int)
     func playerDidToggleMute(_ muted: Bool)
-    func playerDidSeek(seconds: Double)
+    func playerDidSeek(seconds: Double, position: Double)
 }
 
 // C callbacks must be top-level functions.
