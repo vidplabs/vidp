@@ -159,6 +159,92 @@ final class AccessibilityTests: XCTestCase {
     }
 
     @MainActor
+    func testPlaybackMenuAdvertisesNewShortcutsAndDisablesThemOnHome() throws {
+        let app = NSApplication.shared
+        let oldMain = app.mainMenu
+        let oldWindows = app.windowsMenu
+        let oldHelp = app.helpMenu
+        defer {
+            app.mainMenu = oldMain
+            app.windowsMenu = oldWindows
+            app.helpMenu = oldHelp
+        }
+        let delegate = AppDelegate()
+        delegate.setupMainMenu()
+        let menu = try XCTUnwrap(app.mainMenu?.items.compactMap(\.submenu).first { $0.title == "Playback" })
+        let equivalent = [("Next Video", "n", true), ("Previous Video", "p", true),
+                          ("Toggle Player Controls", "h", false), ("Toggle Playlist", "q", false),
+                          ("Picture in Picture", "p", false), ("Play/Pause", "k", false),
+                          ("Skip Back 10 Seconds", "j", false), ("Skip Forward 10 Seconds", "l", false)]
+        for (title, key, shifted) in equivalent {
+            let item = try XCTUnwrap(menu.items.first {
+                $0.title == title && $0.keyEquivalent.lowercased() == key
+            })
+            XCTAssertEqual(item.keyEquivalentModifierMask, shifted ? .shift : [])
+            XCTAssertFalse(delegate.validateMenuItem(item))
+        }
+        // Use the real menu bindings with a recorder to check AppKit's matching,
+        // including plain P versus Shift+P.
+        let validator = PlaybackShortcutValidator()
+        for item in menu.items where !item.isSeparatorItem {
+            item.target = validator
+            item.action = #selector(PlaybackShortcutValidator.activate(_:))
+        }
+        let root = try XCTUnwrap(app.mainMenu)
+        for (typed, flags, code, title) in [
+            ("N", NSEvent.ModifierFlags.shift, UInt16(45), "Next Video"),
+            ("P", .shift, 35, "Previous Video"),
+            ("p", [], 35, "Picture in Picture"),
+            ("h", [], 4, "Toggle Player Controls"),
+            ("q", [], 12, "Toggle Playlist"),
+            ("l", [], 37, "Skip Forward 10 Seconds"),
+        ] {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil, characters: typed,
+                charactersIgnoringModifiers: typed, isARepeat: false, keyCode: code))
+            XCTAssertTrue(root.performKeyEquivalent(with: event), typed)
+            XCTAssertEqual(validator.lastTitle, title)
+        }
+    }
+
+    @MainActor
+    func testPlaybackMenuYieldsKeyboardInputToTextEditor() throws {
+        _ = NSApplication.shared
+        let field = NSTextField()
+        field.isEditable = true
+        let editor = NSTextView()
+        editor.isFieldEditor = true
+        XCTAssertTrue(AppDelegate.isEditingText(field))
+        XCTAssertTrue(AppDelegate.isEditingText(editor))
+        XCTAssertFalse(AppDelegate.isEditingText(NSTextField(labelWithString: "Label")))
+        let menu = PlaybackMenu(title: "Playback")
+        let validator = PlaybackShortcutValidator()
+        var typing = false
+        menu.textInputActive = { typing && AppDelegate.isEditingText(editor) }
+        let root = NSMenu(title: "Main")
+        let parent = NSMenuItem()
+        parent.submenu = menu
+        root.addItem(parent)
+        for (key, typed, flags, code) in [
+            ("q", "q", NSEvent.ModifierFlags(), UInt16(12)), ("n", "N", .shift, 45), (" ", " ", [], 49),
+        ] {
+            let item = NSMenuItem(title: key, action: #selector(PlaybackShortcutValidator.activate(_:)),
+                                  keyEquivalent: flags.contains(.shift) ? key.uppercased() : key)
+            item.target = validator
+            item.keyEquivalentModifierMask = flags
+            menu.addItem(item)
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil, characters: typed,
+                charactersIgnoringModifiers: typed, isARepeat: false, keyCode: code))
+            typing = false
+            XCTAssertTrue(root.performKeyEquivalent(with: event), "Failed keyboard match: \(key)")
+            typing = true
+            XCTAssertFalse(root.performKeyEquivalent(with: event))
+        }
+        XCTAssertEqual(validator.activations, 3)
+    }
+
+    @MainActor
     func testVolumeShortcutRoutesSingleAndRepeatedArrowsExactlyOnce() {
         func event(_ code: UInt16, repeated: Bool = false, type: NSEvent.EventType = .keyDown,
                    modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
@@ -308,6 +394,7 @@ final class AccessibilityTests: XCTestCase {
 private final class PlaybackShortcutValidator: NSObject, NSMenuItemValidation {
     var settingsOpen = false
     var activations = 0
+    var lastTitle: String?
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         AppDelegate.settingsAllowPlaybackShortcut(menuItem, settingsOpen: settingsOpen)
@@ -315,6 +402,7 @@ private final class PlaybackShortcutValidator: NSObject, NSMenuItemValidation {
 
     @objc func activate(_ sender: NSMenuItem) {
         activations += 1
+        lastTitle = sender.title
     }
 }
 

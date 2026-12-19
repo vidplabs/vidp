@@ -183,7 +183,7 @@ final class PlayerView: NSView {
             switch event.keyCode {
             case 123, 124, 125, 126: return
             default:
-                guard !["f", "p", "m", " ", "l", "h"].contains(event.characters ?? "") else {
+                guard !["f", "p", "m", " ", "j", "k", "l", "h", "q", "N", "P"].contains(event.characters ?? "") else {
                     return
                 }
                 super.keyDown(with: event)
@@ -207,11 +207,15 @@ final class PlayerView: NSView {
                 onPiPToggle?()
             case "m":
                 toggleMute()
-            case " ":
+            case " ", "k":
                 cyclePause()
             case "l":
+                seek(seconds: 10)
+            case "j":
+                seek(seconds: -10)
+            case "N" where event.modifierFlags.contains(.shift):
                 nextTrack()
-            case "h":
+            case "P" where event.modifierFlags.contains(.shift):
                 prevTrack()
             default:
                 super.keyDown(with: event)

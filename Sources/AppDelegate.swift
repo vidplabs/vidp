@@ -19,7 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var homepageView: HomepageView!
     private var hudOverlay: HUDOverlayView!
     private var isSettingsOpen: Bool { hudOverlay?.isSettingsPopoverOpen == true }
-    private var volumeShortcutMonitor: Any?
+    private var playbackShortcutMonitor: Any?
     private var fullscreenClickMonitor: Any?
     private let hudVideoClick = HUDVideoClick()
     private var isPaused = true
@@ -195,7 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
         setupRemoteCommands()
         restoreVolume()
-        installVolumeShortcutMonitor()
+        installPlaybackShortcutMonitor()
         installFullscreenClickMonitor()
 
         // Cold-start open: stay hidden until the first video-size event, so the
@@ -234,7 +234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         return true
     }
 
-    private func setupMainMenu() {
+    func setupMainMenu() {
         let mainMenu = NSMenu()
 
         let appMenuItem = NSMenuItem()
@@ -292,6 +292,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         playbackMenu.focusedButtonTakesSpace = { [weak self] in
             self?.window?.firstResponder is NSButton
         }
+        playbackMenu.textInputActive = { [weak self] in
+            Self.isEditingText(self?.window?.firstResponder)
+        }
         // Real key equivalents mirroring PlayerView.keyDown; they stay disabled
         // while a sheet/panel is open so they can't steal keystrokes (see
         // validateMenuItem).
@@ -306,8 +309,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let rightArrow = String(Character(UnicodeScalar(NSRightArrowFunctionKey)!))
         let upArrow = String(Character(UnicodeScalar(NSUpArrowFunctionKey)!))
         let downArrow = String(Character(UnicodeScalar(NSDownArrowFunctionKey)!))
+        playbackMenu.addItem(playbackItem("Play/Pause", "k", #selector(togglePlayPause)))
         playbackMenu.addItem(playbackItem("Play/Pause", " ", #selector(togglePlayPause)))
         playbackMenu.addItem(.separator())
+        playbackMenu.addItem(playbackItem("Skip Forward 10 Seconds", "l", #selector(skipForward)))
+        playbackMenu.addItem(playbackItem("Skip Back 10 Seconds", "j", #selector(skipBack)))
         playbackMenu.addItem(playbackItem("Skip Forward 10 Seconds", rightArrow, #selector(skipForward)))
         playbackMenu.addItem(playbackItem("Skip Back 10 Seconds", leftArrow, #selector(skipBack)))
         playbackMenu.addItem(playbackItem("Skip Forward 30 Seconds", rightArrow, #selector(skipForward30), modifiers: .shift))
@@ -317,8 +323,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         playbackMenu.addItem(playbackItem("Decrease Volume", downArrow, #selector(volumeDown)))
         playbackMenu.addItem(playbackItem("Mute", "m", #selector(toggleMute)))
         playbackMenu.addItem(.separator())
-        playbackMenu.addItem(playbackItem("Next Video", "l", #selector(playNext)))
-        playbackMenu.addItem(playbackItem("Previous Video", "h", #selector(playPrev)))
+        playbackMenu.addItem(playbackItem("Next Video", "N", #selector(playNext), modifiers: .shift))
+        playbackMenu.addItem(playbackItem("Previous Video", "P", #selector(playPrev), modifiers: .shift))
+        playbackMenu.addItem(playbackItem("Toggle Player Controls", "h", #selector(toggleHUDFromMenu)))
+        playbackMenu.addItem(playbackItem("Toggle Playlist", "q", #selector(togglePlaylistFromMenu)))
         playbackMenu.addItem(playbackItem("Picture in Picture", "p", #selector(togglePiPFromMenu)))
         playbackMenu.addItem(.separator())
         playbackMenu.addItem(playbackItem("Close Video", "w", #selector(closeVideo), modifiers: .command))
@@ -431,27 +439,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         hudOverlay.toggleSettingsPopover()
     }
 
-    private func installVolumeShortcutMonitor() {
+    private func installPlaybackShortcutMonitor() {
         // Keep the menu items and their advertised shortcuts, but handle these
         // high-frequency keys before AppKit repeatedly activates the menu.
-        volumeShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        playbackShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, let window = self.window, NSApp.keyWindow === window,
                   window.attachedSheet == nil, NSApp.modalWindow == nil,
                   self.hudOverlay?.isFileLoaded == true,
                   let playerView = self.playerView
             else { return event }
-            if event.keyCode == 53, self.hudOverlay.isQueueOpen {
-                self.hudOverlay.dismissQueueSidebar()
+            // Native menu tracking owns Escape while its popover is active.
+            guard !self.hudOverlay.isPlaybackMenuOpen else { return event }
+            if event.keyCode == 53,
+               event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+               self.hudOverlay.dismissKeyboardPanel() {
                 return nil
             }
-            if self.isSettingsOpen {
-                if event.keyCode == 53 {
-                    self.hudOverlay.dismissSettingsPopover()
-                    return nil
-                }
-                return event
-            }
-            guard !self.hudOverlay.isPlaybackMenuOpen else { return event }
+            guard !self.isSettingsOpen, !Self.isEditingText(window.firstResponder) else { return event }
             return Self.routeVolumeShortcut(event, adjust: playerView.adjustVolume)
         }
     }
@@ -506,6 +510,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         return nil
     }
 
+    static func isEditingText(_ responder: NSResponder?) -> Bool {
+        if let text = responder as? NSTextView { return text.isEditable }
+        if let field = responder as? NSTextField { return field.isEditable }
+        return false
+    }
+
     static func routeVolumeShortcut(_ event: NSEvent, adjust: (Int) -> Void) -> NSEvent? {
         guard event.type == .keyDown,
               event.modifierFlags.intersection([.command, .control, .option]).isEmpty
@@ -527,6 +537,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     @objc private func skipBack30() { playerView?.seek(seconds: -30) }
     @objc private func volumeUp() { playerView?.adjustVolume(delta: 1) }
     @objc private func volumeDown() { playerView?.adjustVolume(delta: -1) }
+    @objc private func toggleHUDFromMenu() { hudOverlay?.toggleHUDVisibility() }
+    @objc private func togglePlaylistFromMenu() { hudOverlay?.toggleQueueSidebar() }
     @objc private func toggleMute() { playerView?.toggleMute() }
     @objc private func togglePiPFromMenu() { togglePiP() }
     @objc private func playNext() { playerDidRequestNext() }
@@ -747,6 +759,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
              #selector(volumeUp), #selector(volumeDown),
              #selector(toggleMute),
              #selector(playNext), #selector(playPrev),
+             #selector(toggleHUDFromMenu), #selector(togglePlaylistFromMenu),
              #selector(togglePiPFromMenu),
              #selector(closeVideo):
             // Disabled items don't match key equivalents, which also keeps
@@ -1104,9 +1117,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     func applicationWillTerminate(_ notification: Notification) {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         spaceChangeTimer?.invalidate()
-        if let volumeShortcutMonitor {
-            NSEvent.removeMonitor(volumeShortcutMonitor)
-            self.volumeShortcutMonitor = nil
+        if let playbackShortcutMonitor {
+            NSEvent.removeMonitor(playbackShortcutMonitor)
+            self.playbackShortcutMonitor = nil
         }
         hudVideoClick.cancel()
         if let fullscreenClickMonitor {
@@ -1316,10 +1329,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 final class PlaybackMenu: NSMenu {
     var settingsOpen: () -> Bool = { false }
     var focusedButtonTakesSpace: () -> Bool = { false }
+    var textInputActive: () -> Bool = { false }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
-            if settingsOpen() { return false }
+            if settingsOpen() || textInputActive() { return false }
             if event.charactersIgnoringModifiers == " ", focusedButtonTakesSpace() { return false }
         }
         return super.performKeyEquivalent(with: event)
