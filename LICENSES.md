@@ -27,6 +27,10 @@ and LGPL-licensed components.
 
 Vingine is statically linked under Apache-2.0: <https://github.com/vidplabs/vingine>. The bundle carries the exact checkout revision, its licence and its NOTICE if supplied upstream in `Contents/Resources/licenses/vingine/`.
 
+The separate VidpLibrary target uses [GRDB.swift](https://github.com/groue/GRDB.swift),
+pinned to 7.10.0, under the [MIT licence](https://github.com/groue/GRDB.swift/blob/v7.10.0/LICENSE).
+This foundation does not link GRDB into the Vidp executable or ship it in the app bundle.
+
 The updater uses [Sparkle](https://github.com/sparkle-project/Sparkle), which is
 MIT-licensed and includes separately licensed components. The bundle includes
 the pinned Sparkle distribution's complete notice in
