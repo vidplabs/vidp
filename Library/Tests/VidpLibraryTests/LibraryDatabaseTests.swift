@@ -127,3 +127,58 @@ extension LibraryDatabaseTests {
         XCTAssertEqual(try Data(contentsOf: url), corrupt)
     }
 }
+
+extension LibraryDatabaseTests {
+    func testFailedReplacementInstallCanRecoverOnNextStartup() async throws {
+        enum Failure: Error { case install }
+        let directory = try fixtureDirectory()
+        let url = directory.appendingPathComponent("Library.sqlite")
+        let corrupt = Data("not SQLite".utf8)
+        try corrupt.write(to: url)
+        var attemptedInstall = false
+        XCTAssertThrowsError(try LibraryService(rebuildingCorruptDatabaseAt: url, installReplacement: { _, target in
+            XCTAssertEqual(target, url)
+            attemptedInstall = true
+            throw Failure.install
+        }) { _ in }) { XCTAssertTrue($0 is Failure) }
+        XCTAssertTrue(attemptedInstall)
+        XCTAssertEqual(try? Data(contentsOf: url), corrupt)
+
+        var restoreCalled = false
+        let retry = try LibraryService(rebuildingCorruptDatabaseAt: url) { db in
+            restoreCalled = true
+            try db.execute(sql: """
+                INSERT INTO library_folder (bookmark, last_known_path, display_name, added_at)
+                VALUES (X'01', '/fixture', 'Recovered folder', 1)
+                """)
+        }
+        XCTAssertTrue(restoreCalled)
+        let archive = await retry.quarantinedDatabaseURL
+        XCTAssertNotNil(archive)
+        let reopened = try DatabaseQueue(path: url.path)
+        let folders = try await reopened.read { try String.fetchAll($0, sql: "SELECT display_name FROM library_folder") }
+        XCTAssertEqual(folders, ["Recovered folder"])
+    }
+}
+
+extension LibraryDatabaseTests {
+    func testInterruptedQuarantineRestoresOriginalAndSidecarBeforeOpening() throws {
+        let directory = try fixtureDirectory()
+        let url = directory.appendingPathComponent("Library.sqlite")
+        let wal = URL(fileURLWithPath: url.path + "-wal")
+        let corrupt = Data("not SQLite".utf8)
+        let savedWAL = Data("fixture journal".utf8)
+        try corrupt.write(to: url)
+        try savedWAL.write(to: wal)
+
+        let archive = try LibraryDatabase.quarantine(at: url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: wal.path))
+
+        XCTAssertNil(try LibraryDatabase.resolvePendingRecovery(at: url))
+        XCTAssertEqual(try Data(contentsOf: url), corrupt)
+        XCTAssertEqual(try Data(contentsOf: wal), savedWAL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.appendingPathExtension("recovery").path))
+    }
+}

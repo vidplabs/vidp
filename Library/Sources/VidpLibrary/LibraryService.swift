@@ -15,19 +15,27 @@ actor LibraryService {
 
     init(databaseURL: URL, migrator: DatabaseMigrator = LibrarySchema.migrator) throws {
         self.databaseURL = databaseURL
-        quarantinedDatabaseURL = nil
+        quarantinedDatabaseURL = try LibraryDatabase.resolvePendingRecovery(at: databaseURL)
         database = try LibraryDatabase(url: databaseURL, migrator: migrator)
+        if quarantinedDatabaseURL != nil { try LibraryDatabase.clearPendingRecovery(at: databaseURL) }
     }
 
     /// Call at startup, before anyone else opens the same file. The caller
     /// supplies separately saved folder grants and uses the quarantine URL
     /// as the signal to log/show the one-time loss-of-watch-state notice.
-    init(rebuildingCorruptDatabaseAt url: URL, restoreFolders: (Database) throws -> Void) throws {
+    init(
+        rebuildingCorruptDatabaseAt url: URL,
+        installReplacement: (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) },
+        restoreFolders: (Database) throws -> Void
+    ) throws {
         databaseURL = url
+        let previousArchive = try LibraryDatabase.resolvePendingRecovery(at: url)
         do {
-            database = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator)
-            quarantinedDatabaseURL = nil
-        } catch where LibraryDatabase.isCorruption(error) {
+            let opened = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator)
+            if previousArchive != nil { try LibraryDatabase.clearPendingRecovery(at: url) }
+            database = opened
+            quarantinedDatabaseURL = previousArchive
+        } catch where previousArchive == nil && LibraryDatabase.isCorruption(error) {
             // Seed and checkpoint the replacement before moving the original.
             // If seeding fails, the canonical database remains intact.
             let manager = FileManager.default
@@ -46,9 +54,18 @@ actor LibraryService {
                     }
                 }
             }
-            quarantinedDatabaseURL = try LibraryDatabase.quarantine(at: url)
-            try manager.moveItem(at: stagedURL, to: url)
+            let archive = try LibraryDatabase.quarantine(at: url)
+            do {
+                try installReplacement(stagedURL, url)
+            } catch {
+                // Keep the marker if rollback also fails. A later startup must
+                // resolve or report that interrupted recovery before opening.
+                try LibraryDatabase.restoreQuarantine(archive, to: url)
+                throw error
+            }
             database = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator)
+            try LibraryDatabase.clearPendingRecovery(at: url)
+            quarantinedDatabaseURL = archive
         }
     }
 
