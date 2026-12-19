@@ -1242,14 +1242,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func open(paths: [String]) {
-        let sources = paths.compactMap { HUDPlaylistSource(path: UpdatePlaybackHandoff.absolutePath(for: $0)) }
-        let files = HUDPlaylistSource.paths(from: sources, extensions: vidExts)
-        // A single chosen file continues to use its containing folder.
-        let playlist: [HUDPlaylistSource]?
-        if sources.count == 1, case .file = sources[0] { playlist = nil }
-        else { playlist = sources }
+        let selection = HUDPlaylistSource.resolveSelection(paths.map { UpdatePlaybackHandoff.absolutePath(for: $0) })
+        let files = HUDPlaylistSource.paths(from: selection.sources, extensions: vidExts)
         for path in files where HUDPlaylistSource.isFile(path) {
-            if open(path: path, replacingPlaylist: playlist) { return }
+            if open(path: path, replacingPlaylist: selection.explicit) { return }
         }
         revealHomepage()
     }

@@ -44,4 +44,19 @@ final class HUDPlaylistSourceTests: XCTestCase {
                            [files[0].path, files[2].path])
         }
     }
+
+    func testUnavailableFileDoesNotTurnMultiFileSelectionIntoFolderPlayback() throws {
+        try fixture { folder in
+            let a = folder.appendingPathComponent("A.mp4")
+            let b = folder.appendingPathComponent("B.mp4")
+            let c = folder.appendingPathComponent("C.mp4")
+            try Data().write(to: a)
+            try Data().write(to: c)
+
+            let multi = HUDPlaylistSource.resolveSelection([a.path, b.path])
+            let explicit = try XCTUnwrap(multi.explicit)
+            XCTAssertEqual(HUDPlaylistSource.paths(from: explicit, extensions: ["mp4"], retaining: a.path), [a.path])
+            XCTAssertNil(HUDPlaylistSource.resolveSelection([a.path]).explicit)
+        }
+    }
 }

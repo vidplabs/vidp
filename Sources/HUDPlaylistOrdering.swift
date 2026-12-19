@@ -64,6 +64,15 @@ enum HUDPlaylistSource {
         self = directory.boolValue ? .folder(path) : .file(path)
     }
 
+    static func resolveSelection(_ requestedPaths: [String]) -> (sources: [Self], explicit: [Self]?) {
+        let sources = requestedPaths.compactMap { Self(path: $0) }
+        // Missing items must not turn an explicit multi-file request into folder playback.
+        if requestedPaths.count == 1, sources.count == 1, case .file = sources[0] {
+            return (sources, nil)
+        }
+        return (sources, sources)
+    }
+
     static func isFile(_ path: String) -> Bool {
         var directory: ObjCBool = false
         return FileManager.default.fileExists(atPath: path, isDirectory: &directory) && !directory.boolValue
