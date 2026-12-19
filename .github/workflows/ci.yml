@@ -95,13 +95,28 @@ jobs:
         run: bash scripts/smoke-macos15-bundle.sh vidp.app
 
 
-  # Preserve the existing required check name while requiring both runners.
+  library-foundation:
+    if: github.actor != 'github-actions[bot]'
+    name: Library foundation (macOS 26)
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select the latest stable Xcode installed on this runner
+        run: bash scripts/select-stable-xcode.sh
+      - name: Build the Library target with resolved dependencies
+        run: swift build --target VidpLibrary --disable-automatic-resolution
+
+  # Preserve the existing required check name while requiring all macOS checks.
   test:
     if: always() && github.actor != 'github-actions[bot]'
-    needs: test-matrix
+    needs: [test-matrix, library-foundation]
     runs-on: ubuntu-latest
     steps:
-      - name: Require both macOS checks
+      - name: Require all macOS checks
         env:
           MATRIX_RESULT: ${{ needs.test-matrix.result }}
-        run: test "$MATRIX_RESULT" = success
+          LIBRARY_RESULT: ${{ needs.library-foundation.result }}
+        run: test "$MATRIX_RESULT" = success && test "$LIBRARY_RESULT" = success
