@@ -1007,8 +1007,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
-        hudOverlay.updateFullscreenControl(isFullscreen: true)
-        hudOverlay.showStateFeedback("Full screen", symbol: "arrow.up.left.and.arrow.down.right")
+        hudOverlay.updateFullscreenControl(isFullscreen: true, showFeedback: true)
         hudOverlay.needsLayout = true
         resumeTrackingFullscreenSpace()
     }
@@ -1026,8 +1025,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
-        hudOverlay.updateFullscreenControl(isFullscreen: false)
-        hudOverlay.showStateFeedback("Full screen off", symbol: "arrow.down.right.and.arrow.up.left")
+        hudOverlay.updateFullscreenControl(isFullscreen: false, showFeedback: true)
         hudOverlay.needsLayout = true
         // Un-hide regardless of why we exited (alpha is 1 in normal paths).
         window.alphaValue = 1

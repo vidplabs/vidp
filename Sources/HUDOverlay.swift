@@ -907,13 +907,18 @@ final class HUDOverlayView: NSView {
         }
     }
 
-    func updateFullscreenControl(isFullscreen: Bool) {
+    func updateFullscreenControl(isFullscreen: Bool, showFeedback: Bool = false) {
         let symbol = isFullscreen ? Self.fullscreenExitSymbol : Self.fullscreenEnterSymbol
         fullscreenGlass.button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 15, weight: .medium))
         let action = isFullscreen ? "Exit full screen" : "Enter full screen"
         fullscreenGlass.button.setAccessibilityLabel(action)
         fullscreenGlass.button.toolTip = action
+        if showFeedback {
+            // The dock shows the next action; the toast describes the action just completed.
+            showStateFeedback(isFullscreen ? "Full screen" : "Full screen off",
+                              symbol: isFullscreen ? Self.fullscreenEnterSymbol : Self.fullscreenExitSymbol)
+        }
     }
 
     @objc private func fullscreenTapped() {
