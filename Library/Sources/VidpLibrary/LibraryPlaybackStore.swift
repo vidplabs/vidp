@@ -1,0 +1,147 @@
+// SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+import GRDB
+
+public struct LibraryPlaybackState: Equatable, Sendable {
+    public let position: Double
+    public let duration: Double?
+    public let watched: Bool
+    public let audioTrackID: Int?
+    public let subtitleTrackID: Int?
+
+    public var resumePosition: Double { watched ? 0 : position }
+}
+
+struct LibraryPlaybackStore {
+    typealias State = LibraryPlaybackState
+
+    private static let receiptKey = "legacy-playback-import-v1"
+    let pool: DatabasePool
+
+    /// The receipt and imported rows share one transaction. If the caller
+    /// stops before removing defaults, a retry returns the same cleanup keys.
+    func importLegacy(_ snapshot: @autoclosure () -> LegacyPlaybackSnapshot, now: Date = Date()) throws -> [String] {
+        try pool.write { db in
+            if let receipt = try Data.fetchOne(db, sql: "SELECT value FROM settings_kv WHERE key = ?",
+                                              arguments: [Self.receiptKey]) {
+                return try JSONDecoder().decode([String].self, from: receipt)
+            }
+            let timestamp = now.timeIntervalSince1970
+            var cleanup: [String] = []
+            for entry in snapshot().entries {
+                let id = try Self.ensureMediaFile(path: entry.path, timestamp: timestamp, in: db)
+                try db.execute(sql: """
+                    INSERT INTO playback_state (media_file_id, position, aid, sid, updated_at)
+                    VALUES (?, ?, ?, ?, ?) ON CONFLICT(media_file_id) DO NOTHING
+                    """, arguments: [id, entry.position ?? 0, entry.audioTrackID, entry.subtitleTrackID, timestamp])
+                cleanup.append(contentsOf: entry.sourceKeys)
+            }
+            let receipt = try JSONEncoder().encode(cleanup)
+            try db.execute(sql: "INSERT INTO settings_kv (key, value) VALUES (?, ?)",
+                           arguments: [Self.receiptKey, String(decoding: receipt, as: UTF8.self)])
+            return cleanup
+        }
+    }
+
+    func position(for path: String) throws -> State? {
+        try positions(for: [path])[path]
+    }
+
+    func positions(for paths: [String]) throws -> [String: State] {
+        guard !paths.isEmpty else { return [:] }
+        return try pool.read { db in
+            var result: [String: State] = [:]
+            // Bound SQLite bind parameters and share resolution across each batch.
+            for start in stride(from: 0, to: paths.count, by: 200) {
+                let batch = Array(paths[start..<min(start + 200, paths.count)])
+                let rows = try Row.fetchAll(db, sql: Self.resolvedPathsSQL(count: batch.count) + """
+                    SELECT r.idx, p.position, p.duration, p.watched, p.aid, p.sid
+                    FROM resolved r JOIN playback_state p ON p.media_file_id = r.media_id
+                    """, arguments: StatementArguments(batch))
+                for row in rows {
+                    let index: Int = row["idx"]
+                    result[batch[index]] = State(position: row["position"], duration: row["duration"],
+                        watched: row["watched"], audioTrackID: row["aid"], subtitleTrackID: row["sid"])
+                }
+            }
+            return result
+        }
+    }
+
+    func saveTrack(for path: String, track: LibraryPlaybackSession.Track, id: Int, now: Date = Date()) throws {
+        guard path.hasPrefix("/"), id >= (track == .audio ? 1 : 0) else { return }
+        let timestamp = now.timeIntervalSince1970
+        let column = track == .audio ? "aid" : "sid"
+        try pool.write { db in
+            let mediaID = try Self.ensureMediaFile(path: path, timestamp: timestamp, in: db)
+            try db.execute(sql: """
+                INSERT INTO playback_state (media_file_id, position, \(column), updated_at)
+                VALUES (?, 0, ?, ?)
+                ON CONFLICT(media_file_id) DO UPDATE SET
+                    \(column) = excluded.\(column), updated_at = excluded.updated_at
+                """, arguments: [mediaID, id, timestamp])
+        }
+    }
+
+    func savePosition(for path: String, position: Double, duration: Double, now: Date = Date()) throws {
+        guard path.hasPrefix("/"), position.isFinite, position >= 0, duration.isFinite, duration > 0 else { return }
+        let timestamp = now.timeIntervalSince1970
+        let position = min(position, duration)
+        let watched = position > 0 && (position / duration >= 0.9 || duration - position < 180)
+        try pool.write { db in
+            let id = try Self.ensureMediaFile(path: path, timestamp: timestamp, in: db)
+            try db.execute(sql: """
+                INSERT INTO playback_state (media_file_id, position, duration, watched, last_played_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(media_file_id) DO UPDATE SET
+                    position = excluded.position, duration = excluded.duration, watched = excluded.watched,
+                    last_played_at = excluded.last_played_at, updated_at = excluded.updated_at
+                """, arguments: [id, position, duration, watched, timestamp, timestamp])
+        }
+    }
+
+    private static func mediaFileID(path: String, in db: Database) throws -> Int64? {
+        try Int64.fetchOne(db, sql: resolvedPathsSQL(count: 1) + "SELECT media_id FROM resolved",
+                           arguments: [path])
+    }
+
+    private static func resolvedPathsSQL(count: Int) -> String {
+        let placeholders = (0..<count).map { "(\($0), ?)" }.joined(separator: ", ")
+        // Resolve roots first, then look up the suffix through the existing
+        // (folder_id, rel_path) index. CROSS JOIN fixes the loop order so SQLite
+        // does not start with every media row and reconstruct absolute paths.
+        // Preserve scanned precedence and the lowest media ID on overlapping
+        // roots; prefer that row even if it has no playback state yet.
+        return """
+            WITH requested(idx, path) AS (VALUES \(placeholders)),
+            scanned AS (
+                SELECT r.idx, min(m.id) AS media_id
+                FROM requested r
+                CROSS JOIN library_folder f
+                CROSS JOIN media_file m
+                WHERE substr(r.path, 1, length(rtrim(f.last_known_path, '/')) + 1)
+                        = rtrim(f.last_known_path, '/') || '/'
+                  AND m.folder_id = f.id
+                  AND m.rel_path = substr(r.path, length(rtrim(f.last_known_path, '/')) + 2)
+                GROUP BY r.idx
+            ),
+            resolved AS (
+                SELECT r.idx, coalesce(s.media_id, (
+                    SELECT m.id FROM media_file m
+                    WHERE m.folder_id IS NULL AND m.rel_path = r.path
+                    ORDER BY m.id LIMIT 1
+                )) AS media_id
+                FROM requested r LEFT JOIN scanned s ON s.idx = r.idx
+            )
+
+            """
+    }
+
+    private static func ensureMediaFile(path: String, timestamp: Double, in db: Database) throws -> Int64 {
+        if let existing = try mediaFileID(path: path, in: db) { return existing }
+        try db.execute(sql: "INSERT INTO media_file (rel_path, added_at) VALUES (?, ?)", arguments: [path, timestamp])
+        return db.lastInsertedRowID
+    }
+}

@@ -29,7 +29,8 @@ Vingine is statically linked under Apache-2.0: <https://github.com/vidplabs/ving
 
 The separate VidpLibrary target uses [GRDB.swift](https://github.com/groue/GRDB.swift),
 pinned to 7.10.0, under the [MIT licence](https://github.com/groue/GRDB.swift/blob/v7.10.0/LICENSE).
-This foundation does not link GRDB into the Vidp executable or ship it in the app bundle.
+Vidp links GRDB for Library playback storage. The app bundle includes its licence and checkout
+revision in `Contents/Resources/licenses/grdb/` and its privacy manifest in the GRDB resource bundle.
 
 The updater uses [Sparkle](https://github.com/sparkle-project/Sparkle), which is
 MIT-licensed and includes separately licensed components. The bundle includes

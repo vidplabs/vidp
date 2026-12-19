@@ -40,6 +40,7 @@ struct LibraryDatabase {
     }
 
     private enum RecoveryError: Error {
+        case pendingRecovery
         case invalidMarker
         case missingOriginalAndArchive
     }
@@ -48,6 +49,16 @@ struct LibraryDatabase {
 
     private static func marker(at url: URL) -> URL {
         url.appendingPathExtension("recovery")
+    }
+
+    /// Playback alone cannot finish recovery without the saved folder grants.
+    static func requireNoPendingRecovery(at url: URL) throws {
+        do {
+            _ = try Data(contentsOf: marker(at: url))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return
+        }
+        throw RecoveryError.pendingRecovery
     }
 
     /// Write the recovery marker before moving anything. If both the rollback
