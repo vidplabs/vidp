@@ -56,6 +56,39 @@ final class LibraryPlaybackStoreTests: XCTestCase {
         }
     }
 
+    func testBatchedLookupPreservesScannedAndStandalonePathIdentity() throws {
+        let database = try LibraryDatabase(url: fixtureURL(), migrator: LibrarySchema.migrator)
+        let scanned = "/media/影片/Series/clip.mkv"
+        let adjacent = "/media/影片Extra/Series/clip.mkv"
+        let unplayed = "/media/影片/unplayed.mkv"
+        try database.pool.write { db in
+            try db.execute(sql: """
+                INSERT INTO library_folder (id, bookmark, last_known_path, display_name, added_at)
+                VALUES (1, X'01', '/media/影片///', 'Outer', 1),
+                       (2, X'02', '/media/影片/Series', 'Inner', 1),
+                       (3, X'03', '/media/影片Extra', 'Adjacent', 1);
+                INSERT INTO media_file (id, folder_id, rel_path, added_at)
+                VALUES (1, NULL, ?, 1), (9, 1, 'Series/clip.mkv', 1), (4, 2, 'clip.mkv', 1),
+                       (5, 3, 'Series/clip.mkv', 1), (2, NULL, ?, 1),
+                       (6, 1, 'unplayed.mkv', 1), (7, NULL, '/standalone.mkv', 1);
+                INSERT INTO playback_state (media_file_id, position, updated_at)
+                VALUES (1, 10, 1), (9, 90, 1), (4, 40, 1), (5, 50, 1), (2, 20, 1), (7, 70, 1);
+                """, arguments: [scanned, unplayed])
+        }
+        let store = LibraryPlaybackStore(pool: database.pool)
+        let missing = (0..<400).map { "/absent/\($0).mkv" }
+        let states = try store.positions(for: [scanned, adjacent] + missing + [unplayed, "/standalone.mkv", scanned])
+        XCTAssertEqual(states.mapValues(\.position), [scanned: 40, adjacent: 50, "/standalone.mkv": 70])
+        XCTAssertNil(try store.position(for: unplayed))
+        try store.savePosition(for: scanned, position: 120, duration: 900)
+        try store.savePosition(for: "/new.mkv", position: 60, duration: 900)
+        try database.pool.read { db in
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id = 4"), 120)
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id = 1"), 10)
+        }
+        XCTAssertEqual(try store.position(for: "/new.mkv")?.position, 60)
+    }
+
     func testFailedImportRollsBackRowsAndCleanupReceipt() throws {
         let database = try LibraryDatabase(url: fixtureURL(), migrator: LibrarySchema.migrator)
         try database.pool.write { db in

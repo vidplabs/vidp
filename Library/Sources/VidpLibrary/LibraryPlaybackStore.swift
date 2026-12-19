@@ -46,24 +46,28 @@ struct LibraryPlaybackStore {
     }
 
     func position(for path: String) throws -> State? {
-        try pool.read { try Self.position(for: path, in: $0) }
+        try positions(for: [path])[path]
     }
 
     func positions(for paths: [String]) throws -> [String: State] {
-        try pool.read { db in
+        guard !paths.isEmpty else { return [:] }
+        return try pool.read { db in
             var result: [String: State] = [:]
-            for path in paths { result[path] = try Self.position(for: path, in: db) }
+            // Bound SQLite bind parameters and share resolution across each batch.
+            for start in stride(from: 0, to: paths.count, by: 200) {
+                let batch = Array(paths[start..<min(start + 200, paths.count)])
+                let rows = try Row.fetchAll(db, sql: Self.resolvedPathsSQL(count: batch.count) + """
+                    SELECT r.idx, p.position, p.duration, p.watched, p.aid, p.sid
+                    FROM resolved r JOIN playback_state p ON p.media_file_id = r.media_id
+                    """, arguments: StatementArguments(batch))
+                for row in rows {
+                    let index: Int = row["idx"]
+                    result[batch[index]] = State(position: row["position"], duration: row["duration"],
+                        watched: row["watched"], audioTrackID: row["aid"], subtitleTrackID: row["sid"])
+                }
+            }
             return result
         }
-    }
-
-    private static func position(for path: String, in db: Database) throws -> State? {
-        guard let id = try mediaFileID(path: path, in: db),
-              let row = try Row.fetchOne(db, sql: """
-                SELECT position, duration, watched, aid, sid FROM playback_state WHERE media_file_id = ?
-                """, arguments: [id]) else { return nil }
-        return State(position: row["position"], duration: row["duration"], watched: row["watched"],
-                     audioTrackID: row["aid"], subtitleTrackID: row["sid"])
     }
 
     func saveTrack(for path: String, track: LibraryPlaybackSession.Track, id: Int, now: Date = Date()) throws {
@@ -99,13 +103,40 @@ struct LibraryPlaybackStore {
     }
 
     private static func mediaFileID(path: String, in db: Database) throws -> Int64? {
-        try Int64.fetchOne(db, sql: """
-            SELECT m.id FROM media_file m
-            LEFT JOIN library_folder f ON f.id = m.folder_id
-            WHERE (m.folder_id IS NULL AND m.rel_path = ?)
-                OR (m.folder_id IS NOT NULL AND rtrim(f.last_known_path, '/') || '/' || m.rel_path = ?)
-            ORDER BY m.folder_id IS NULL, m.id LIMIT 1
-            """, arguments: [path, path])
+        try Int64.fetchOne(db, sql: resolvedPathsSQL(count: 1) + "SELECT media_id FROM resolved",
+                           arguments: [path])
+    }
+
+    private static func resolvedPathsSQL(count: Int) -> String {
+        let placeholders = (0..<count).map { "(\($0), ?)" }.joined(separator: ", ")
+        // Resolve roots first, then look up the suffix through the existing
+        // (folder_id, rel_path) index. CROSS JOIN fixes the loop order so SQLite
+        // does not start with every media row and reconstruct absolute paths.
+        // Preserve scanned precedence and the lowest media ID on overlapping
+        // roots; prefer that row even if it has no playback state yet.
+        return """
+            WITH requested(idx, path) AS (VALUES \(placeholders)),
+            scanned AS (
+                SELECT r.idx, min(m.id) AS media_id
+                FROM requested r
+                CROSS JOIN library_folder f
+                CROSS JOIN media_file m
+                WHERE substr(r.path, 1, length(rtrim(f.last_known_path, '/')) + 1)
+                        = rtrim(f.last_known_path, '/') || '/'
+                  AND m.folder_id = f.id
+                  AND m.rel_path = substr(r.path, length(rtrim(f.last_known_path, '/')) + 2)
+                GROUP BY r.idx
+            ),
+            resolved AS (
+                SELECT r.idx, coalesce(s.media_id, (
+                    SELECT m.id FROM media_file m
+                    WHERE m.folder_id IS NULL AND m.rel_path = r.path
+                    ORDER BY m.id LIMIT 1
+                )) AS media_id
+                FROM requested r LEFT JOIN scanned s ON s.idx = r.idx
+            )
+
+            """
     }
 
     private static func ensureMediaFile(path: String, timestamp: Double, in db: Database) throws -> Int64 {
