@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import CMPV
-import Darwin
 import Foundation
 
 enum HUDQueueDurationProbe {
@@ -18,11 +17,13 @@ enum HUDQueueDurationProbe {
             guard mpv_set_option_string(handle, key, value) >= 0 else { return nil }
         }
         guard mpv_initialize(handle) >= 0 else { return nil }
-        let allocated = ["loadfile", path].map { strdup($0) }
-        defer { for pointer in allocated { free(pointer) } }
-        guard allocated.allSatisfy({ $0 != nil }) else { return nil }
-        var command = allocated.map { $0.map { UnsafePointer($0) } } + [nil]
-        guard command.withUnsafeMutableBufferPointer({ mpv_command(handle, $0.baseAddress) }) >= 0 else { return nil }
+        let result = "loadfile".withCString { loadfile in
+            path.withCString { filename in
+                var command: [UnsafePointer<CChar>?] = [loadfile, filename, nil]
+                return mpv_command(handle, &command)
+            }
+        }
+        guard result >= 0 else { return nil }
         let deadline = ProcessInfo.processInfo.systemUptime + 2
         while ProcessInfo.processInfo.systemUptime < deadline {
             guard let event = mpv_wait_event(handle, 0.05)?.pointee else { return nil }
