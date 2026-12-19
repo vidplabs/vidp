@@ -16,8 +16,7 @@ struct LibraryDatabase {
     static func defaultURL(fileManager: FileManager = .default) throws -> URL {
         try fileManager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                             appropriateFor: nil, create: false)
-            .appendingPathComponent("com.vidp.vidp", isDirectory: true)
-            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Vidp", isDirectory: true)
             .appendingPathComponent("Library.sqlite", isDirectory: false)
     }
 

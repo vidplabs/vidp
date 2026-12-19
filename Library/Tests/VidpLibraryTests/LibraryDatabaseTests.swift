@@ -25,6 +25,19 @@ final class LibraryDatabaseTests: XCTestCase {
         XCTAssertEqual(values, ["saved"])
     }
 
+    func testDefaultDatabaseLocationUsesVidpApplicationSupport() throws {
+        let url = try LibraryDatabase.defaultURL()
+        XCTAssertEqual(url.pathComponents.suffix(3), ["Application Support", "Vidp", "Library.sqlite"])
+    }
+
+    func testServiceUsesInjectedDatabaseLocation() async throws {
+        let url = try fixtureDirectory().appendingPathComponent("Library.sqlite")
+        let service = try LibraryService(databaseURL: url, migrator: DatabaseMigrator())
+        let location = await service.databaseURL
+        XCTAssertEqual(location, url)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+    }
+
     func testInvalidDatabaseIsNotReplacedOrDeletedOnOpen() throws {
         let url = try fixtureDirectory().appendingPathComponent("Library.sqlite")
         let fixture = Data("not a SQLite file".utf8)
