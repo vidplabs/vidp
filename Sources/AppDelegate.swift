@@ -29,7 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var explicitPlaylist: [HUDPlaylistSource]?
     private var reopenQueueAfterLoad = false
     private var pendingPlaylistFeedback: HUDQueueSnapshot.Item?
-    private let queueCompletion = HUDQueueCompletion()
+    private let queueProgress = HUDQueueProgress()
     private var loadedQueuePath: String?
     private var sleepActivity: NSObjectProtocol?
     private var updaterController: SPUStandardUpdaterController?
@@ -1052,7 +1052,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private func recordQueueDeparture(reachedEnd: Bool = false) {
         guard let path = loadedQueuePath, let playerView, path == currentFilePath else { return }
         loadedQueuePath = nil
-        queueCompletion.recordDeparture(path: path, position: playerView.doubleProperty("time-pos"),
+        queueProgress.recordDeparture(path: path, position: playerView.doubleProperty("time-pos"),
                                         duration: playerView.doubleProperty("duration"), reachedEnd: reachedEnd)
     }
 
@@ -1264,15 +1264,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     private func currentQueueSnapshot() -> HUDQueueSnapshot? {
         guard let currentFilePath else { return nil }
-        return HUDQueueSnapshot(paths: adjacentFiles()?.0 ?? [], currentPath: currentFilePath,
-                                completed: queueCompletion.completed)
+        let paths = adjacentFiles()?.0 ?? [currentFilePath]
+        let savedPositions = paths.reduce(into: [String: Double]()) { result, path in
+            result[path] = UserDefaults.standard.object(forKey: "pos:\(path)") as? Double
+        }
+        return HUDQueueSnapshot(paths: paths, currentPath: currentFilePath,
+                                progress: queueProgress.fractions, savedPositions: savedPositions)
     }
 
     func playerDidFileLoad() {
         guard let path = currentFilePath else { return }
         if playerView.currentPath == path {
             loadedQueuePath = path
-            queueCompletion.applyPendingOnOpen()
         }
         hudOverlay.setFileLoaded(true)
         hudOverlay.refreshTrackButtons()
