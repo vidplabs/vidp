@@ -106,27 +106,31 @@ final class HUDQueueSidebarTests: XCTestCase {
     }
 
     @MainActor
-    func testCompletedRowUsesOnlyATrailingIconAndStillAnnouncesDone() throws {
+    func testRowsShowPartialAndLiveProgressWithoutADoneBadge() throws {
         _ = NSApplication.shared
         let sidebar = HUDQueueSidebar()
         let files = (1...3).map { "/fake/Video \($0).mp4" }
-        sidebar.update(HUDQueueSnapshot(paths: files, currentPath: files[1], completed: [files[0]]),
-                       currentDuration: nil)
+        sidebar.update(HUDQueueSnapshot(paths: files, currentPath: files[1], progress: [files[0]: 0.8]),
+                       currentDuration: 100)
+        sidebar.updatePlayingProgress(position: 25, duration: 100)
         sidebar.frame = sidebar.fittedFrame(in: NSRect(x: 0, y: 0, width: 320, height: 420))
         sidebar.layoutSubtreeIfNeeded()
         func children(_ view: NSView) -> [NSView] {
             view.subviews.flatMap { [$0] + children($0) }
         }
-        let indicators = children(sidebar).filter { $0.identifier?.rawValue == "HUDQueueDoneIndicator" }
-        XCTAssertEqual(indicators.count, 1)
-        let icon = try XCTUnwrap(indicators.first as? NSImageView)
-        XCTAssertNotNil(icon.image)
-        let row = try XCTUnwrap(icon.superview as? NSButton)
+        let lines = children(sidebar).compactMap { $0 as? HUDQueueSidebar.QueueProgressLine }
+        XCTAssertEqual(lines.count, 3)
+        XCTAssertEqual(lines[0].fraction, 0.8)
+        XCTAssertEqual(lines[1].fraction, 0.25)
+        XCTAssertTrue(lines[2].isHidden)
+        let row = try XCTUnwrap(lines[0].superview as? NSButton)
         XCTAssertEqual(row.accessibilityLabel(), "Video 1")
-        XCTAssertEqual(row.accessibilityValue() as? String, "Done")
-        XCTAssertEqual(icon.alignmentRect(forFrame: icon.frame).maxX, row.bounds.maxX - 10, accuracy: 0.1)
-        XCTAssertFalse(children(row).compactMap { $0 as? NSTextField }.contains { $0.stringValue == "Done" })
-        XCTAssertNil(icon.hitTest(.zero))
+        XCTAssertEqual(row.accessibilityValue() as? String, "Earlier, 80% played")
+        let bottomGap = row.isFlipped ? row.bounds.maxY - lines[0].frame.maxY : lines[0].frame.minY - row.bounds.minY
+        XCTAssertEqual(bottomGap, 0, accuracy: 0.1)
+        XCTAssertEqual(lines[0].frame.minX - row.bounds.minX, 8, accuracy: 0.1)
+        XCTAssertEqual(row.bounds.maxX - lines[0].frame.maxX, 8, accuracy: 0.1)
+        XCTAssertNil(lines[0].hitTest(.zero))
     }
 
     func testQueueDoesNotOverlapHUDInShortWindows() {

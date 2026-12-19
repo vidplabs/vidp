@@ -994,6 +994,8 @@ final class HUDOverlayView: NSView {
         queueSidebar = sidebar
         addSubview(sidebar, positioned: .above, relativeTo: nil)
         sidebar.update(snapshot, currentDuration: playerView?.doubleProperty("duration"))
+        sidebar.updatePlayingProgress(position: playerView?.doubleProperty("time-pos"),
+                                      duration: playerView?.doubleProperty("duration"))
         sidebar.frame = sidebar.fittedFrame(in: frame)
         window?.makeFirstResponder(sidebar)
         queueGlass.button.setAccessibilityValue("Open")
@@ -1148,6 +1150,7 @@ final class HUDOverlayView: NSView {
         guard let pv = playerView, !isScrubbing else { return }
         let pos = pv.doubleProperty("time-pos") ?? 0
         let dur = pv.doubleProperty("duration") ?? 0
+        queueSidebar?.updatePlayingProgress(position: pos, duration: dur)
         let canSeek = dur.isFinite && dur > 0
         if progressBar.isEnabled != canSeek { progressBar.isEnabled = canSeek }
         progressBar.mediaDuration = dur

@@ -19,6 +19,8 @@ final class HUDQueueSidebar: NSView {
     private var durationTask: Task<Void, Never>?
     private var snapshot: HUDQueueSnapshot?
     private var rowButtons: [NSButton] = []
+    private var playingProgress: (NSButton, QueueProgressLine)?
+    private var playingFraction: Double?
     var onClose: (() -> Void)?
     var onSelect: ((String) -> Void)?
     override var acceptsFirstResponder: Bool { true }
@@ -137,9 +139,11 @@ final class HUDQueueSidebar: NSView {
         durationTask?.cancel()
         for row in rows.arrangedSubviews { rows.removeArrangedSubview(row); row.removeFromSuperview() }
         rowButtons.removeAll()
+        playingProgress = nil
+        playingFraction = nil
         count.stringValue = "\(snapshot.items.count)"
         count.setAccessibilityLabel("\(snapshot.items.count) item\(snapshot.items.count == 1 ? "" : "s") in playlist")
-        var durationRows: [(HUDQueueSnapshot.Item, NSButton, NSTextField)] = []
+        var durationRows: [(HUDQueueSnapshot.Item, NSButton, NSTextField, QueueProgressLine)] = []
         var playingButton: NSButton?
         for (index, item) in snapshot.items.enumerated() {
             let button = HUDPointingButton(title: "", target: self, action: #selector(selectItem(_:)))
@@ -179,29 +183,26 @@ final class HUDQueueSidebar: NSView {
                 title.widthAnchor.constraint(equalTo: text.widthAnchor),
                 details.widthAnchor.constraint(equalTo: text.widthAnchor),
             ])
-            if item.status == .watched {
-                let indicator = Self.makeDoneIndicator()
-                button.addSubview(indicator)
-                NSLayoutConstraint.activate([
-                    indicator.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -10),
-                    indicator.centerYAnchor.constraint(equalTo: button.centerYAnchor),
-                    indicator.widthAnchor.constraint(equalToConstant: 16),
-                    indicator.heightAnchor.constraint(equalToConstant: 16),
-                    text.trailingAnchor.constraint(equalTo: indicator.leadingAnchor, constant: -8),
-                ])
-            } else {
-                text.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -8).isActive = true
-            }
-            Self.updateRow(item, button: button, details: details,
+            let line = QueueProgressLine()
+            button.addSubview(line)
+            NSLayoutConstraint.activate([
+                text.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -8),
+                line.leadingAnchor.constraint(equalTo: button.leadingAnchor, constant: Self.gap),
+                line.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -Self.gap),
+                line.bottomAnchor.constraint(equalTo: button.bottomAnchor),
+                line.heightAnchor.constraint(equalToConstant: 2),
+            ])
+            Self.updateRow(item, button: button, details: details, line: line,
                            duration: item.isPlaying ? currentDuration : nil)
             if item.isPlaying {
                 button.action = nil
                 button.target = nil
                 button.isEnabled = false
                 playingButton = button
+                playingProgress = (button, line)
             } else {
                 rowButtons.append(button)
-                durationRows.append((item, button, details))
+                durationRows.append((item, button, details, line))
             }
             rows.addArrangedSubview(button)
             button.widthAnchor.constraint(equalTo: rows.widthAnchor).isActive = true
@@ -219,7 +220,7 @@ final class HUDQueueSidebar: NSView {
             }
         }
         durationTask = Task { @MainActor [weak self] in
-            for (item, button, details) in durationRows {
+            for (item, button, details, line) in durationRows {
                 if Task.isCancelled { return }
                 let path = item.path
                 let asset = AVURLAsset(url: URL(fileURLWithPath: path))
@@ -228,30 +229,37 @@ final class HUDQueueSidebar: NSView {
                     seconds = await Task.detached(priority: .utility) { HUDQueueDurationProbe.measure(path) }.value
                 }
                 guard !Task.isCancelled, self != nil else { return }
-                Self.updateRow(item, button: button, details: details, duration: seconds)
+                Self.updateRow(item, button: button, details: details, line: line, duration: seconds)
             }
         }
     }
 
-    private static func makeDoneIndicator() -> NSView {
-        let icon = QueueStatusIcon()
-        icon.image = NSImage(systemSymbolName: "checkmark.circle", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
-        icon.identifier = NSUserInterfaceItemIdentifier("HUDQueueDoneIndicator")
-        icon.contentTintColor = .secondaryLabelColor
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        icon.setAccessibilityHidden(true) // The row already announces Done.
-        return icon
+    func updatePlayingProgress(position: Double?, duration: Double?) {
+        guard let (button, line) = playingProgress,
+              let value = HUDQueueProgress.fraction(position: position, duration: duration),
+              value != playingFraction else { return }
+        playingFraction = value
+        line.fraction = value
+        let accessibility = Self.accessibilityStatus(.playing, progress: value)
+        if button.accessibilityValue() as? String != accessibility {
+            button.setAccessibilityValue(accessibility)
+        }
     }
 
     private static func updateRow(_ item: HUDQueueSnapshot.Item, button: NSButton,
-                                  details: NSTextField, duration: Double?) {
+                                  details: NSTextField, line: QueueProgressLine, duration: Double?) {
         let time = durationLabel(duration)
-        let status = item.status == .watched ? nil : item.status.rawValue
-        details.stringValue = [item.metadata, status, time].compactMap { $0 }.joined(separator: " · ")
+        let fraction = item.progress ?? HUDQueueProgress.fraction(position: item.savedPosition, duration: duration)
+        line.fraction = fraction
+        details.stringValue = [item.metadata, item.status.rawValue, time].compactMap { $0 }.joined(separator: " · ")
         details.isHidden = details.stringValue.isEmpty
-        button.setAccessibilityValue(item.status.rawValue)
+        button.setAccessibilityValue(accessibilityStatus(item.status, progress: fraction))
         button.setAccessibilityHelp([item.metadata, time].compactMap { $0 }.joined(separator: ", "))
+    }
+
+    private static func accessibilityStatus(_ status: HUDQueueSnapshot.Status, progress: Double?) -> String {
+        guard let progress else { return status.rawValue }
+        return "\(status.rawValue), \(progress.formatted(.percent.precision(.fractionLength(0)))) played"
     }
 
     static func durationLabel(_ duration: Double?) -> String? {
@@ -270,8 +278,33 @@ final class HUDQueueSidebar: NSView {
         if !item.isPlaying { onSelect?(item.path) }
     }
 
-    private final class QueueStatusIcon: NSImageView {
+    final class QueueProgressLine: NSView {
+        var fraction: Double? {
+            didSet { isHidden = !(fraction.map { $0.isFinite && $0 > 0 } ?? false); needsDisplay = true }
+        }
+
+        init() {
+            super.init(frame: .zero)
+            identifier = NSUserInterfaceItemIdentifier("HUDQueueProgressLine")
+            translatesAutoresizingMaskIntoConstraints = false
+            setAccessibilityHidden(true)
+            isHidden = true
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func draw(_ dirtyRect: NSRect) {
+            guard let fraction, fraction.isFinite, fraction > 0 else { return }
+            NSColor.white.withAlphaComponent(0.18).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 1, yRadius: 1).fill()
+            var filled = bounds
+            filled.size.width *= min(1, fraction)
+            NSColor.white.setFill()
+            NSBezierPath(roundedRect: filled, xRadius: min(1, filled.width / 2), yRadius: 1).fill()
+        }
     }
 
     private final class QueueDocumentView: NSView {
