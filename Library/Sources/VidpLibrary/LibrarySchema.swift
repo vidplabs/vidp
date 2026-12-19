@@ -1,0 +1,124 @@
+// SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import GRDB
+
+enum LibrarySchema {
+    static var migrator: DatabaseMigrator {
+        var migrator = DatabaseMigrator()
+        migrator.registerMigration("library-v1") { db in
+            try db.execute(sql: """
+                CREATE TABLE library_folder (
+                    id INTEGER PRIMARY KEY,
+                    bookmark BLOB NOT NULL,
+                    is_security_scoped INTEGER NOT NULL DEFAULT 1 CHECK(is_security_scoped IN (0,1)),
+                    last_known_path TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    content_hint TEXT NOT NULL DEFAULT 'mixed' CHECK(content_hint IN ('mixed','movies','tv','other')),
+                    volume_uuid TEXT,
+                    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+                    added_at REAL NOT NULL,
+                    last_scan_at REAL,
+                    fsevents_last_id INTEGER
+                );
+                CREATE TABLE show (
+                    id INTEGER PRIMARY KEY,
+                    provider TEXT, provider_id TEXT,
+                    title TEXT NOT NULL, original_title TEXT, sort_title TEXT, year INTEGER,
+                    overview TEXT, status TEXT, genres TEXT,
+                    poster_path TEXT, backdrop_path TEXT, logo_path TEXT,
+                    vote_avg REAL, fetched_at REAL, lang TEXT,
+                    UNIQUE(provider, provider_id)
+                );
+                CREATE TABLE season (
+                    id INTEGER PRIMARY KEY,
+                    show_id INTEGER NOT NULL REFERENCES show(id) ON DELETE CASCADE,
+                    number INTEGER NOT NULL, name TEXT, overview TEXT, poster_path TEXT,
+                    episode_count INTEGER, fetched_at REAL,
+                    UNIQUE(show_id, number)
+                );
+                CREATE TABLE item (
+                    id INTEGER PRIMARY KEY,
+                    kind TEXT NOT NULL CHECK(kind IN ('movie','episode','other')),
+                    show_id INTEGER REFERENCES show(id) ON DELETE SET NULL,
+                    season_number INTEGER, episode_number INTEGER, episode_end INTEGER,
+                    provider TEXT, provider_id TEXT,
+                    title TEXT NOT NULL, original_title TEXT, sort_title TEXT,
+                    year INTEGER, release_date TEXT, runtime REAL, overview TEXT, genres TEXT,
+                    poster_path TEXT, backdrop_path TEXT, still_path TEXT,
+                    vote_avg REAL, imdb_id TEXT,
+                    match_state TEXT NOT NULL DEFAULT 'unmatched'
+                        CHECK(match_state IN ('exact','auto','manual','needs_review','unmatched','other')),
+                    match_score REAL, locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0,1)),
+                    fetched_at REAL, lang TEXT,
+                    UNIQUE(kind, provider, provider_id)
+                );
+                CREATE TABLE media_file (
+                    id INTEGER PRIMARY KEY,
+                    folder_id INTEGER REFERENCES library_folder(id) ON DELETE SET NULL,
+                    rel_path TEXT NOT NULL, file_resource_id BLOB, size INTEGER, mtime REAL, fingerprint BLOB,
+                    state TEXT NOT NULL DEFAULT 'present'
+                        CHECK(state IN ('present','offline','missing','ignored')),
+                    missing_since REAL, added_at REAL NOT NULL,
+                    duration REAL, width INTEGER, height INTEGER, video_codec TEXT, hdr TEXT,
+                    audio_langs TEXT, sub_langs TEXT, probed_at REAL, parsed TEXT,
+                    item_id INTEGER REFERENCES item(id) ON DELETE SET NULL,
+                    UNIQUE(folder_id, rel_path)
+                );
+                CREATE INDEX media_standalone_path ON media_file(rel_path) WHERE folder_id IS NULL;
+                CREATE INDEX media_file_item ON media_file(item_id);
+                CREATE INDEX media_file_fingerprint ON media_file(fingerprint);
+                CREATE INDEX item_show_episode ON item(show_id, season_number, episode_number);
+                CREATE TABLE credit (
+                    owner_type TEXT NOT NULL CHECK(owner_type IN ('item','show')),
+                    owner_id INTEGER NOT NULL,
+                    person_provider_id TEXT, name TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK(role IN ('cast','director','writer','creator')),
+                    character TEXT, ord INTEGER, profile_path TEXT
+                );
+                CREATE INDEX credit_owner ON credit(owner_type, owner_id, role, ord);
+                CREATE TRIGGER delete_item_credits AFTER DELETE ON item BEGIN
+                    DELETE FROM credit WHERE owner_type = 'item' AND owner_id = old.id;
+                END;
+                CREATE TRIGGER delete_show_credits AFTER DELETE ON show BEGIN
+                    DELETE FROM credit WHERE owner_type = 'show' AND owner_id = old.id;
+                END;
+                CREATE TABLE playback_state (
+                    media_file_id INTEGER PRIMARY KEY REFERENCES media_file(id) ON DELETE CASCADE,
+                    position REAL NOT NULL DEFAULT 0, duration REAL,
+                    watched INTEGER NOT NULL DEFAULT 0 CHECK(watched IN (0,1)),
+                    play_count INTEGER NOT NULL DEFAULT 0, last_played_at REAL,
+                    aid INTEGER, sid INTEGER, speed REAL, updated_at REAL NOT NULL
+                );
+                CREATE INDEX playback_state_last_played ON playback_state(last_played_at);
+                CREATE TABLE artwork (
+                    url TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, local_path TEXT NOT NULL,
+                    bytes INTEGER NOT NULL, fetched_at REAL NOT NULL, last_access_at REAL NOT NULL
+                );
+                CREATE INDEX artwork_last_access ON artwork(last_access_at);
+                CREATE TABLE settings_kv (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+
+                CREATE VIEW search_item_content AS
+                    SELECT i.id AS id, i.title, i.original_title, s.title AS show_title,
+                        (SELECT group_concat(c.name, ' ') FROM credit c
+                         WHERE c.role = 'cast' AND ((c.owner_type = 'item' AND c.owner_id = i.id)
+                           OR (c.owner_type = 'show' AND c.owner_id = i.show_id))) AS cast_names,
+                        (SELECT group_concat(m.rel_path, ' ') FROM media_file m
+                         WHERE m.item_id = i.id AND m.folder_id IS NOT NULL) AS filename
+                    FROM item i LEFT JOIN show s ON s.id = i.show_id;
+                CREATE VIRTUAL TABLE search_fts USING fts5(
+                    title, original_title, show_title, cast_names, filename,
+                    content='search_item_content', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+                );
+                """)
+        }
+        return migrator
+    }
+
+    /// A one-row-per-item external-content projection keeps joined search fields
+    /// out of the item table. Future index writers can update an affected item
+    /// in the same transaction; whole-index rebuild is available for recovery.
+    static func rebuildSearchIndex(in db: Database) throws {
+        try db.execute(sql: "INSERT INTO search_fts(search_fts) VALUES ('rebuild')")
+    }
+}
