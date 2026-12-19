@@ -138,7 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             self?.window.toggleFullScreen(nil)
         }
         hudOverlay.onBack = { [weak self] in self?.closeCurrentVideo() }
-        hudOverlay.onSupport = { [weak self] in self?.openSupportLink() }
+        hudOverlay.onSupport = { [weak self] in self?.showSupportDialog() }
         hudOverlay.queueSnapshot = { [weak self] in self?.currentQueueSnapshot() }
         hudOverlay.onQueueSelection = { [weak self] path in
             guard let self, let item = self.currentQueueSnapshot()?.items.first(where: { $0.path == path && !$0.isPlaying })
@@ -223,7 +223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let updatesItem = appMenu.addItem(withTitle: "Check for Updates\u{2026}", action: #selector(checkForUpdates), keyEquivalent: "")
         updatesItem.target = self
         updatesItem.image = menuIcon("arrow.triangle.2.circlepath")
-        let supportItem = appMenu.addItem(withTitle: "Buy Me a Coffee\u{2026}", action: #selector(openSupportLink), keyEquivalent: "")
+        let supportItem = appMenu.addItem(withTitle: "Buy Me a Coffee\u{2026}", action: #selector(showSupportDialog), keyEquivalent: "")
         supportItem.target = self
         supportItem.image = menuIcon("heart")
         appMenu.addItem(.separator())
@@ -891,8 +891,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         updaterController?.checkForUpdates(nil)
     }
 
-    @objc private func openSupportLink() {
-        NSWorkspace.shared.open(Self.supportURL)
+    @objc private func showSupportDialog() {
+        guard let window, window.attachedSheet == nil, NSApp.modalWindow == nil else { return }
+        hudVideoClick.cancel()
+        let alert = makeAlert()
+        HUDSupportDialog.configure(alert)
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak window, weak alert] event in
+            guard let window, let alert, NSApp.modalWindow === alert.window,
+                  event.window === window else { return event }
+            NSApp.stopModal(withCode: .alertSecondButtonReturn)
+            return nil
+        }
+        defer { if let monitor { NSEvent.removeMonitor(monitor) } }
+        let response = runModalPaused { alert.runModal() }
+        if response == .alertFirstButtonReturn { NSWorkspace.shared.open(Self.supportURL) }
     }
 
     func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
