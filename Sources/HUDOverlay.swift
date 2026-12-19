@@ -177,6 +177,7 @@ final class HUDOverlayView: NSView {
     private var metadataWidthConstraint: NSLayoutConstraint!
     private var dockBottomConstraint: NSLayoutConstraint!
     private(set) var feedbackDockTopAnchor: NSLayoutYAxisAnchor!
+    private(set) var feedbackHeaderBottomAnchor: NSLayoutYAxisAnchor!
     private var transportCenterConstraint: NSLayoutConstraint!
     private var supportControl: NSView!
     private var playGlass: HUDControlSurface!
@@ -300,6 +301,7 @@ final class HUDOverlayView: NSView {
         header.alignment = .centerY
         header.translatesAutoresizingMaskIntoConstraints = false
         addSubview(header)
+        feedbackHeaderBottomAnchor = header.bottomAnchor
         headerTopConstraint = header.topAnchor.constraint(equalTo: topAnchor, constant: HUDMetrics.inset)
         metadataWidthConstraint = metadataCapsule.widthAnchor.constraint(equalToConstant: 2 * HUDMetadataCapsule.horizontalPadding)
         metadataWidthConstraint.priority = .defaultHigh
@@ -1247,12 +1249,7 @@ final class HUDOverlayView: NSView {
     }
 
     func toggleHUDVisibility() {
-        let wasVisible = controlsVisible
-        applyVideoClickVisibility(!wasVisible)
-        if controlsVisible != wasVisible {
-            showStateFeedback(controlsVisible ? "Controls shown" : "Controls hidden",
-                              symbol: controlsVisible ? "eye" : "eye.slash")
-        }
+        applyVideoClickVisibility(!controlsVisible)
     }
 
     /// Return whether Escape closed a nonmodal HUD panel.
@@ -1270,6 +1267,7 @@ final class HUDOverlayView: NSView {
 
     private func applyVideoClickVisibility(_ shouldShow: Bool) {
         guard isFileLoaded else { return }
+        let wasVisible = controlsVisible
         if shouldShow {
             revealControls()
         } else if controlsVisible {
@@ -1279,6 +1277,10 @@ final class HUDOverlayView: NSView {
                 window?.makeFirstResponder(playerView)
             }
             hideHUD(explicit: true)
+        }
+        if controlsVisible != wasVisible {
+            showStateFeedback(controlsVisible ? "Controls shown" : "Controls hidden",
+                              symbol: controlsVisible ? "eye" : "eye.slash")
         }
     }
 

@@ -23,6 +23,39 @@ final class HUDFeedbackPillTests: XCTestCase {
     }
 
     @MainActor
+    func testDeferredVideoClickShowsVisibilityFeedback() throws {
+        _ = NSApplication.shared
+        try XCTSkipIf(NSWorkspace.shared.isVoiceOverEnabled)
+        let hud = HUDOverlayView(frame: NSRect(x: 0, y: 0, width: 800, height: 520))
+        let click = HUDVideoClick()
+        hud.setFileLoaded(true)
+        hud.setPaused(true)
+        hud.revealControls()
+        defer { hud.setFileLoaded(false) }
+
+        let hide = hud.captureVideoClickAction()
+        let applied = expectation(description: "Single click toggles after the delay")
+        click.schedule(after: 0.02) {
+            hide()
+            XCTAssertFalse(hud.controlsVisible)
+            XCTAssertEqual(hud.stateFeedback.displayedText, "Controls hidden")
+            applied.fulfill()
+        }
+        XCTAssertTrue(hud.controlsVisible)
+        XCTAssertTrue(hud.stateFeedback.isHidden)
+        wait(for: [applied], timeout: 1)
+
+        hud.stateFeedback.dismiss()
+        hide()
+        XCTAssertTrue(hud.stateFeedback.isHidden, "A no-op click must not announce a state change")
+
+        hud.captureVideoClickAction()()
+        XCTAssertTrue(hud.controlsVisible)
+        XCTAssertTrue(hud.isPaused)
+        XCTAssertEqual(hud.stateFeedback.displayedText, "Controls shown")
+    }
+
+    @MainActor
     func testFeedbackDoesNotRevealHiddenControlsAndClearsOnHome() throws {
         _ = NSApplication.shared
         try XCTSkipIf(NSWorkspace.shared.isVoiceOverEnabled)

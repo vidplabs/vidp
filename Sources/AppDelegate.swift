@@ -156,18 +156,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         // Feedback is not a descendant of the fading HUD.
         let playbackFeedback = hudOverlay.playbackFeedback
         playerContainer.addSubview(playbackFeedback)
-        let stateFeedback = hudOverlay.stateFeedback
-        playerView.addSubview(stateFeedback)
         NSLayoutConstraint.activate([
             playbackFeedback.centerXAnchor.constraint(equalTo: playerContainer.centerXAnchor),
-            playbackFeedback.bottomAnchor.constraint(equalTo: hudOverlay.feedbackDockTopAnchor, constant: -8),
+            playbackFeedback.bottomAnchor.constraint(equalTo: hudOverlay.feedbackDockTopAnchor, constant: -HUDMetrics.smallGap),
             playbackFeedback.leadingAnchor.constraint(greaterThanOrEqualTo: playerContainer.leadingAnchor, constant: 8),
             playbackFeedback.trailingAnchor.constraint(lessThanOrEqualTo: playerContainer.trailingAnchor, constant: -8),
-            stateFeedback.centerXAnchor.constraint(equalTo: playerView.centerXAnchor),
-            stateFeedback.topAnchor.constraint(equalTo: playerView.topAnchor, constant: 18),
-            stateFeedback.leadingAnchor.constraint(greaterThanOrEqualTo: playerView.leadingAnchor, constant: 8),
-            stateFeedback.trailingAnchor.constraint(lessThanOrEqualTo: playerView.trailingAnchor, constant: -8),
         ])
+        placeStateFeedback(inPiP: false)
 
         setupRemoteCommands()
         restoreVolume()
@@ -536,6 +531,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
     }
 
+    private func placeStateFeedback(inPiP: Bool) {
+        let feedback = hudOverlay.stateFeedback
+        let parent: NSView = inPiP ? playerView : playerContainer
+        guard feedback.superview !== parent else { return }
+        feedback.removeFromSuperview()
+        // In the player the toast sits above the HUD scrim. In native PiP
+        // it travels with the video, which has no HUD header to anchor to.
+        parent.addSubview(feedback)
+        let top = inPiP ? parent.topAnchor : hudOverlay.feedbackHeaderBottomAnchor!
+        NSLayoutConstraint.activate([
+            feedback.topAnchor.constraint(equalTo: top, constant: inPiP ? 18 : HUDMetrics.smallGap),
+            feedback.centerXAnchor.constraint(equalTo: parent.centerXAnchor),
+            feedback.leadingAnchor.constraint(greaterThanOrEqualTo: parent.leadingAnchor, constant: 8),
+            feedback.trailingAnchor.constraint(lessThanOrEqualTo: parent.trailingAnchor, constant: -8),
+        ])
+    }
+
     private func enterPiP(automatic: Bool = false) {
         guard !isPiPActive, pipController == nil else { return }
         isPiPActive = true
@@ -554,6 +566,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         vc.view = playerView
         pipVideo = vc
 
+        placeStateFeedback(inPiP: true)
         pip.presentAsPicture(inPicture: vc)
         hudOverlay.showStateFeedback("Picture in Picture on", symbol: "pip.enter")
         // An ordered window keeps its fullscreen Space, and lets us see when
@@ -646,6 +659,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             playerView.topAnchor.constraint(equalTo: playerContainer.topAnchor),
             playerView.bottomAnchor.constraint(equalTo: playerContainer.bottomAnchor),
         ])
+        placeStateFeedback(inPiP: false)
         hudOverlay.playbackFeedback.dismiss()
 
         if bringForward {
