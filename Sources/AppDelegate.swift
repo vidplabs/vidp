@@ -25,7 +25,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var isPaused = true
     private var currentFilePath: String?
     private var positionTimer: Timer?
-    private var pendingFilePath: String?
+    private var pendingFilePaths: [String] = []
+    private var explicitPlaylist: [HUDPlaylistSource]?
+    private var reopenQueueAfterLoad = false
+    private let queueCompletion = HUDQueueCompletion()
+    private var loadedQueuePath: String?
     private var sleepActivity: NSObjectProtocol?
     private var updaterController: SPUStandardUpdaterController?
     private let vidExts: Set<String> = ["mp4", "mkv", "webm", "mov", "m4v", "avi"]
@@ -134,6 +138,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
         hudOverlay.onBack = { [weak self] in self?.closeCurrentVideo() }
         hudOverlay.onSupport = { [weak self] in self?.openSupportLink() }
+        hudOverlay.queueSnapshot = { [weak self] in self?.currentQueueSnapshot() }
+        hudOverlay.onQueueSelection = { [weak self] path in
+            guard let self, self.currentQueueSnapshot()?.items.contains(where: { $0.path == path && !$0.isPlaying }) == true
+            else { return }
+            self.open(path: path, advancingPlaylist: true)
+        }
         playerContainer.addSubview(hudOverlay)
         NSLayoutConstraint.activate([
             hudOverlay.leadingAnchor.constraint(equalTo: playerContainer.leadingAnchor),
@@ -194,13 +204,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         // pendingFilePath (Open With) wins over the CLI arg; without mpv there is
         // no size/file/error event to ever show the window, so load() no-ops.
         let launchFile = UpdatePlaybackHandoff().takeLaunchFile(
-            explicit: pendingFilePath ?? cliFile,
+            explicit: pendingFilePaths.first ?? cliFile,
             currentBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         )
         if let launchFile, mpvReady {
-            pendingFilePath = nil
+            let requestedPaths = pendingFilePaths
+            pendingFilePaths.removeAll()
             playerView.hideOverlay()
-            open(path: launchFile)
+            if requestedPaths.isEmpty { open(path: launchFile) }
+            else { open(paths: requestedPaths) }
         } else {
             revealHomepage()
         }
@@ -395,17 +407,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     // Finder "Open With" sends files here (odoc Apple Event).
     func application(_ application: NSApplication, openFiles files: [String]) {
-        if hudOverlay != nil {
-            open(path: files[0])
-        } else {
-            pendingFilePath = files[0]
-        }
+        guard !files.isEmpty else { return }
+        if hudOverlay != nil { open(paths: files) }
+        else { pendingFilePaths = files }
     }
 
     @objc func openDocument() {
         let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = true
         panel.allowedContentTypes = [
             .movie, .mpeg4Movie, .quickTimeMovie,
             UTType(filenameExtension: "mkv")!,
@@ -413,9 +423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             UTType(filenameExtension: "avi")!,
         ]
         panel.begin { [weak self] response in
-            if response == .OK, let url = panel.url {
-                self?.open(path: url.path)
-            }
+            if response == .OK { self?.open(paths: panel.urls.map(\.path)) }
         }
     }
 
@@ -432,6 +440,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                   self.hudOverlay?.isFileLoaded == true,
                   let playerView = self.playerView
             else { return event }
+            if event.keyCode == 53, self.hudOverlay.isQueueOpen {
+                self.hudOverlay.dismissQueueSidebar()
+                return nil
+            }
             if self.isSettingsOpen {
                 if event.keyCode == 53 {
                     self.hudOverlay.dismissSettingsPopover()
@@ -896,7 +908,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     @discardableResult
-    private func open(path suppliedPath: String, advancingPlaylist: Bool = false) -> Bool {
+    private func open(path suppliedPath: String, advancingPlaylist: Bool = false,
+                      replacingPlaylist: [HUDPlaylistSource]? = nil) -> Bool {
         // Use the same absolute path for mpv, position lookup and update relaunch.
         let path = UpdatePlaybackHandoff.absolutePath(for: suppliedPath)
         var isDir: ObjCBool = false
@@ -912,6 +925,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             isOnFullscreenSpace: window.isOnActiveSpace
         )
         if isAutomaticPiP && !keepAutomaticPiP { exitPiP() }
+        recordQueueDeparture()
         savePosition()
         // Capture the homepage size only when opening from it while windowed;
         // overwriting here with a video-sized or fullscreen frame is what leaked
@@ -921,6 +935,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                 ? (window.contentView?.bounds.size ?? Self.homepageContentSize)
                 : Self.homepageContentSize
         }
+        if !advancingPlaylist { explicitPlaylist = replacingPlaylist }
+        reopenQueueAfterLoad = advancingPlaylist && (hudOverlay?.isQueueOpen == true || reopenQueueAfterLoad)
         hudVideoClick.cancel()
         hudOverlay?.setFileLoaded(false)
         currentVideoAspectRatio = nil
@@ -946,6 +962,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func closeCurrentVideo() {
+        recordQueueDeparture()
         if isAutomaticPiP { exitPiP() }
         savePosition()
         saveVolume()
@@ -955,6 +972,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         hudVideoClick.cancel()
         hudOverlay.setFileLoaded(false)
         currentFilePath = nil
+        explicitPlaylist = nil
+        reopenQueueAfterLoad = false
         homepageView.setPlaybackActive(false)
         // Fullscreen can't resize in place. Exit it only when the homepage was
         // windowed; windowDidExitFullScreen restores its size.
@@ -1027,6 +1046,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         window.alphaValue = 1
     }
 
+    private func recordQueueDeparture(reachedEnd: Bool = false) {
+        guard let path = loadedQueuePath, let playerView, path == currentFilePath else { return }
+        loadedQueuePath = nil
+        queueCompletion.recordDeparture(path: path, position: playerView.doubleProperty("time-pos"),
+                                        duration: playerView.doubleProperty("duration"), reachedEnd: reachedEnd)
+    }
+
     private func savePosition() {
         guard let path = currentFilePath, let playerView else { return }
         guard let pos = playerView.doubleProperty("time-pos"),
@@ -1088,6 +1114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             self.fullscreenClickMonitor = nil
         }
         positionTimer?.invalidate()
+        recordQueueDeparture()
         savePosition()
         saveVolume()
     }
@@ -1164,6 +1191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     func playerDidEncounterError(_ message: String) {
         NSLog("vidp playback error: \(message)")
+        loadedQueuePath = nil
         if isAutomaticPiP { exitPiP() }
         hudVideoClick.cancel()
         hudOverlay.setFileLoaded(false)
@@ -1179,6 +1207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             revealHomepage()
             return
         }
+        recordQueueDeparture(reachedEnd: true)
         guard playAdjacent(offset: 1) else {
             closeCurrentVideo()
             revealHomepage()
@@ -1199,35 +1228,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         return files.indices.contains(idx + 1)
     }
 
-    /// Plays the video `offset` slots away in the folder's natural-sorted list;
-    /// false when there is no such file.
+    /// Walk in the requested direction, skipping candidates that vanish after listing.
     @discardableResult
     private func playAdjacent(offset: Int) -> Bool {
-        guard let (files, idx) = adjacentFiles(),
-              files.indices.contains(idx + offset) else {
-            return false
+        guard offset == -1 || offset == 1, let (files, index) = adjacentFiles() else { return false }
+        var candidate = index + offset
+        while files.indices.contains(candidate) {
+            let path = files[candidate]
+            if HUDPlaylistSource.isFile(path), open(path: path, advancingPlaylist: true) { return true }
+            candidate += offset
         }
-        let dir = (currentFilePath! as NSString).deletingLastPathComponent
-        return open(path: dir + "/" + files[idx + offset], advancingPlaylist: true)
+        return false
     }
 
-    /// Current folder's video files (natural-sorted) plus the open file's index.
+    private func open(paths: [String]) {
+        let selection = HUDPlaylistSource.resolveSelection(paths.map { UpdatePlaybackHandoff.absolutePath(for: $0) })
+        let files = HUDPlaylistSource.paths(from: selection.sources, extensions: vidExts)
+        for path in files where HUDPlaylistSource.isFile(path) {
+            if open(path: path, replacingPlaylist: selection.explicit) { return }
+        }
+        revealHomepage()
+    }
+
     private func adjacentFiles() -> ([String], Int)? {
-        guard let cur = currentFilePath else { return nil }
-        let ns = cur as NSString
-        let dir = ns.deletingLastPathComponent
-        let files = ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [])
-            .filter { vidExts.contains(($0 as NSString).pathExtension.lowercased()) }
-            // localizedStandardCompare = Finder-style natural sort (ep2 < ep10)
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-        guard let idx = files.firstIndex(of: ns.lastPathComponent) else { return nil }
-        return (files, idx)
+        guard let currentFilePath else { return nil }
+        let sources = explicitPlaylist ?? [.folder((currentFilePath as NSString).deletingLastPathComponent)]
+        let paths = HUDPlaylistSource.paths(from: sources, extensions: vidExts, retaining: currentFilePath)
+        let currentKey = HUDQueueSnapshot.pathIdentity(currentFilePath)
+        guard let index = paths.firstIndex(where: { HUDQueueSnapshot.pathIdentity($0) == currentKey }) else { return nil }
+        return (paths, index)
+    }
+
+    private func currentQueueSnapshot() -> HUDQueueSnapshot? {
+        guard let currentFilePath else { return nil }
+        return HUDQueueSnapshot(paths: adjacentFiles()?.0 ?? [], currentPath: currentFilePath,
+                                completed: queueCompletion.completed)
     }
 
     func playerDidFileLoad() {
         guard let path = currentFilePath else { return }
+        if playerView.currentPath == path {
+            loadedQueuePath = path
+            queueCompletion.applyPendingOnOpen()
+        }
         hudOverlay.setFileLoaded(true)
         hudOverlay.refreshTrackButtons()
+        if reopenQueueAfterLoad {
+            reopenQueueAfterLoad = false
+            hudOverlay.toggleQueueSidebar()
+        }
         hudOverlay.updateDockVolume(Int(playerView.doubleProperty("volume") ?? 100),
                                     muted: playerView.boolProperty("mute") ?? false)
         restorePosition(for: path)

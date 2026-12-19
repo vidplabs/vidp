@@ -190,7 +190,7 @@ final class AccessibilityTests: XCTestCase {
         _ = NSApplication.shared
         let hud = HUDOverlayView(frame: NSRect(x: 0, y: 0, width: 1000, height: 600))
         let buttons = descendants(of: hud).compactMap { $0 as? NSButton }
-        XCTAssertEqual(buttons.count, 14)
+        XCTAssertEqual(buttons.count, 15)
         XCTAssertFalse(buttons.contains { $0.accessibilityLabel() == "Lock player controls" })
         XCTAssertFalse(buttons.contains { $0.accessibilityLabel() == "Playback speed" })
         XCTAssertTrue(buttons.allSatisfy { !($0.accessibilityLabel() ?? "").isEmpty })
