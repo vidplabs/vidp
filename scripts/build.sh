@@ -55,6 +55,15 @@ if [ -f "$VINGINE_CHECKOUT/NOTICE" ]; then
 fi
 git -C "$VINGINE_CHECKOUT" rev-parse HEAD > "$VINGINE_NOTICES/REVISION"
 
+# The player now links GRDB. Ship its notice and SwiftPM privacy manifest.
+GRDB_CHECKOUT=.build/checkouts/GRDB.swift
+GRDB_NOTICES="$APP/Contents/Resources/licenses/grdb"
+GRDB_RESOURCES="$BIN_DIR/GRDB_GRDB.bundle"
+mkdir -p "$GRDB_NOTICES"
+cp "$GRDB_CHECKOUT/LICENSE" "$GRDB_NOTICES/LICENSE"
+git -C "$GRDB_CHECKOUT" rev-parse HEAD > "$GRDB_NOTICES/REVISION"
+ditto "$GRDB_RESOURCES" "$APP/Contents/Resources/GRDB_GRDB.bundle"
+
 # Bundle the libmpv closure so the app is self-contained. The cask ships a
 # prebuilt binary, and a binary still linked to /opt/homebrew/... only launches
 # on the machine that built it — so without this, `brew install vidp` would
@@ -245,6 +254,8 @@ codesign --verify --deep --strict "$APP"
 # Register with Launch Services so Finder offers vidp in "Open With".
 # Best-effort: sandboxed builds (e.g. Homebrew) deny it; macOS registers
 # the app automatically on first launch instead.
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$PWD/$APP" 2>/dev/null || echo "warning: lsregister denied, skipping (registers on first launch)" >&2
+if [ "${VIDP_SKIP_LSREGISTER:-0}" != 1 ]; then
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$PWD/$APP" 2>/dev/null || echo "warning: lsregister denied, skipping (registers on first launch)" >&2
+fi
 
 echo "Built $APP"

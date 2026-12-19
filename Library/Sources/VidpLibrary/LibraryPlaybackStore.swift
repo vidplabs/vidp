@@ -4,23 +4,25 @@
 import Foundation
 import GRDB
 
-struct LibraryPlaybackStore {
-    struct State: Equatable {
-        let position: Double
-        let duration: Double?
-        let watched: Bool
-        let audioTrackID: Int?
-        let subtitleTrackID: Int?
+public struct LibraryPlaybackState: Equatable, Sendable {
+    public let position: Double
+    public let duration: Double?
+    public let watched: Bool
+    public let audioTrackID: Int?
+    public let subtitleTrackID: Int?
 
-        var resumePosition: Double { watched ? 0 : position }
-    }
+    public var resumePosition: Double { watched ? 0 : position }
+}
+
+struct LibraryPlaybackStore {
+    typealias State = LibraryPlaybackState
 
     private static let receiptKey = "legacy-playback-import-v1"
     let pool: DatabasePool
 
     /// The receipt and imported rows share one transaction. If the caller
     /// stops before removing defaults, a retry returns the same cleanup keys.
-    func importLegacy(_ snapshot: LegacyPlaybackSnapshot, now: Date = Date()) throws -> [String] {
+    func importLegacy(_ snapshot: @autoclosure () -> LegacyPlaybackSnapshot, now: Date = Date()) throws -> [String] {
         try pool.write { db in
             if let receipt = try Data.fetchOne(db, sql: "SELECT value FROM settings_kv WHERE key = ?",
                                               arguments: [Self.receiptKey]) {
@@ -28,7 +30,7 @@ struct LibraryPlaybackStore {
             }
             let timestamp = now.timeIntervalSince1970
             var cleanup: [String] = []
-            for entry in snapshot.entries {
+            for entry in snapshot().entries {
                 let id = try Self.ensureMediaFile(path: entry.path, timestamp: timestamp, in: db)
                 try db.execute(sql: """
                     INSERT INTO playback_state (media_file_id, position, aid, sid, updated_at)
@@ -44,13 +46,38 @@ struct LibraryPlaybackStore {
     }
 
     func position(for path: String) throws -> State? {
+        try pool.read { try Self.position(for: path, in: $0) }
+    }
+
+    func positions(for paths: [String]) throws -> [String: State] {
         try pool.read { db in
-            guard let id = try Self.mediaFileID(path: path, in: db),
-                  let row = try Row.fetchOne(db, sql: """
-                    SELECT position, duration, watched, aid, sid FROM playback_state WHERE media_file_id = ?
-                    """, arguments: [id]) else { return nil }
-            return State(position: row["position"], duration: row["duration"], watched: row["watched"],
-                         audioTrackID: row["aid"], subtitleTrackID: row["sid"])
+            var result: [String: State] = [:]
+            for path in paths { result[path] = try Self.position(for: path, in: db) }
+            return result
+        }
+    }
+
+    private static func position(for path: String, in db: Database) throws -> State? {
+        guard let id = try mediaFileID(path: path, in: db),
+              let row = try Row.fetchOne(db, sql: """
+                SELECT position, duration, watched, aid, sid FROM playback_state WHERE media_file_id = ?
+                """, arguments: [id]) else { return nil }
+        return State(position: row["position"], duration: row["duration"], watched: row["watched"],
+                     audioTrackID: row["aid"], subtitleTrackID: row["sid"])
+    }
+
+    func saveTrack(for path: String, track: LibraryPlaybackSession.Track, id: Int, now: Date = Date()) throws {
+        guard path.hasPrefix("/"), id >= (track == .audio ? 1 : 0) else { return }
+        let timestamp = now.timeIntervalSince1970
+        let column = track == .audio ? "aid" : "sid"
+        try pool.write { db in
+            let mediaID = try Self.ensureMediaFile(path: path, timestamp: timestamp, in: db)
+            try db.execute(sql: """
+                INSERT INTO playback_state (media_file_id, position, \(column), updated_at)
+                VALUES (?, 0, ?, ?)
+                ON CONFLICT(media_file_id) DO UPDATE SET
+                    \(column) = excluded.\(column), updated_at = excluded.updated_at
+                """, arguments: [mediaID, id, timestamp])
         }
     }
 

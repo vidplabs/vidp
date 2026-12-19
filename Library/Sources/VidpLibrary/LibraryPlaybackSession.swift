@@ -1,0 +1,86 @@
+// SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+
+/// Serializes startup migration, reads and checkpoints off the player thread.
+public final class LibraryPlaybackSession: @unchecked Sendable {
+    public enum Track: Hashable, Sendable { case audio, subtitle }
+
+    private let queue = DispatchQueue(label: "vidp.library.playback", qos: .utility)
+    private let databaseURL: URL?
+    private let defaults: UserDefaults
+    // Accessed only on queue.
+    private var store: LibraryPlaybackStore?
+    private var migrated = false
+
+    public init(defaults: UserDefaults = .standard, databaseURL: URL? = nil) {
+        self.defaults = defaults
+        self.databaseURL = databaseURL
+    }
+
+    public func prepare() {
+        perform { _ in }
+    }
+
+    public func load(paths: [String], completion: @escaping ([String: LibraryPlaybackState]) -> Void) {
+        queue.async {
+            let states: [String: LibraryPlaybackState]
+            do { states = try self.open().positions(for: paths) }
+            catch {
+                NSLog("vidp: Library playback state unavailable (%@)", String(describing: type(of: error)))
+                DispatchQueue.main.async { completion([:]) }
+                return
+            }
+            DispatchQueue.main.async { completion(states) }
+        }
+    }
+
+    public func savePosition(path: String, position: Double, duration: Double) {
+        perform { try $0.savePosition(for: path, position: position, duration: duration) }
+    }
+
+    public func saveTrack(path: String, track: Track, id: Int) {
+        perform { try $0.saveTrack(for: path, track: track, id: id) }
+    }
+
+    /// Calls back on the storage queue after all previously submitted work.
+    public func flush(completion: @escaping @Sendable () -> Void) {
+        queue.async(execute: completion)
+    }
+
+    private func perform(_ work: @escaping (LibraryPlaybackStore) throws -> Void) {
+        queue.async {
+            do { try work(self.open()) }
+            catch { NSLog("vidp: Library playback write unavailable (%@)", String(describing: type(of: error))) }
+        }
+    }
+
+    private func open() throws -> LibraryPlaybackStore {
+        let opened: LibraryPlaybackStore
+        if let store {
+            opened = store
+        } else {
+            let url = try databaseURL ?? LibraryDatabase.defaultURL()
+            // Leave corrupt files intact; opening for playback never rebuilds
+            // a database without the Library's saved folder grants.
+            try LibraryDatabase.requireNoPendingRecovery(at: url)
+            opened = try LibraryPlaybackStore(pool: LibraryDatabase(url: url, migrator: LibrarySchema.migrator).pool)
+            store = opened
+        }
+        if !migrated {
+            let values = defaults.dictionaryRepresentation()
+            let cleanup = try opened.importLegacy(LegacyPlaybackSnapshot(defaults: values) {
+                var isDirectory: ObjCBool = false
+                return FileManager.default.fileExists(atPath: $0, isDirectory: &isDirectory) && !isDirectory.boolValue
+            })
+            for key in cleanup {
+                if let previous = values[key] as? NSNumber, previous == defaults.object(forKey: key) as? NSNumber {
+                    defaults.removeObject(forKey: key)
+                }
+            }
+            migrated = true
+        }
+        return opened
+    }
+}

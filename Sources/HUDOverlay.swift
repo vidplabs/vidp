@@ -190,6 +190,9 @@ final class HUDOverlayView: NSView {
     private var queueSidebarFrame: NSRect?
     private weak var queuePreviousFocus: NSView?
     var isQueueOpen: Bool { queueSidebar != nil }
+    var onTrackSelected: ((String, Int) -> Void)?
+    var isDraggingProgress: Bool { isScrubbing }
+    var onScrubEnded: (() -> Void)?
     var queueSnapshot: (() -> HUDQueueSnapshot?)?
     var onQueueSelection: ((String) -> Void)?
     private var muteGlass: HUDControlSurface!
@@ -1007,6 +1010,14 @@ final class HUDOverlayView: NSView {
         hideTimer?.invalidate()
     }
 
+    func updateQueueSnapshot(_ snapshot: HUDQueueSnapshot) {
+        guard let sidebar = queueSidebar, let frame = queueSidebarFrame else { return }
+        sidebar.update(snapshot, currentDuration: playerView?.doubleProperty("duration"))
+        sidebar.updatePlayingProgress(position: playerView?.doubleProperty("time-pos"),
+                                      duration: playerView?.doubleProperty("duration"))
+        sidebar.frame = sidebar.fittedFrame(in: frame)
+    }
+
     func dismissQueueSidebar(restoreFocus: Bool = true) {
         guard let sidebar = queueSidebar else { return }
         let previousFocus = queuePreviousFocus
@@ -1102,9 +1113,7 @@ final class HUDOverlayView: NSView {
         guard let property = sender.representedObject as? String else { return }
         playerView?.setTrack(property, id: sender.tag)
         if property == "sid" { refreshTrackButtons() }
-        if let path = playerView?.currentPath {
-            UserDefaults.standard.set(sender.tag, forKey: "\(property):\(path)")
-        }
+        onTrackSelected?(property, sender.tag)
         // Remember last explicit choice so it forwards to the next video,
         // which has no per-file saved value yet.
         UserDefaults.standard.set(sender.tag, forKey: "\(property):last")
@@ -1149,6 +1158,7 @@ final class HUDOverlayView: NSView {
         }
         wasPlayingBeforeScrub = false
         isScrubbing = false
+        onScrubEnded?()
     }
 
     func updateDisplay() {
