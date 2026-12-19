@@ -53,3 +53,77 @@ final class LibraryDatabaseTests: XCTestCase {
         return root
     }
 }
+
+extension LibraryDatabaseTests {
+    func testV1MigrationFromExistingFixtureCreatesAllTablesAndIsIdempotent() throws {
+        let url = try fixtureDirectory().appendingPathComponent("Library.sqlite")
+        do {
+            let fixture = try DatabaseQueue(path: url.path)
+            try fixture.write {
+                try $0.execute(sql: "CREATE TABLE fixture (value TEXT); INSERT INTO fixture VALUES ('keep')")
+            }
+        }
+        let names = ["library_folder", "media_file", "show", "season", "item", "credit",
+                     "playback_state", "artwork", "search_fts", "settings_kv"]
+        for _ in 0..<2 {
+            let opened = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator)
+            try opened.pool.read { db in
+                for name in names { XCTAssertTrue(try db.tableExists(name), name) }
+                XCTAssertEqual(try String.fetchOne(db, sql: "SELECT value FROM fixture"), "keep")
+                XCTAssertEqual(try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations"), ["library-v1"])
+            }
+        }
+    }
+
+    func testSearchRebuildIndexesJoinedFieldsAndFindsOneItemForTwoVersions() throws {
+        let url = try fixtureDirectory().appendingPathComponent("Library.sqlite")
+        let opened = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator)
+        try opened.pool.write { db in
+            try db.execute(sql: """
+                INSERT INTO library_folder (id, bookmark, last_known_path, display_name, added_at)
+                    VALUES (1, X'01', '/fixture', 'Fixture', 1);
+                INSERT INTO show (id, title) VALUES (1, 'Aster');
+                INSERT INTO item (id, kind, show_id, title) VALUES (1, 'episode', 1, 'Prelude');
+                INSERT INTO credit (owner_type, owner_id, name, role) VALUES ('show', 1, 'Juno', 'cast');
+                INSERT INTO media_file (folder_id, rel_path, added_at, item_id)
+                    VALUES (1, 'Origami-4K.mkv', 1, 1), (1, 'Origami-1080p.mp4', 1, 1);
+                """)
+            try LibrarySchema.rebuildSearchIndex(in: db)
+        }
+        try opened.pool.read { db in
+            for word in ["Aster", "Juno", "Origami", "Prelude"] {
+                XCTAssertEqual(try Int.fetchAll(db, sql: "SELECT rowid FROM search_fts WHERE search_fts MATCH ?",
+                                               arguments: [word]), [1])
+            }
+        }
+    }
+
+    func testRecoveryPreservesDamagedBytesAndRestoresFolderSnapshot() async throws {
+        let url = try fixtureDirectory().appendingPathComponent("Library.sqlite")
+        let corrupt = Data("not SQLite".utf8)
+        try corrupt.write(to: url)
+        let service = try LibraryService(rebuildingCorruptDatabaseAt: url) { db in
+            try db.execute(sql: """
+                INSERT INTO library_folder (bookmark, last_known_path, display_name, added_at)
+                VALUES (X'01', '/fixture', 'Restored folder', 1)
+                """)
+        }
+        let archived = await service.quarantinedDatabaseURL
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(archived)), corrupt)
+        let reader = try DatabaseQueue(path: url.path)
+        try await reader.read { db in
+            XCTAssertEqual(try String.fetchAll(db, sql: "SELECT display_name FROM library_folder"), ["Restored folder"])
+        }
+    }
+
+    func testFailedFolderRestoreDoesNotMoveOriginal() throws {
+        enum Failure: Error { case fixture }
+        let url = try fixtureDirectory().appendingPathComponent("Library.sqlite")
+        let corrupt = Data("not SQLite".utf8)
+        try corrupt.write(to: url)
+        XCTAssertThrowsError(try LibraryService(rebuildingCorruptDatabaseAt: url) { _ in throw Failure.fixture }) {
+            XCTAssertTrue($0 is Failure)
+        }
+        XCTAssertEqual(try Data(contentsOf: url), corrupt)
+    }
+}
