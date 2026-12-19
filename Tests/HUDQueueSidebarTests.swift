@@ -63,6 +63,30 @@ final class HUDQueueSidebarTests: XCTestCase {
     }
 
     @MainActor
+    func testKeyboardPanelsRevealHUDAndEscapeClosesTheOpenPanel() throws {
+        _ = NSApplication.shared
+        try XCTSkipIf(NSWorkspace.shared.isVoiceOverEnabled)
+        let hud = HUDOverlayView(frame: NSRect(x: 0, y: 0, width: 800, height: 560))
+        hud.queueSnapshot = { HUDQueueSnapshot(paths: ["/fake/A.mp4"], currentPath: "/fake/A.mp4") }
+        XCTAssertFalse(hud.dismissKeyboardPanel())
+        hud.setFileLoaded(true)
+        defer { hud.setFileLoaded(false) }
+        hud.setPaused(true)
+        hud.toggleHUDVisibility()
+        XCTAssertFalse(hud.controlsVisible)
+        hud.toggleQueueSidebar()
+        XCTAssertTrue(hud.controlsVisible)
+        XCTAssertTrue(hud.isQueueOpen)
+        XCTAssertTrue(hud.dismissKeyboardPanel())
+        XCTAssertFalse(hud.isQueueOpen)
+        hud.toggleSettingsPopover()
+        XCTAssertTrue(hud.isSettingsPopoverOpen)
+        XCTAssertTrue(hud.dismissKeyboardPanel())
+        XCTAssertFalse(hud.isSettingsPopoverOpen)
+        XCTAssertFalse(hud.dismissKeyboardPanel())
+    }
+
+    @MainActor
     func testLongQueueUsesAvailableHeightAndScrolls() throws {
         _ = NSApplication.shared
         let sidebar = HUDQueueSidebar()

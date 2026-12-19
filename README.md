@@ -295,6 +295,25 @@ export PKG_CONFIG_PATH="$(scripts/mpv-pkg-config-path.sh)"
 - Check for updates with Sparkle (automatic checks + manual menu item)
 - Uninstall support with full cleanup or app-only removal
 
+## Playback shortcuts
+
+| Key | Action |
+| --- | --- |
+| **J / ←**, **L / →** | Seek back or forward 10 seconds |
+| **Shift + ← / →** | Seek back or forward 30 seconds |
+| **K / Space** | Play or pause |
+| **↑ / ↓** | Raise or lower volume by 1 percentage point |
+| **M** | Mute or unmute |
+| **Shift + N / Shift + P** | Next or previous video |
+| **H** | Show or hide the player controls |
+| **Q** | Show or hide the Playlist |
+| **Esc** | Close the open playback panel first |
+| **Tab** | Reveal controls and move keyboard focus |
+| **F / P** | Full Screen / Picture in Picture |
+
+When a button has keyboard focus, Space activates it. Playback shortcuts do not
+run on the home screen or while typing in a text field.
+
 ## Repository boundary
 
 This repository is the official Vidp application. It owns the AppKit UI,

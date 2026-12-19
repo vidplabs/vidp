@@ -1253,6 +1253,23 @@ final class HUDOverlayView: NSView {
         return { [weak self] in self?.applyVideoClickVisibility(shouldShow) }
     }
 
+    func toggleHUDVisibility() {
+        applyVideoClickVisibility(!controlsVisible)
+    }
+
+    /// Return whether Escape closed a nonmodal HUD panel.
+    func dismissKeyboardPanel() -> Bool {
+        if isSettingsPopoverOpen {
+            dismissSettingsPopover()
+            return true
+        }
+        if isQueueOpen {
+            dismissQueueSidebar()
+            return true
+        }
+        return false
+    }
+
     private func applyVideoClickVisibility(_ shouldShow: Bool) {
         guard isFileLoaded else { return }
         if shouldShow {
