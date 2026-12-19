@@ -176,6 +176,7 @@ final class HUDOverlayView: NSView {
     private var headerTopConstraint: NSLayoutConstraint!
     private var metadataWidthConstraint: NSLayoutConstraint!
     private var dockBottomConstraint: NSLayoutConstraint!
+    private(set) var feedbackDockTopAnchor: NSLayoutYAxisAnchor!
     private var transportCenterConstraint: NSLayoutConstraint!
     private var supportControl: NSView!
     private var playGlass: HUDControlSurface!
@@ -225,20 +226,8 @@ final class HUDOverlayView: NSView {
     private var pendingSeek: Double?
     private var lastSeekAt: TimeInterval = -1
 
-    var volumeLabel: NSTextField!
-    var volumeIconView: NSImageView!
-    var volumeStack: NSStackView!
-    // OSD icons match the 90 play-button presence: base boxes (40/55/48, tuned
-    // so all three render the same height), scaled uniformly.
-    static let osdScale: CGFloat = 2.25
-    // HUD type scale. Fixed, not window-relative: the window is sized from the
-    // video's aspect ratio, so width-scaling gave every video a different size.
-    static let titlePointSize: CGFloat = 30
-    var volumeIconWidth: NSLayoutConstraint!
-    var volumeIconHeight: NSLayoutConstraint!
-    var volumeCenterY: NSLayoutConstraint!
-    var volumeAboveTransport: NSLayoutConstraint!
-    private var volumeHideTimer: Timer?
+    let playbackFeedback = HUDFeedbackPill()
+    let stateFeedback = HUDFeedbackPill()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -436,6 +425,7 @@ final class HUDOverlayView: NSView {
             controlGap,
         ])
         let dock = HUDBottomDock(scrubberRow: barRow, controlRow: bottomRightRow)
+        feedbackDockTopAnchor = dock.topAnchor
         dock.translatesAutoresizingMaskIntoConstraints = false
         addSubview(dock)
         updateControlAccessibility()
@@ -905,16 +895,12 @@ final class HUDOverlayView: NSView {
     }
 
     func setMuted(_ muted: Bool) {
-        updateDockVolume(Int(playerView?.doubleProperty("volume") ?? 100), muted: muted)
+        let volume = Int(playerView?.doubleProperty("volume") ?? 100)
+        updateDockVolume(volume, muted: muted)
         if muted {
-            guard volumeLabel != nil else { return }
-            volumeLabel.isHidden = false
-            setIconBox(40)
-            setVolumeIcon("speaker.slash.fill")
-            volumeLabel.stringValue = ""
-            presentVolumeOSD()
+            guard isFileLoaded else { return }
+            playbackFeedback.present("Muted", symbol: "speaker.slash.fill")
         } else {
-            let volume = Int(playerView?.doubleProperty("volume") ?? 100)
             showVolumeIndicator(volume)
         }
     }
@@ -1044,8 +1030,15 @@ final class HUDOverlayView: NSView {
         revealControls()
         layoutSubtreeIfNeeded()
         let popover = HUDSettingsPopover()
-        popover.onAutoPiPChange = { AppSettings.setAutoPictureInPicture($0) }
-        popover.onSpeedChange = { [weak self] value in self?.playerView?.setSpeed(value) }
+        popover.onAutoPiPChange = { [weak self] enabled in
+            AppSettings.setAutoPictureInPicture(enabled)
+            self?.showStateFeedback(enabled ? "Auto PiP on" : "Auto PiP off", symbol: "pip")
+        }
+        popover.onSpeedChange = { [weak self] speed in
+            self?.playerView?.setSpeed(speed)
+            let value = speed.formatted(.number.precision(.fractionLength(0...2)))
+            self?.showStateFeedback("Speed · \(value)x", symbol: "speedometer")
+        }
         popover.updateAutoPiP(AppSettings.autoPictureInPicture)
         popover.updateSpeed(playerView?.doubleProperty("speed") ?? 1.0)
         settingsPopover = popover
@@ -1254,7 +1247,12 @@ final class HUDOverlayView: NSView {
     }
 
     func toggleHUDVisibility() {
-        applyVideoClickVisibility(!controlsVisible)
+        let wasVisible = controlsVisible
+        applyVideoClickVisibility(!wasVisible)
+        if controlsVisible != wasVisible {
+            showStateFeedback(controlsVisible ? "Controls shown" : "Controls hidden",
+                              symbol: controlsVisible ? "eye" : "eye.slash")
+        }
     }
 
     /// Return whether Escape closed a nonmodal HUD panel.
@@ -1291,12 +1289,7 @@ final class HUDOverlayView: NSView {
         animateVisibility(true)
         setSubPos(8)
         startDisplayTimer()
-        let volumeAlpha = volumeStack?.alphaValue ?? volumeLabel?.alphaValue ?? 0
-        if volumeAlpha > 0.01 {
-            volumeCenterY?.isActive = false
-            volumeAboveTransport?.isActive = true
-            needsLayout = true
-        }
+
     }
 
     private func hideHUD(explicit: Bool = false) {
@@ -1308,8 +1301,6 @@ final class HUDOverlayView: NSView {
         setSubPos(100)
         if !explicit { NSCursor.setHiddenUntilMouseMoves(true) }
         stopDisplayTimer()
-        volumeCenterY?.isActive = true
-        volumeAboveTransport?.isActive = false
     }
 
     private func animateVisibility(_ visible: Bool) {
@@ -1320,67 +1311,27 @@ final class HUDOverlayView: NSView {
         }
     }
 
+    func showStateFeedback(_ text: String, symbol: String) {
+        guard isFileLoaded else { return }
+        stateFeedback.present(text, symbol: symbol)
+    }
+
     func showVolumeIndicator(_ volume: Int) {
-        guard volumeLabel != nil else { return }
-        volumeLabel.isHidden = false
-        // speaker.wave.2 is width-bound (44x32 @30pt): needs a 55 box
-        // to render 40 tall like the other icons.
-        setIconBox(55)
-        setVolumeIcon("speaker.wave.2")
-        volumeLabel.stringValue = "\(volume)%"
-        presentVolumeOSD()
+        guard isFileLoaded else { return }
+        playbackFeedback.present("Volume · \(volume)%", symbol: "speaker.wave.2",
+                                 spoken: "Volume \(volume) percent")
     }
 
-    func showSkipIndicator(seconds: Double) {
-        guard volumeLabel != nil, isFileLoaded else { return }
-        let secs = Int(round(seconds))
-        guard secs != 0 else { return }
-        let forward = secs >= 0
-        let magnitude = abs(secs)
-        // Number is baked into the glyph — icon only, no text. Thin outline
-        // glyphs get an oversized 48 box (+20% optical) to match the solid ones.
-        setIconBox(48)
-        if magnitude == 10 || magnitude == 30 {
-            setVolumeIcon(forward ? "goforward.\(magnitude)" : "gobackward.\(magnitude)")
-            volumeLabel.isHidden = true
-        } else {
-            volumeLabel.isHidden = false
-            setVolumeIcon(forward ? "goforward" : "gobackward")
-            volumeLabel.stringValue = "\(forward ? "+" : "-")\(magnitude)s"
-        }
-        presentVolumeOSD()
-    }
-
-    private func setIconBox(_ base: CGFloat) {
-        volumeIconWidth?.constant = base * Self.osdScale
-        volumeIconHeight?.constant = base * Self.osdScale
-    }
-
-    private func setVolumeIcon(_ name: String) {
-        let size = Self.titlePointSize * Self.osdScale
-        let config = NSImage.SymbolConfiguration(pointSize: size, weight: .semibold)
-        volumeIconView?.image =
-            NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(config)
-    }
-
-    private func presentVolumeOSD() {
-        let hudVisible = controlsVisible
-        volumeCenterY?.isActive = !hudVisible
-        volumeAboveTransport?.isActive = hudVisible
-        needsLayout = true
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.15
-            (volumeStack ?? volumeLabel)?.animator().alphaValue = 0.5
-        }
-        volumeHideTimer?.invalidate()
-        volumeHideTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) {
-            [weak self] _ in
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.3
-                (self?.volumeStack ?? self?.volumeLabel)?.animator().alphaValue = 0
-            }
-        }
+    func showSkipIndicator(seconds: Double, position: Double) {
+        guard isFileLoaded, seconds.isFinite, abs(seconds) < Double(Int.max),
+              position.isFinite, position >= 0 else { return }
+        let step = Int(seconds.rounded())
+        guard step != 0 else { return }
+        let forward = step > 0
+        let jump = "\(forward ? "+" : "−")\(abs(step))s"
+        playbackFeedback.present("\(jump) · \(HUDTimeButton.timestamp(position))",
+                                 symbol: forward ? "goforward" : "gobackward",
+                                 spoken: "\(forward ? "Forward" : "Back") \(abs(step)) seconds, \(ScrubSlider.spokenTime(position))")
     }
 
     private func setSubPos(_ pos: Int) {
@@ -1458,6 +1409,8 @@ final class HUDOverlayView: NSView {
         }
         needsLayout = true
         if !loaded {
+            playbackFeedback.dismiss()
+            stateFeedback.dismiss()
             dismissQueueSidebar(restoreFocus: false)
             queueGlass.view.isHidden = true
             dismissSettingsPopover(restoreFocus: false)

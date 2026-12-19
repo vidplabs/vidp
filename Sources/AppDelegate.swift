@@ -28,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var pendingFilePaths: [String] = []
     private var explicitPlaylist: [HUDPlaylistSource]?
     private var reopenQueueAfterLoad = false
+    private var pendingPlaylistFeedback: HUDQueueSnapshot.Item?
     private let queueCompletion = HUDQueueCompletion()
     private var loadedQueuePath: String?
     private var sleepActivity: NSObjectProtocol?
@@ -140,9 +141,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         hudOverlay.onSupport = { [weak self] in self?.openSupportLink() }
         hudOverlay.queueSnapshot = { [weak self] in self?.currentQueueSnapshot() }
         hudOverlay.onQueueSelection = { [weak self] path in
-            guard let self, self.currentQueueSnapshot()?.items.contains(where: { $0.path == path && !$0.isPlaying }) == true
+            guard let self, let item = self.currentQueueSnapshot()?.items.first(where: { $0.path == path && !$0.isPlaying })
             else { return }
-            self.open(path: path, advancingPlaylist: true)
+            if self.open(path: path, advancingPlaylist: true) { self.pendingPlaylistFeedback = item }
         }
         playerContainer.addSubview(hudOverlay)
         NSLayoutConstraint.activate([
@@ -152,46 +153,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             hudOverlay.bottomAnchor.constraint(equalTo: playerContainer.bottomAnchor),
         ])
 
-        // Parented to the player column, not the HUD, so it shows while the HUD is hidden.
-        let volumeIconView = NSImageView()
-        volumeIconView.imageScaling = .scaleProportionallyUpOrDown
-        volumeIconView.contentTintColor = NSColor(white: 1, alpha: 0.5)
-        let volumeIconConfig = NSImage.SymbolConfiguration(pointSize: HUDOverlayView.titlePointSize * HUDOverlayView.osdScale, weight: .semibold)
-        volumeIconView.image = NSImage(systemSymbolName: "speaker.wave.2", accessibilityDescription: nil)?
-            .withSymbolConfiguration(volumeIconConfig)
-        volumeIconView.translatesAutoresizingMaskIntoConstraints = false
-        hudOverlay.volumeIconWidth = volumeIconView.widthAnchor.constraint(equalToConstant: 40 * HUDOverlayView.osdScale)
-        hudOverlay.volumeIconHeight = volumeIconView.heightAnchor.constraint(equalToConstant: 40 * HUDOverlayView.osdScale)
+        // Feedback is not a descendant of the fading HUD.
+        let playbackFeedback = hudOverlay.playbackFeedback
+        playerContainer.addSubview(playbackFeedback)
+        let stateFeedback = hudOverlay.stateFeedback
+        playerView.addSubview(stateFeedback)
         NSLayoutConstraint.activate([
-            hudOverlay.volumeIconWidth,
-            hudOverlay.volumeIconHeight,
+            playbackFeedback.centerXAnchor.constraint(equalTo: playerContainer.centerXAnchor),
+            playbackFeedback.bottomAnchor.constraint(equalTo: hudOverlay.feedbackDockTopAnchor, constant: -8),
+            playbackFeedback.leadingAnchor.constraint(greaterThanOrEqualTo: playerContainer.leadingAnchor, constant: 8),
+            playbackFeedback.trailingAnchor.constraint(lessThanOrEqualTo: playerContainer.trailingAnchor, constant: -8),
+            stateFeedback.centerXAnchor.constraint(equalTo: playerView.centerXAnchor),
+            stateFeedback.topAnchor.constraint(equalTo: playerView.topAnchor, constant: 18),
+            stateFeedback.leadingAnchor.constraint(greaterThanOrEqualTo: playerView.leadingAnchor, constant: 8),
+            stateFeedback.trailingAnchor.constraint(lessThanOrEqualTo: playerView.trailingAnchor, constant: -8),
         ])
-        let volumeLabel = NSTextField(labelWithString: "")
-        volumeLabel.font = AppSettings.hudFont(named: AppSettings.hudFontName,
-                                               size: HUDOverlayView.titlePointSize * HUDOverlayView.osdScale,
-                                               bold: AppSettings.hudBold, italic: AppSettings.hudItalic)
-        volumeLabel.textColor = NSColor(white: 1, alpha: 0.5)
-        volumeLabel.translatesAutoresizingMaskIntoConstraints = false
-        let volumeStack = ClickThroughStackView(views: [volumeIconView, volumeLabel])
-        volumeStack.orientation = .horizontal
-        volumeStack.spacing = 10 * HUDOverlayView.osdScale
-        volumeStack.alignment = .centerY
-        volumeStack.translatesAutoresizingMaskIntoConstraints = false
-        volumeStack.alphaValue = 0
-        playerContainer.addSubview(volumeStack)
-
-        let volumeCenterY = volumeStack.centerYAnchor.constraint(equalTo: playerContainer.centerYAnchor)
-        let volumeAboveTransport = volumeStack.bottomAnchor.constraint(equalTo: hudOverlay.transportStack.topAnchor, constant: -12)
-        NSLayoutConstraint.activate([
-            volumeStack.centerXAnchor.constraint(equalTo: playerContainer.centerXAnchor),
-            volumeCenterY,
-        ])
-
-        hudOverlay.volumeLabel = volumeLabel
-        hudOverlay.volumeIconView = volumeIconView
-        hudOverlay.volumeStack = volumeStack
-        hudOverlay.volumeCenterY = volumeCenterY
-        hudOverlay.volumeAboveTransport = volumeAboveTransport
 
         setupRemoteCommands()
         restoreVolume()
@@ -579,6 +555,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         pipVideo = vc
 
         pip.presentAsPicture(inPicture: vc)
+        hudOverlay.showStateFeedback("Picture in Picture on", symbol: "pip.enter")
         // An ordered window keeps its fullscreen Space, and lets us see when
         // that Space becomes active again. Manual PiP still hides the window.
         if !automatic { window.orderOut(nil) }
@@ -648,6 +625,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         clearPiPState()
         if let video { pip.dismiss(video) }
         restoreWindowHierarchy(bringForward: !automatic)
+        hudOverlay.showStateFeedback("Picture in Picture off", symbol: "pip.exit")
     }
 
     private func clearPiPState() {
@@ -661,20 +639,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     /// Reparents the player without switching Spaces after automatic PiP.
     private func restoreWindowHierarchy(bringForward: Bool) {
         playerView.translatesAutoresizingMaskIntoConstraints = false
-        playerContainer.addSubview(playerView)
+        playerContainer.addSubview(playerView, positioned: .below, relativeTo: hudOverlay)
         NSLayoutConstraint.activate([
             playerView.leadingAnchor.constraint(equalTo: playerContainer.leadingAnchor),
             playerView.trailingAnchor.constraint(equalTo: playerContainer.trailingAnchor),
             playerView.topAnchor.constraint(equalTo: playerContainer.topAnchor),
             playerView.bottomAnchor.constraint(equalTo: playerContainer.bottomAnchor),
         ])
-        // HUD must be above playerView to receive mouse events.
-        playerContainer.addSubview(hudOverlay)
-        // Volume indicator must be above HUD so it's visible.
-        if let volumeStack = hudOverlay.volumeStack {
-            playerContainer.addSubview(volumeStack)
-            volumeStack.alphaValue = 0
-        }
+        hudOverlay.playbackFeedback.dismiss()
 
         if bringForward {
             NSApp.activate(ignoringOtherApps: true)
@@ -701,6 +673,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let originalWindowWasHidden = !isAutomaticPiP
         clearPiPState()
         restoreWindowHierarchy(bringForward: returnsToPlayer)
+        hudOverlay.showStateFeedback("Picture in Picture off", symbol: "pip.exit")
         if !returnsToPlayer && originalWindowWasHidden {
             // Manual PiP ordered the player out. Put it back without making
             // it key or activating Vidp from the user's current Space.
@@ -966,6 +939,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         if hasShownWindow && !keepAutomaticPiP {
             window.makeKeyAndOrderFront(nil)
         }
+        pendingPlaylistFeedback = nil
         currentFilePath = path
         homepageView.setPlaybackActive(true)
         if advancingPlaylist { playerView.unpause() }
@@ -1008,6 +982,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     func windowDidEnterFullScreen(_ notification: Notification) {
         hudOverlay.updateFullscreenControl(isFullscreen: true)
+        hudOverlay.showStateFeedback("Full screen", symbol: "arrow.up.left.and.arrow.down.right")
         hudOverlay.needsLayout = true
         resumeTrackingFullscreenSpace()
     }
@@ -1026,6 +1001,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     func windowDidExitFullScreen(_ notification: Notification) {
         hudOverlay.updateFullscreenControl(isFullscreen: false)
+        hudOverlay.showStateFeedback("Full screen off", symbol: "arrow.down.right.and.arrow.up.left")
         hudOverlay.needsLayout = true
         // Un-hide regardless of why we exited (alpha is 1 in normal paths).
         window.alphaValue = 1
@@ -1293,6 +1269,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         hudOverlay.updateDockVolume(Int(playerView.doubleProperty("volume") ?? 100),
                                     muted: playerView.boolProperty("mute") ?? false)
         restorePosition(for: path)
+        if let item = pendingPlaylistFeedback, item.path == path {
+            pendingPlaylistFeedback = nil
+            hudOverlay.showStateFeedback("Playing · \(item.title)", symbol: "play.fill")
+        }
         updateNowPlayingInfo()
         // Fallback when no size event arrives (audio-only); delayed so it can't
         // race the size event and reintroduce the flash.
@@ -1314,8 +1294,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         hudOverlay.showVolumeIndicator(volume)
     }
 
-    func playerDidSeek(seconds: Double) {
-        hudOverlay.showSkipIndicator(seconds: seconds)
+    func playerDidSeek(seconds: Double, position: Double) {
+        hudOverlay.showSkipIndicator(seconds: seconds, position: position)
     }
 
     func playerDidToggleMute(_ muted: Bool) {

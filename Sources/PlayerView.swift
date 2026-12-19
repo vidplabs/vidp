@@ -16,6 +16,7 @@ final class PlayerView: NSView {
     private(set) var currentPath: String?
     private var currentMedia: MediaInfo?
     private var lastPaused: Bool?
+    private var pendingSkipSeconds: Double?
     private var playbackBackend: PlayerViewBackend!
     private var playbackEngine: PlaybackEngine!
 
@@ -229,6 +230,7 @@ final class PlayerView: NSView {
 
     fileprivate func stopBackend() {
         guard let mpv else { return }
+        pendingSkipSeconds = nil
         "stop".withCString { cmd in
             var args: [UnsafePointer<CChar>?] = [cmd, nil]
             mpv_command(mpv, &args)
@@ -319,18 +321,23 @@ final class PlayerView: NSView {
 
     fileprivate func seekBackend(seconds: Double) {
         guard let mpv else { return }
-        String(seconds).withCString { val in
+        let result = String(seconds).withCString { val in
             "seek".withCString { cmd in
                 "relative".withCString { flag in
                     var args: [UnsafePointer<CChar>?] = [cmd, val, flag, nil]
-                    mpv_command(mpv, &args)
+                    return mpv_command(mpv, &args)
                 }
             }
         }
+        if result >= 0, fileLoaded { pendingSkipSeconds = seconds }
         emitStateChange()
-        if fileLoaded {
-            delegate?.playerDidSeek(seconds: seconds)
-        }
+    }
+
+    private func reportFinishedSkip() {
+        guard fileLoaded, let seconds = pendingSkipSeconds,
+              boolProperty("seeking") != true, let position = doubleProperty("time-pos") else { return }
+        pendingSkipSeconds = nil
+        delegate?.playerDidSeek(seconds: seconds, position: position)
     }
 
     func setSpeed(_ speed: Double) {
@@ -349,6 +356,7 @@ final class PlayerView: NSView {
 
     fileprivate func seekAbsoluteBackend(_ seconds: Double) {
         guard let mpv else { return }
+        pendingSkipSeconds = nil
         String(seconds).withCString { val in
             "seek".withCString { cmd in
                 "absolute".withCString { flag in
@@ -438,6 +446,7 @@ final class PlayerView: NSView {
 
     fileprivate func loadBackend(path: String) {
         guard let mpv else { return }
+        pendingSkipSeconds = nil
         fileLoaded = true
         currentPath = path
         currentMedia = MediaInfo(url: URL(fileURLWithPath: path))
@@ -598,6 +607,8 @@ final class PlayerView: NSView {
                             }
                         }
                     }
+                case MPV_EVENT_PLAYBACK_RESTART:
+                    DispatchQueue.main.async { [weak self] in self?.reportFinishedSkip() }
                 case MPV_EVENT_END_FILE:
                     if let endFile = event.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
                         // Only errors surface here; natural EOF arrives via eof-reached,
