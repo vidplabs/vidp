@@ -40,6 +40,39 @@ the source metadata and the media rights notices.
 - Public home-movie metadata: [Hoover archive](https://commons.wikimedia.org/wiki/File:Hoover_Grandchildren_Playing_Outside_(31-MP-613).webm)
   and [Denver home movie](https://commons.wikimedia.org/wiki/File:Home_Movie_98646_Denver.webm).
 
+## Real-filename corpus and separate CI gate
+
+`scripts/benchmark-observed-parser.sh` runs the checked-in, source-linked
+manifest offline. The six archive cases above are its **seed**, not a
+representative score. For these labeled records, missing fields are
+assertions that the parser should not invent a value. In particular, an
+absolute episode without an identified season must not become season 1.
+
+Build out the sampling frame before evaluating parser results:
+
+| Stratum | Minimum distinct observed files | Coverage |
+| --- | ---: | --- |
+| Movies | 100 | Multiple decades; at least 30 non-English, including South Asian films |
+| Episodes | 120 | Episodic TV and animation; include non-English, dated, and numbered shows |
+| Standalone recordings | 50 | Home movies and archival shorts, including catalog-style and date-heavy names |
+| Extras | 30 | Individually identified trailers, bonus clips, and other extras |
+
+Use actual filenames from the archives’ file records and independent catalog
+or editorial evidence for the expected fields. Starting discovery sources:
+[Wikimedia Commons file metadata](https://commons.wikimedia.org/wiki/Commons:API/MediaWiki),
+[Library of Congress moving-image catalogs](https://www.loc.gov/apis/json-and-yaml/requests/endpoints/),
+and the [Internet Archive item metadata API](https://archive.org/developers/metadata.html).
+Record candidate lists and representativeness notes before testing, use a
+stable source order, and record exclusions (duplicate rendition, unavailable
+file, unverified labels). Never exclude a row because parsing fails. Do not
+generate filenames from catalog titles, count multiple encodes of the same
+item, collect private files, or download any video.
+
+`scripts/benchmark-observed-parser.sh --gate` fails until the coverage
+minimums are met and at least 95% of cases pass. Adopt it in CI when the
+independently collected manifest reaches those coverage minimums. Keep the
+original 466-case stress benchmark unchanged and report it separately.
+
 ## Known differences between upstream labels and Vidp policy
 
 Do not remove these rows from the broad benchmark or count them as passes:
