@@ -142,12 +142,17 @@ struct LibraryPlaybackStore {
                 speed = coalesce(playback_state.speed, excluded.speed),
                 updated_at = max(playback_state.updated_at, excluded.updated_at)
             """, arguments: [target, source])
+        // Keep every live session attached through subsequent moves/merges.
+        // Updating tokens in this transaction avoids obsolete path and row-ID reuse.
+        try db.execute(sql: "UPDATE media_playback_binding SET media_file_id = ? WHERE media_file_id = ?",
+                       arguments: [target, source])
     }
 
     struct Binding: Sendable {
         let path: String
         let id: Int64
         let fingerprint: Data?
+        let token: String
     }
 
     /// Reserve observation order before touching the filesystem, so a slow
@@ -181,24 +186,41 @@ struct LibraryPlaybackStore {
                 State(position: $0["position"], duration: $0["duration"], watched: $0["watched"],
                       audioTrackID: $0["aid"], subtitleTrackID: $0["sid"])
             }
-            return (Binding(path: path, id: id, fingerprint: fingerprint), state)
+            let token = try Self.playbackToken(for: id, in: db)
+            return (Binding(path: path, id: id, fingerprint: fingerprint, token: token), state)
         }
     }
 
+    private static func playbackToken(for id: Int64, in db: Database) throws -> String {
+        if let existing = try String.fetchOne(db, sql: """
+            SELECT token FROM media_playback_binding WHERE media_file_id = ? ORDER BY token LIMIT 1
+            """, arguments: [id]) { return existing }
+        let token = UUID().uuidString
+        try db.execute(sql: "INSERT INTO media_playback_binding (token, media_file_id) VALUES (?, ?)",
+                       arguments: [token, id])
+        return token
+    }
+
     private static func mediaID(for binding: Binding, timestamp: Double, in db: Database) throws -> Int64 {
-        if let row = try Row.fetchOne(db, sql: "SELECT folder_id, rel_path, fingerprint FROM media_file WHERE id = ?",
-                                     arguments: [binding.id]) {
+        if let row = try Row.fetchOne(db, sql: """
+            SELECT m.id, m.folder_id, m.rel_path, m.fingerprint
+            FROM media_playback_binding b JOIN media_file m ON m.id = b.media_file_id
+            WHERE b.token = ?
+            """, arguments: [binding.token]) {
+            let id: Int64 = row["id"]
             let digest: Data? = row["fingerprint"]
             let folder: Int64? = row["folder_id"]
             let path: String = row["rel_path"]
-            if let expected = binding.fingerprint, digest == expected { return binding.id }
-            if binding.fingerprint == nil, digest == nil, folder == nil, path == binding.path { return binding.id }
+            if let expected = binding.fingerprint, digest == expected { return id }
+            if binding.fingerprint == nil, digest == nil, folder == nil, path == binding.path { return id }
         }
-        // A scan may consume the bounded standalone row into its original
-        // indexed ID. Find its verified replacement without rereading the path,
-        // which may now contain a different video than the open stream.
-        return try boundMediaFile(path: binding.path, fingerprint: binding.fingerprint,
-                                  timestamp: timestamp, in: db)
+        let id = try boundMediaFile(path: binding.path, fingerprint: binding.fingerprint,
+                                    timestamp: timestamp, in: db)
+        try db.execute(sql: """
+            INSERT INTO media_playback_binding (token, media_file_id) VALUES (?, ?)
+            ON CONFLICT(token) DO NOTHING
+            """, arguments: [binding.token, id])
+        return id
     }
 
     /// Use observed file content when scanning; direct playback falls back
@@ -232,9 +254,24 @@ struct LibraryPlaybackStore {
 
     private static func boundMediaFile(path: String, fingerprint: Data?, timestamp: Double, in db: Database) throws -> Int64 {
         if let fingerprint {
-            if let id = try Int64.fetchOne(db, sql: resolvedPathsSQL(count: 1, requireFingerprint: true) + """
+            if let id = try Int64.fetchOne(db, sql: resolvedPathsSQL(count: 1, requireFingerprint: true,
+                                                                   includeUnavailable: true) + """
                 SELECT media_id FROM resolved
-                """, arguments: [path, fingerprint, fingerprint]) { return id }
+                """, arguments: [path, fingerprint, fingerprint]) {
+                // Keep progress saved by an earlier direct session if both
+                // rows have already been verified as the same movie.
+                if try Bool.fetchOne(db, sql: "SELECT folder_id IS NOT NULL FROM media_file WHERE id = ?",
+                                     arguments: [id]) == true {
+                    let duplicates = try Int64.fetchAll(db, sql: """
+                        SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? AND fingerprint = ?
+                        """, arguments: [path, fingerprint])
+                    for duplicate in duplicates {
+                        try mergePlayback(from: duplicate, into: id, in: db)
+                        try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [duplicate])
+                    }
+                }
+                return id
+            }
 
             if let id = try detachedHistoryID(at: path, fingerprint: fingerprint, in: db) {
                 try db.execute(sql: "UPDATE media_file SET rel_path = ?, playback_detached = 0 WHERE id = ?",
@@ -270,7 +307,11 @@ struct LibraryPlaybackStore {
     }
 
     private static func resolvedPathsSQL(count: Int, requireFingerprint: Bool = false,
-                                         preferObserved: Bool = false) -> String {
+                                         preferObserved: Bool = false, includeUnavailable: Bool = false) -> String {
+        let stateClause = includeUnavailable ? "" : " AND m.state = 'present'"
+        let indexedID = includeUnavailable
+            ? "coalesce(min(CASE WHEN m.state = 'present' THEN m.id END), min(m.id))"
+            : "min(m.id)"
         let fingerprintClause: String
         if requireFingerprint {
             fingerprintClause = " AND m.fingerprint = ?"
@@ -295,13 +336,13 @@ struct LibraryPlaybackStore {
         return """
             WITH \(requested),
             scanned AS (
-                SELECT r.idx, min(m.id) AS media_id
+                SELECT r.idx, \(indexedID) AS media_id
                 FROM requested r
                 CROSS JOIN library_folder f
                 CROSS JOIN media_file m
                 WHERE substr(r.path, 1, length(rtrim(f.last_known_path, '/')) + 1)
                         = rtrim(f.last_known_path, '/') || '/'
-                  AND f.enabled = 1 AND m.state = 'present'\(fingerprintClause)
+                  AND f.enabled = 1\(stateClause)\(fingerprintClause)
                   AND m.folder_id = f.id
                   AND m.rel_path = substr(r.path, length(rtrim(f.last_known_path, '/')) + 2)
                 GROUP BY r.idx

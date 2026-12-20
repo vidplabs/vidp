@@ -154,6 +154,15 @@ enum LibrarySchema {
                 INSERT INTO playback_observation_clock (singleton, revision) VALUES (1, 0);
                 """)
         }
+        migrator.registerMigration("library-v7-playback-bindings") { db in
+            try db.execute(sql: """
+                CREATE TABLE media_playback_binding (
+                    token TEXT PRIMARY KEY NOT NULL,
+                    media_file_id INTEGER NOT NULL REFERENCES media_file(id) ON DELETE CASCADE
+                ) WITHOUT ROWID;
+                CREATE INDEX media_playback_binding_media_id ON media_playback_binding(media_file_id);
+                """)
+        }
         return migrator
     }
 

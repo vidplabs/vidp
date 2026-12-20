@@ -601,6 +601,72 @@ final class LibraryScannerTests: XCTestCase {
         XCTAssertNil(try history.position(for: copy.path))
     }
 
+    func testVerifiedPlaybackFindsOfflineHistoryBeforeRemountScan() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(folder)
+        let clip = folder.appendingPathComponent("Film.mp4")
+        try video(clip)
+        _ = try await index.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        let (original, _) = try history.bindPlayback(for: clip.path)
+        try history.savePosition(for: clip.path, position: 42, duration: 600, binding: original)
+        try history.saveTrack(for: clip.path, track: .subtitle, id: 3, binding: original)
+        try await pool.write { db in
+            let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT id, last_known_path, bookmark FROM library_folder"))
+            let scanRoot = LibraryScanRoot(id: row[0], url: folder, volume: nil)
+            let offline = LibraryScanWalk.Result(root: scanRoot, reachable: false, complete: false, files: [])
+            _ = try LibraryScanIndex.apply([.init(result: offline, registeredPath: row[1], bookmark: row[2])], in: db)
+        }
+        XCTAssertNil(try history.positions(for: [clip.path])[clip.path])
+
+        let (remounted, saved) = try history.bindPlayback(for: clip.path)
+        XCTAssertEqual(remounted.id, original.id)
+        XCTAssertEqual(saved?.resumePosition, 42)
+        XCTAssertEqual(saved?.subtitleTrackID, 3)
+        try history.savePosition(for: clip.path, position: 82, duration: 600, binding: remounted)
+        XCTAssertNil(try history.positions(for: [clip.path])[clip.path])
+        _ = try await index.scan()
+        XCTAssertEqual(try history.position(for: clip.path)?.resumePosition, 82)
+        XCTAssertEqual(try history.position(for: clip.path)?.subtitleTrackID, 3)
+        try await pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file"), 1)
+        }
+    }
+
+    func testActivePlaybackFollowsSurvivingRowAcrossTwoMoves() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(folder)
+        let a = folder.appendingPathComponent("A.mp4")
+        let b = folder.appendingPathComponent("B.mp4")
+        let c = folder.appendingPathComponent("C.mp4")
+        try video(a)
+        _ = try await index.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        let (original, _) = try history.bindPlayback(for: a.path)
+        try history.savePosition(for: a.path, position: 42, duration: 600, binding: original)
+        try FileManager.default.moveItem(at: a, to: b)
+        let (active, _) = try history.bindPlayback(for: b.path)
+        XCTAssertNotEqual(active.id, original.id)
+        try history.savePosition(for: b.path, position: 82, duration: 600, binding: active)
+        _ = try await index.scan()
+        XCTAssertEqual(try history.position(for: b.path)?.resumePosition, 82)
+        try FileManager.default.moveItem(at: b, to: c)
+        _ = try await index.scan()
+        try history.savePosition(for: b.path, position: 120, duration: 600, binding: active)
+
+        XCTAssertEqual(try history.position(for: c.path)?.resumePosition, 120)
+        XCTAssertNil(try history.position(for: b.path))
+        try await pool.read { db in
+            XCTAssertEqual(try Int64.fetchAll(db, sql: "SELECT id FROM media_file"), [original.id])
+        }
+    }
+
     func testOfflineDoesNotStartMissingClockAndGraceDoesNotDeletePlayback() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")
