@@ -207,25 +207,50 @@ enum LibraryScanIndex {
             }
 
             var sourceAliases: [Entry] = []
+            var establishedSource: String?
+            var ambiguousIdentity = false
             if let identity = entry.identity, foundIDs[identity]?.count == 1,
                let matches = byIdentity[identity] {
                 let verified = matches.map(\.1).filter { contentAgrees($0, entry) }
-                if Set(verified.map(\.absolutePath)).count == 1 { sourceAliases = verified }
+                let sourcePaths = Set(verified.map(\.absolutePath))
+                if sourcePaths.count == 1 {
+                    sourceAliases = verified
+                } else if sourcePaths.count > 1 {
+                    let established = Set(verified.filter { !$0.provisional }.map(\.absolutePath))
+                    // A destination-only scan can leave provisional rows at
+                    // intermediate names of the same inode. Collapse those
+                    // only when both the volume/file ID and content agree,
+                    // and there is exactly one established source.
+                    if established.count == 1, let digest = entry.file.fingerprint,
+                       verified.allSatisfy({ $0.fingerprint == digest }) {
+                        establishedSource = established.first
+                        sourceAliases = verified
+                    } else {
+                        ambiguousIdentity = true
+                    }
+                }
             }
-            if sourceAliases.isEmpty, let fingerprint = entry.fallback, foundFingerprints[fingerprint]?.count == 1,
+            if sourceAliases.isEmpty, !ambiguousIdentity,
+               let fingerprint = entry.fallback, foundFingerprints[fingerprint]?.count == 1,
                let matches = byFingerprint[fingerprint] {
                 let verified = matches.map(\.1)
                 if Set(verified.map(\.absolutePath)).count == 1 { sourceAliases = verified }
             }
-            if let first = sourceAliases.first, let digest = entry.file.fingerprint {
-                // The parent or child root may not have been part of this
-                // rescan, but a matching row for the same physical path
-                // is another reference to the same source, not another movie.
-                let siblings = previousByAbsolute[first.absolutePath, default: []].filter { $0.fingerprint == digest }
+            if !sourceAliases.isEmpty, let digest = entry.file.fingerprint {
+                // Another registered root can hold a row for the same
+                // physical path even when not selected for this rescan.
+                let paths = Set(sourceAliases.map(\.absolutePath))
+                let siblings = paths.flatMap { previousByAbsolute[$0, default: []] }
+                    .filter { $0.fingerprint == digest }
                 let knownIDs = Set(sourceAliases.map(\.id))
                 sourceAliases += siblings.filter { !knownIDs.contains($0.id) }
             }
             let verifiedMove = sourceAliases.min { left, right in
+                if let establishedSource {
+                    let leftIsOriginal = left.absolutePath == establishedSource && !left.provisional
+                    let rightIsOriginal = right.absolutePath == establishedSource && !right.provisional
+                    if leftIsOriginal != rightIsOriginal { return leftIsOriginal }
+                }
                 if left.hasPlayback != right.hasPlayback { return left.hasPlayback }
                 return left.id < right.id
             }
