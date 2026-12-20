@@ -234,7 +234,9 @@ enum LibraryScanIndex {
             if sourceAliases.isEmpty, !ambiguousIdentity,
                let fingerprint = entry.fallback, foundFingerprints[fingerprint]?.count == 1,
                let matches = byFingerprint[fingerprint] {
-                let verified = matches.map(\.1)
+                // Identical bytes and timestamps cannot override two
+                // verified, distinct file IDs on the same volume.
+                let verified = matches.map(\.1).filter { !conflictingFileIdentity($0, entry) }
                 if Set(verified.map(\.absolutePath)).count == 1 { sourceAliases = verified }
             }
             if !sourceAliases.isEmpty, let digest = entry.file.fingerprint {
@@ -242,7 +244,7 @@ enum LibraryScanIndex {
                 // physical path even when not selected for this rescan.
                 let paths = Set(sourceAliases.map(\.absolutePath))
                 let siblings = paths.flatMap { previousByAbsolute[$0, default: []] }
-                    .filter { $0.fingerprint == digest }
+                    .filter { $0.fingerprint == digest && !conflictingFileIdentity($0, entry) }
                 let knownIDs = Set(sourceAliases.map(\.id))
                 sourceAliases += siblings.filter { !knownIDs.contains($0.id) }
             }
@@ -378,6 +380,11 @@ enum LibraryScanIndex {
             try db.execute(sql: "UPDATE library_folder SET last_scan_at = ? WHERE id = ?", arguments: [timestamp, id])
         }
         return report
+    }
+
+    private static func conflictingFileIdentity(_ old: Entry, _ current: Discovery) -> Bool {
+        guard let original = old.identity, let observed = current.identity else { return false }
+        return original.volume == observed.volume && original.resource != observed.resource
     }
 
     private static func contentAgrees(_ old: Entry, _ current: Discovery) -> Bool {
