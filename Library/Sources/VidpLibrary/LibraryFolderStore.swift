@@ -29,10 +29,12 @@ public actor LibraryFolderStore {
     public enum FolderError: LocalizedError {
         case notFolder
         case volumePathConflict
+        case scanInProgress
 
         public var errorDescription: String? {
             switch self {
             case .notFolder: "Choose a folder Vidp can read."
+            case .scanInProgress: "A Library scan is already running."
             case .volumePathConflict:
                 "A folder on a different drive already uses this path. Rename this drive in Finder, then try adding the folder again."
             }
@@ -42,6 +44,7 @@ public actor LibraryFolderStore {
     private let databaseURL: URL?
     private let volumeUUID: @Sendable (URL) throws -> String?
     private var database: LibraryDatabase?
+    private var scanActive = false
 
     public init(databaseURL: URL? = nil) {
         self.init(databaseURL: databaseURL, volumeUUID: {
@@ -216,6 +219,59 @@ public actor LibraryFolderStore {
             count += 1
         }
         return count
+    }
+
+    public struct ScanReport: Sendable {
+        public let indexedFiles: Int
+        public let unavailableFolders: Int
+    }
+
+    public func scan(_ folderID: Int64? = nil, control: LibraryScanControl = LibraryScanControl()) async throws -> ScanReport {
+        guard !scanActive else { throw FolderError.scanInProgress }
+        scanActive = true
+        defer { scanActive = false }
+        _ = try folders()
+        let pool = try pool()
+        let inputs = try await pool.read { db -> [ScanInput] in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT id, last_known_path, volume_uuid, bookmark, is_security_scoped
+                FROM library_folder WHERE enabled = 1 AND (? IS NULL OR id = ?) ORDER BY id
+                """, arguments: [folderID, folderID])
+            return rows.map {
+                ScanInput(id: $0["id"], path: $0["last_known_path"], volume: $0["volume_uuid"],
+                          grant: Grant(data: $0["bookmark"], scoped: $0["is_security_scoped"]))
+            }
+        }
+        let walk = Task.detached(priority: .utility) {
+            try inputs.map { input -> LibraryScanIndex.Input in
+                try control.checkpoint()
+                let result: LibraryScanWalk.Result
+                if let (url, _) = try? input.grant.resolve() {
+                    let root = LibraryScanRoot(id: input.id, url: url.standardizedFileURL.resolvingSymlinksInPath(),
+                                               volume: input.volume)
+                    if root.url.path == input.path {
+                        result = try LibraryScanWalk.walk(root, control: control)
+                    } else {
+                        result = LibraryScanWalk.Result(root: root, reachable: false, complete: false, files: [])
+                    }
+                } else {
+                    let root = LibraryScanRoot(id: input.id, url: URL(fileURLWithPath: input.path), volume: input.volume)
+                    result = LibraryScanWalk.Result(root: root, reachable: false, complete: false, files: [])
+                }
+                return LibraryScanIndex.Input(result: result, registeredPath: input.path, bookmark: input.grant.data)
+            }
+        }
+        let discoveries = try await withTaskCancellationHandler { try await walk.value } onCancel: { walk.cancel() }
+        try Task.checkCancellation()
+        let report = try await pool.write { try LibraryScanIndex.apply(discoveries, in: $0) }
+        return ScanReport(indexedFiles: report.indexed, unavailableFolders: report.unreachable)
+    }
+
+    private struct ScanInput: Sendable {
+        let id: Int64
+        let path: String
+        let volume: String?
+        let grant: Grant
     }
 
     public func setHint(_ hint: Hint, for id: Int64) throws {

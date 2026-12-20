@@ -7,8 +7,8 @@ import VidpLibrary
 
 @MainActor
 final class LibrarySettingsWindow: NSWindowController {
-    init() {
-        let host = NSHostingController(rootView: LibrarySettingsView())
+    init(scanner: LibraryScanActions) {
+        let host = NSHostingController(rootView: LibrarySettingsView(scanner: scanner))
         let window = NSWindow(contentViewController: host)
         window.title = "Settings"
         window.styleMask = [.titled, .closable, .resizable]
@@ -48,8 +48,56 @@ final class LibrarySettingsEdits: ObservableObject {
     }
 }
 
+@MainActor
+final class LibraryScanActions: ObservableObject {
+    let store = LibraryFolderStore()
+    @Published private(set) var isScanning = false
+    @Published private(set) var isPaused = false
+    @Published private(set) var revision = 0
+    @Published private(set) var summary: String?
+    private var control: LibraryScanControl?
+    private var queuedAll = false
+
+    func scan(_ id: Int64? = nil) {
+        if isScanning {
+            if id == nil { queuedAll = true }
+            return
+        }
+        let handle = LibraryScanControl()
+        control = handle
+        isScanning = true
+        summary = nil
+        Task {
+            do {
+                let result = try await store.scan(id, control: handle)
+                summary = "\(result.indexedFiles) videos checked"
+                if result.unavailableFolders > 0 {
+                    summary = "\(result.indexedFiles) videos checked · \(result.unavailableFolders) offline"
+                }
+            } catch {
+                summary = error.localizedDescription
+            }
+            control = nil
+            isScanning = false
+            isPaused = false
+            revision += 1
+            if queuedAll {
+                queuedAll = false
+                scan()
+            }
+        }
+    }
+
+    func togglePause() {
+        guard let control else { return }
+        isPaused.toggle()
+        control.setPaused(isPaused)
+    }
+}
+
 private struct LibrarySettingsView: View {
-    @State private var store = LibraryFolderStore()
+    @ObservedObject var scanner: LibraryScanActions
+    private var store: LibraryFolderStore { scanner.store }
     @State private var folders: [LibraryFolderStore.Folder] = []
     @State private var suggestions: [URL] = []
     @State private var counts: [Int64: Int] = [:]
@@ -98,6 +146,12 @@ private struct LibrarySettingsView: View {
                                 .labelsHidden()
                                 .accessibilityLabel("Content type for \(folder.name)")
                                 .fixedSize()
+                                Button { scanner.scan(folder.id) } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                }
+                                .disabled(busy || scanner.isScanning || !folder.isAvailable)
+                                .accessibilityLabel("Rescan \(folder.name)")
+                                .help("Rescan \(folder.name)")
                                 Button { pendingRemoval = folder } label: {
                                     Image(systemName: "minus.circle")
                                 }
@@ -111,6 +165,11 @@ private struct LibrarySettingsView: View {
                             Button("Add Folder…") { chooseFolders() }.disabled(busy)
                             Text("or drop folders here").foregroundStyle(.secondary)
                             Spacer()
+                            if scanner.isScanning {
+                                Button(scanner.isPaused ? "Resume Scan" : "Pause Scan") { scanner.togglePause() }
+                            } else if !folders.isEmpty {
+                                Button("Rescan All") { scanner.scan() }.disabled(busy)
+                            }
                             if busy {
                                 ProgressView().controlSize(.small)
                                     .accessibilityLabel("Updating Library folders")
@@ -128,6 +187,13 @@ private struct LibrarySettingsView: View {
                     add(files)
                     return true
                 } isTargeted: { dropTarget = $0 }
+
+                if scanner.isScanning {
+                    Text(scanner.isPaused ? "Scan paused" : "Scanning Library…")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if let summary = scanner.summary, !folders.isEmpty {
+                    Text(summary).font(.caption).foregroundStyle(.secondary)
+                }
 
                 let paths = Set(folders.filter(\.isAvailable).map(\.path))
                 let remaining = suggestions.filter { !paths.contains($0.path) }
@@ -163,6 +229,10 @@ private struct LibrarySettingsView: View {
             suggestions = Self.suggestedPlaces()
             Task { await refresh() }
         }
+        .onChange(of: scanner.revision) { _, _ in
+            guard !busy else { return }
+            Task { await refresh() }
+        }
         .alert("Library Folders", isPresented: $showsError) {
             Button("OK", role: .cancel) {}
         } message: { Text(errorMessage) }
@@ -180,7 +250,7 @@ private struct LibrarySettingsView: View {
     }
 
     private func detail(for folder: LibraryFolderStore.Folder) -> String {
-        guard folder.isAvailable else { return "Unavailable · " + folder.path }
+        guard folder.isAvailable else { return "Offline · " + folder.path }
         if let count = counts[folder.id] {
             return "\(count) \(count == 1 ? "video" : "videos") · " + folder.path
         }
@@ -207,6 +277,7 @@ private struct LibrarySettingsView: View {
                 do { try await store.add(url) }
                 catch { errors.append(url.lastPathComponent + ": " + error.localizedDescription) }
             }
+            if errors.count < urls.count { scanner.scan() }
             if !errors.isEmpty {
                 errorMessage = errors.joined(separator: "\n")
                 showsError = true

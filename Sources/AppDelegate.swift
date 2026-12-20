@@ -19,7 +19,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var playerContainer: NSVisualEffectView!
     private var homepageView: HomepageView!
     private var hudOverlay: HUDOverlayView!
-    private lazy var librarySettingsWindow = LibrarySettingsWindow()
+    private let libraryScanner = LibraryScanActions()
+    private lazy var librarySettingsWindow = LibrarySettingsWindow(scanner: libraryScanner)
     private var isSettingsOpen: Bool { hudOverlay?.isSettingsPopoverOpen == true }
     private var playbackShortcutMonitor: Any?
     private var fullscreenClickMonitor: Any?
@@ -94,6 +95,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
         setupMainMenu()
         playbackLibrary.prepare()
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(self, selector: #selector(libraryVolumeChanged(_:)),
+                              name: NSWorkspace.didMountNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(libraryVolumeChanged(_:)),
+                              name: NSWorkspace.didUnmountNotification, object: nil)
+        libraryScanner.scan()
 
         playerView = PlayerView(frame: .zero)
 
@@ -272,6 +279,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let fileMenuItem = NSMenuItem()
         let fileMenu = NSMenu(title: "File")
         fileMenu.addItem(withTitle: "Open\u{2026}", action: #selector(openDocument), keyEquivalent: "o")
+        let rescan = fileMenu.addItem(withTitle: "Rescan Library", action: #selector(rescanLibrary), keyEquivalent: "r")
+        rescan.target = self
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Make Default Player\u{2026}", action: #selector(makeDefaultPlayer), keyEquivalent: "")
         fileMenuItem.submenu = fileMenu
@@ -443,6 +452,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         } else {
             showLibrarySettings()
         }
+    }
+
+    @objc private func libraryVolumeChanged(_ notification: Notification) {
+        libraryScanner.scan()
+    }
+
+    @objc private func rescanLibrary() {
+        showLibrarySettings()
+        libraryScanner.scan()
     }
 
     @objc private func showLibrarySettings() {

@@ -1,0 +1,136 @@
+// SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+import GRDB
+import XCTest
+@testable import VidpLibrary
+
+final class LibraryScannerTests: XCTestCase {
+    private func fixture() throws -> (URL, URL) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let videos = root.appendingPathComponent("Movies")
+        try FileManager.default.createDirectory(at: videos, withIntermediateDirectories: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        return (root, videos)
+    }
+
+    private func video(_ url: URL, size: UInt64 = 1_100_000) throws {
+        FileManager.default.createFile(atPath: url.path, contents: Data([1, 2, 3]))
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: size)
+    }
+
+    func testWalkerHonorsUserFolderAndSkipRules() throws {
+        let (root, folder) = try fixture()
+        for name in ["Extras", "Ignore", ".hidden", "Bundle.app", "Nested"] {
+            let dir = folder.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            try video(dir.appendingPathComponent("film.mkv"))
+        }
+        try Data().write(to: folder.appendingPathComponent("Ignore/.vidpignore"))
+        try video(folder.appendingPathComponent("Film.MP4"))
+        try video(folder.appendingPathComponent("clip-sample.mkv"))
+        try video(folder.appendingPathComponent("Tiny.mov"), size: 20)
+        try video(folder.appendingPathComponent("partial.mp4.part"))
+        try video(root.appendingPathComponent("Outside.mp4"))
+        try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("shortcut.mp4"),
+                                                   withDestinationURL: root.appendingPathComponent("Outside.mp4"))
+        let result = try LibraryScanWalk.walk(.init(id: 1, url: folder, volume: nil), control: LibraryScanControl())
+        XCTAssertTrue(result.complete)
+        XCTAssertEqual(Set(result.files.map(\.path)), ["Film.MP4", "Nested/film.mkv"])
+        XCTAssertTrue(result.files.allSatisfy { $0.fingerprint != nil })
+    }
+
+    func testMovePreservesMediaIDAndPlaybackPosition() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        let initial = folder.appendingPathComponent("Film.mp4")
+        try video(initial)
+        let report = try await store.scan()
+        XCTAssertEqual(report.indexedFiles, 1)
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let mediaID = try await pool.write { db in
+            let id = try XCTUnwrap(Int64.fetchOne(db, sql: "SELECT id FROM media_file"))
+            try db.execute(sql: "INSERT INTO playback_state (media_file_id, position, updated_at) VALUES (?, 42, 0)",
+                           arguments: [id])
+            return id
+        }
+
+        let renamed = folder.appendingPathComponent("Moved.mp4")
+        try FileManager.default.moveItem(at: initial, to: renamed)
+        _ = try await store.scan()
+        try await pool.read { db in
+            XCTAssertEqual(try String.fetchAll(db, sql: "SELECT rel_path FROM media_file"), ["Moved.mp4"])
+            XCTAssertEqual(try Int64.fetchOne(db, sql: "SELECT media_file_id FROM playback_state"), mediaID)
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state"), 42)
+        }
+    }
+
+    func testOfflineDoesNotStartMissingClockAndGraceDoesNotDeletePlayback() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        let initial = folder.appendingPathComponent("Film.mp4")
+        try video(initial)
+        _ = try await store.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let registered = try await pool.read { db -> (Int64, String, Data) in
+            let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT id, last_known_path, bookmark FROM library_folder"))
+            return (row[0], row[1], row[2])
+        }
+        let scanRoot = LibraryScanRoot(id: registered.0, url: folder, volume: nil)
+        let unavailable = LibraryScanWalk.Result(root: scanRoot, reachable: false, complete: false, files: [])
+        let absent = LibraryScanWalk.Result(root: scanRoot, reachable: true, complete: true, files: [])
+        let offline = LibraryScanIndex.Input(result: unavailable, registeredPath: registered.1, bookmark: registered.2)
+        let missing = LibraryScanIndex.Input(result: absent, registeredPath: registered.1, bookmark: registered.2)
+        try await pool.write { db in
+            try db.execute(sql: "INSERT INTO playback_state (media_file_id, position, updated_at) SELECT id, 42, 0 FROM media_file")
+            _ = try LibraryScanIndex.apply([offline], at: Date(timeIntervalSince1970: 0), in: db)
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT state FROM media_file"), "offline")
+            XCTAssertNil(try Double.fetchOne(db, sql: "SELECT missing_since FROM media_file"))
+            _ = try LibraryScanIndex.apply([missing], at: Date(timeIntervalSince1970: 10), in: db)
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT state FROM media_file"), "missing")
+            _ = try LibraryScanIndex.apply([missing], at: Date(timeIntervalSince1970: 31 * 24 * 60 * 60), in: db)
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT state FROM media_file"), "ignored")
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state"), 42)
+        }
+        _ = try await store.scan()
+        try await pool.read { db in
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT state FROM media_file"), "present")
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state"), 42)
+        }
+    }
+
+    func testTenThousandSyntheticVideoWalkIsUnderTenSeconds() throws {
+        let (_, folder) = try fixture()
+        for index in 0..<10_000 {
+            try video(folder.appendingPathComponent("film-\(index).mp4"))
+        }
+        let start = ContinuousClock.now
+        let result = try LibraryScanWalk.walk(.init(id: 1, url: folder, volume: nil), control: LibraryScanControl())
+        let duration = start.duration(to: .now)
+        print("10,000-file library walk: \(duration)")
+        XCTAssertEqual(result.files.count, 10_000)
+        XCTAssertLessThan(duration, .seconds(10))
+    }
+
+    func testPausedWalkCanResume() async throws {
+        let (_, folder) = try fixture()
+        try video(folder.appendingPathComponent("Film.mp4"))
+        let control = LibraryScanControl()
+        control.setPaused(true)
+        let work = Task.detached {
+            try LibraryScanWalk.walk(.init(id: 1, url: folder, volume: nil), control: control)
+        }
+        defer { control.setPaused(false); work.cancel() }
+        try await Task.sleep(for: .milliseconds(35))
+        control.setPaused(false)
+        let result = try await work.value
+        XCTAssertEqual(result.files.count, 1)
+    }
+}
