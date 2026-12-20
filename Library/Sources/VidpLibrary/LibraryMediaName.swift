@@ -25,6 +25,11 @@ extension MediaNameParser {
     private static let datePattern = libraryRegex(#"^(.+?)[. _-]+((?:19|20)[0-9]{2})[. _-](0[1-9]|1[0-2])[. _-](0[1-9]|[12][0-9]|3[01])(?:$|[. _-])"#)
     private static let seasonDirectoryPattern = libraryRegex(#"(?i)^(?:season[ ._-]*|s)([0-9]{1,2})$"#)
     private static let folderEpisodePattern = libraryRegex(#"(?i)^(?:episode[ ._-]*|ep[ ._-]*|e)?([0-9]{1,3})(?:$|[. _-])"#)
+    private static let leadingReleaseGroup = libraryRegex(#"^\[[^\[\]]+\][. _-]+(?=\p{L}|\p{N})"#)
+    private static let parenthesizedRegion = libraryRegex(#"(?i)\s+\((?:US|UK|AU|CA|NZ)\)\s*$"#)
+    private static let technicalBoundary = libraryRegex(
+        #"(?i)[. _-]+(?:2160p|1080p|720p|480p|x264|x265|hdtv|web[.-]?dl|webrip|bluray|bdrip|dvdrip)(?:$|[. _-])"#
+    )
     private static let folderYearPattern = libraryRegex(#"(?:^|[ ._-])(?:\((?:19|20)[0-9]{2}\)|\[(?:19|20)[0-9]{2}\])$"#)
     private static let metadataPattern = libraryRegex(#"(?i)(?<![\p{L}\p{N}])((?:director['’]?s|final)[. _-]+cut|extended(?:[. _-]+edition)?|theatrical(?:[. _-]+cut)?|dual[. _-]+audio|hindi|bengali|bangla|english|japanese|korean|tamil|telugu|malayalam|kannada|marathi|punjabi|mandarin|cantonese|french|spanish|german)(?![\p{L}\p{N}])"#)
 
@@ -35,7 +40,7 @@ extension MediaNameParser {
         let identifiers = components.reversed().flatMap { matches(identifierPattern, in: $0) }
         let tmdbID = identifiers.lazy.compactMap { $0[1].flatMap(Int.init) }.first
         let imdbID = identifiers.lazy.compactMap { $0[2]?.lowercased() }.first
-        let untaggedFilename = removeIdentifiers(filename)
+        let untaggedFilename = replacing(leadingReleaseGroup, in: removeIdentifiers(filename))
         let basename = (untaggedFilename as NSString).deletingPathExtension
         let legacy = parse(filename: untaggedFilename)
         let date = episodeDate(basename)
@@ -88,6 +93,26 @@ extension MediaNameParser {
             year = movie.year ?? legacy.year
         }
 
+        if let nearby, year == nil, season == nil, date == nil,
+           technicalBoundary.firstMatch(in: nearby, range: NSRange(nearby.startIndex..., in: nearby)) != nil {
+            // A release directory can carry the year and title when its
+            // nested media file is an obfuscated or shortened filename.
+            let release = parseDirectory(name: nearby)
+            if let releaseYear = release.year, !release.title.isEmpty {
+                title = release.title
+                year = releaseYear
+            }
+        }
+        if season != nil {
+            title = replacing(parenthesizedRegion, in: title)
+            if year == nil, let showFolder = meaningfulShowFolder {
+                let show = parseDirectory(name: showFolder)
+                if show.title.compare(title, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame {
+                    year = show.year
+                }
+            }
+        }
+
         // A year or episode marker makes following tags unambiguous. Otherwise
         // accept only bracketed annotations so "The English Patient" stays a title.
         let marker = libraryRegex(#"(?i)(?:^|[. _(-])(?:19|20)[0-9]{2}(?![0-9])|(?:^|[. _-])(?:s[0-9]{1,2}e[0-9]{1,3}|[0-9]{1,2}x[0-9]{1,3})(?![0-9])"#)
@@ -104,14 +129,16 @@ extension MediaNameParser {
         for tag in metadata.compactMap({ $0[1] }) {
             let value = tag.replacingOccurrences(of: #"[. _-]+"#, with: " ", options: .regularExpression).lowercased()
             if value == "dual audio" { dualAudio = true }
-            else if value.contains("cut") || value.hasPrefix("extended") { edition = edition ?? value.capitalized }
+            else if value.contains("cut") || value.hasPrefix("extended") { edition = edition ?? (value.hasPrefix("director") ? "Director’s Cut" : value.capitalized) }
             else {
                 let language = value == "bangla" ? "Bengali" : value.capitalized
                 if !languages.contains(language) { languages.append(language) }
             }
         }
         if let edition {
-            let compact = edition.replacingOccurrences(of: " ", with: #"[. _-]+"#)
+            let compact = NSRegularExpression.escapedPattern(for: edition)
+                .replacingOccurrences(of: "’", with: #"['’]?"#)
+                .replacingOccurrences(of: " ", with: #"[. _-]+"#)
             let tags = #"(?i)\s*[\[(]\s*"# + compact + #"\s*[\])]\s*$"#
             title = title.replacingOccurrences(of: tags, with: "", options: .regularExpression)
         }
@@ -134,9 +161,11 @@ extension MediaNameParser {
     private static func parseDirectory(name: String) -> ParsedMedia { parse(filename: name + ".mkv") }
 
     private static func removeIdentifiers(_ value: String) -> String {
-        identifierPattern.stringByReplacingMatches(in: value, range: NSRange(value.startIndex..., in: value),
-                                                   withTemplate: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        replacing(identifierPattern, in: value).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func replacing(_ regex: NSRegularExpression, in value: String) -> String {
+        regex.stringByReplacingMatches(in: value, range: NSRange(value.startIndex..., in: value), withTemplate: "")
     }
 
     private static func libraryRegex(_ pattern: String) -> NSRegularExpression {

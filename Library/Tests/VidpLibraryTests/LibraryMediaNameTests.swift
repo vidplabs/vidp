@@ -54,6 +54,29 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertTrue(result.dualAudio)
     }
 
+    func testReleaseFolderSuppliesContextForAnObfuscatedFilename() {
+        let result = MediaNameParser.parse(filename: "abc123.mkv",
+            folders: ["Movies", "Example.Movie.2017.1080p.BluRay"])
+        XCTAssertEqual(result.title, "Example Movie")
+        XCTAssertEqual(result.year, 2017)
+    }
+
+    func testExplicitSeriesYearInMatchingSeasonFolder() {
+        let result = MediaNameParser.parse(filename: "1923.S01E02.mkv",
+            folders: ["TV", "1923 (2022)", "Season 01"])
+        XCTAssertEqual(result.title, "1923")
+        XCTAssertEqual(result.year, 2022)
+        XCTAssertEqual(result.episodes, [2])
+    }
+
+    func testGroupedReleaseAndLocalizedSeriesNames() {
+        let episode = MediaNameParser.parse(filename: "[Group] Example Show (US) S01E01.mkv", folders: [])
+        XCTAssertEqual(episode.title, "Example Show")
+        let film = MediaNameParser.parse(filename: "Example Movie (Director's Cut) 2022.mkv", folders: [])
+        XCTAssertEqual(film.title, "Example Movie")
+        XCTAssertEqual(film.edition, "Director’s Cut")
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")

@@ -15,7 +15,7 @@ year in the path; and simple SxxEyy/NxM episodes with numeric labels. It does
 not select based on Vidp results. Title comparison ignores case, punctuation,
 and spacing; a supplied year and the season/first episode are checked numerically.
 
-Baseline on the pinned checkout: 175/206 (84.95%). This is an exploratory
+Current result on the pinned checkout: 184/206 (89.32%), up from 175/206 (84.95%). This is an exploratory
 measurement, **not** the issue's 300+ filename, 95% CI gate. The corpus still
 needs additional regional, animation, and home-video coverage, and the
 mismatches must be reviewed in context.

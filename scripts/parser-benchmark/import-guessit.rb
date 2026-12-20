@@ -6,7 +6,7 @@ require 'json'
 require 'date'
 src = ARGV[0]
 input = %w[movies episodes].flat_map do |type|
-  YAML.load_file(File.join(src, "#{type}.yml")).map do |path, m|
+  YAML.safe_load(File.read(File.join(src, "#{type}.yml")), permitted_classes: [Date]).map do |path, m|
     next unless path.is_a?(String) && m.is_a?(Hash) && m['title'].is_a?(String)
     next if path.start_with?('__') || path.include?('\\') || path.match?(/\A\/|[\x00-\x1f]/)
     file = File.basename(path)
