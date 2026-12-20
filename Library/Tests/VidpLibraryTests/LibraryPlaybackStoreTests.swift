@@ -89,6 +89,47 @@ final class LibraryPlaybackStoreTests: XCTestCase {
         XCTAssertEqual(try store.position(for: "/new.mkv")?.position, 60)
     }
 
+    func testQueueAfterRestartUsesTheReplacementRatherThanTheOldestPathRecord() throws {
+        let database = try fixtureURL()
+        let file = database.deletingLastPathComponent().appendingPathComponent("A.mp4")
+        try Data(repeating: 0x41, count: 1_100_000).write(to: file)
+        do {
+            let store = try LibraryPlaybackStore(pool: LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool)
+            let (original, _) = try store.bindPlayback(for: file.path)
+            try store.savePosition(for: file.path, position: 42, duration: 600, binding: original)
+            try Data(repeating: 0x42, count: 1_100_000).write(to: file, options: .atomic)
+            let (replacement, previous) = try store.bindPlayback(for: file.path)
+            XCTAssertNil(previous)
+            XCTAssertNotEqual(original.id, replacement.id)
+            try store.savePosition(for: file.path, position: 82, duration: 600, binding: replacement)
+            // A late checkpoint from the older stream cannot change which
+            // movie the queue considers to live at this path.
+            try store.savePosition(for: file.path, position: 54, duration: 600, binding: original)
+        }
+        let reopened = try LibraryPlaybackStore(pool: LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool)
+        let filler = (0..<220).map { "/missing/\($0).mp4" }
+        let queue = try reopened.positions(for: filler + [file.path])
+        XCTAssertEqual(queue[file.path]?.resumePosition, 82)
+        try reopened.pool.read { db in
+            XCTAssertEqual(try Double.fetchAll(db, sql: "SELECT position FROM playback_state ORDER BY position"), [54, 82])
+        }
+    }
+
+    func testVerifiedReplacementWithoutAResumeDoesNotFallBackToOldProgress() throws {
+        let database = try fixtureURL()
+        let file = database.deletingLastPathComponent().appendingPathComponent("Short.mp4")
+        try Data(repeating: 0x41, count: 512).write(to: file)
+        let store = try LibraryPlaybackStore(pool: LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool)
+        let (original, _) = try store.bindPlayback(for: file.path)
+        try store.savePosition(for: file.path, position: 42, duration: 600, binding: original)
+        try Data(repeating: 0x42, count: 512).write(to: file, options: .atomic)
+        _ = try store.bindPlayback(for: file.path)
+        XCTAssertNil(try store.positions(for: [file.path])[file.path])
+        try store.pool.read { db in
+            XCTAssertEqual(try Double.fetchAll(db, sql: "SELECT position FROM playback_state"), [42])
+        }
+    }
+
     func testFailedImportRollsBackRowsAndCleanupReceipt() throws {
         let database = try LibraryDatabase(url: fixtureURL(), migrator: LibrarySchema.migrator)
         try database.pool.write { db in

@@ -59,7 +59,7 @@ struct LibraryPlaybackStore {
             // Bound SQLite bind parameters and share resolution across each batch.
             for start in stride(from: 0, to: paths.count, by: 200) {
                 let batch = Array(paths[start..<min(start + 200, paths.count)])
-                let rows = try Row.fetchAll(db, sql: Self.resolvedPathsSQL(count: batch.count) + """
+                let rows = try Row.fetchAll(db, sql: Self.resolvedPathsSQL(count: batch.count, preferObserved: true) + """
                     SELECT r.idx, p.position, p.duration, p.watched, p.aid, p.sid
                     FROM resolved r JOIN playback_state p ON p.media_file_id = r.media_id
                     """, arguments: StatementArguments(batch))
@@ -155,6 +155,15 @@ struct LibraryPlaybackStore {
         return try pool.write { db in
             let id = try Self.boundMediaFile(path: path, fingerprint: fingerprint,
                                             timestamp: Date().timeIntervalSince1970, in: db)
+            if let fingerprint {
+                // Only opening or scanning can establish what is on disk at
+                // this path. A checkpoint from an already-open stream cannot.
+                try db.execute(sql: """
+                    INSERT INTO playback_path_identity(path, fingerprint) VALUES (?, ?)
+                    ON CONFLICT(path) DO UPDATE SET fingerprint = excluded.fingerprint
+                    WHERE playback_path_identity.fingerprint != excluded.fingerprint
+                    """, arguments: [path, fingerprint])
+            }
             let row = try Row.fetchOne(db, sql: """
                 SELECT position, duration, watched, aid, sid FROM playback_state WHERE media_file_id = ?
                 """, arguments: [id])
@@ -252,16 +261,31 @@ struct LibraryPlaybackStore {
                            arguments: [path])
     }
 
-    private static func resolvedPathsSQL(count: Int, requireFingerprint: Bool = false) -> String {
-        let fingerprintClause = requireFingerprint ? " AND m.fingerprint = ?" : ""
+    private static func resolvedPathsSQL(count: Int, requireFingerprint: Bool = false,
+                                         preferObserved: Bool = false) -> String {
+        let fingerprintClause: String
+        if requireFingerprint {
+            fingerprintClause = " AND m.fingerprint = ?"
+        } else if preferObserved {
+            fingerprintClause = " AND (r.observed IS NULL OR m.fingerprint = r.observed)"
+        } else {
+            fingerprintClause = ""
+        }
         let placeholders = (0..<count).map { "(\($0), ?)" }.joined(separator: ", ")
         // Resolve roots first, then look up the suffix through the existing
         // (folder_id, rel_path) index. CROSS JOIN fixes the loop order so SQLite
         // does not start with every media row and reconstruct absolute paths.
         // Preserve scanned precedence and the lowest media ID on overlapping
         // roots; prefer that row even if it has no playback state yet.
+        let requested = preferObserved ? """
+            input(idx, path) AS (VALUES \(placeholders)),
+            requested AS (
+                SELECT i.idx, i.path, p.fingerprint AS observed
+                FROM input i LEFT JOIN playback_path_identity p ON p.path = i.path
+            )
+            """ : "requested(idx, path) AS (VALUES \(placeholders))"
         return """
-            WITH requested(idx, path) AS (VALUES \(placeholders)),
+            WITH \(requested),
             scanned AS (
                 SELECT r.idx, min(m.id) AS media_id
                 FROM requested r

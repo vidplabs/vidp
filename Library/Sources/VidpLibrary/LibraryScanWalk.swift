@@ -143,7 +143,7 @@ enum LibraryScanWalk {
         let url = URL(fileURLWithPath: path)
         guard let metadata = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               metadata.isRegularFile == true, let size = metadata.fileSize,
-              Int64(size) >= minimumBytes else { return nil }
+              size > 0 else { return nil }
         return try? fingerprint(url, size: Int64(size))
     }
 
@@ -151,7 +151,7 @@ enum LibraryScanWalk {
     private static func fingerprint(_ url: URL, size: Int64) throws -> Data {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
-        let span = 65_536
+        let span = Int(min(size, 65_536))
         guard let head = try file.read(upToCount: span), head.count == span else {
             throw CocoaError(.fileReadUnknown)
         }

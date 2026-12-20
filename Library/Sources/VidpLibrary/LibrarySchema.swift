@@ -136,6 +136,14 @@ enum LibrarySchema {
                     CHECK(playback_detached IN (0,1))
                 """)
         }
+        migrator.registerMigration("library-v5-observed-playback-paths") { db in
+            try db.execute(sql: """
+                CREATE TABLE playback_path_identity (
+                    path TEXT PRIMARY KEY NOT NULL,
+                    fingerprint BLOB NOT NULL
+                ) WITHOUT ROWID
+                """)
+        }
         return migrator
     }
 

@@ -98,6 +98,14 @@ enum LibraryScanIndex {
         let discoveries = available.flatMap { input in
             input.result.files.map { Discovery(root: input.result.root, file: $0) }
         }
+        let previouslyObserved = Set(try String.fetchAll(db, sql: "SELECT path FROM playback_path_identity"))
+        for entry in discoveries where !previouslyObserved.isEmpty && previouslyObserved.contains(entry.absolutePath) {
+            if let fingerprint = entry.file.fingerprint {
+                try db.execute(sql: """
+                    UPDATE playback_path_identity SET fingerprint = ? WHERE path = ? AND fingerprint != ?
+                    """, arguments: [fingerprint, entry.absolutePath, fingerprint])
+            }
+        }
         let discovered = Set(discoveries.map(\.path))
         let previous = try Row.fetchAll(db, sql: """
             SELECT m.id, m.folder_id, m.rel_path, m.file_resource_id, m.fingerprint,
