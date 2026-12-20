@@ -198,6 +198,36 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(spaced.episodes, [5])
     }
 
+    // Constructed filenames for real regional titles; these are unit tests,
+    // not samples counted toward the independent benchmark.
+    func testRegionalTitlesAndSuffixMetadataStaySeparate() {
+        let bengali = MediaNameParser.parse(filename: "পথের.পাঁচালী.1955.[Bangla].mkv", folders: ["Movies"])
+        XCTAssertEqual(bengali.title, "পথের পাঁচালী")
+        XCTAssertEqual(bengali.languages, ["Bengali"])
+        let hindi = MediaNameParser.parse(filename: "लगान.2001.[Hindi.Dual.Audio].mkv", folders: [])
+        XCTAssertEqual(hindi.title, "लगान")
+        XCTAssertEqual(hindi.languages, ["Hindi"])
+        XCTAssertTrue(hindi.dualAudio)
+        let edition = MediaNameParser.parse(filename: "Example.Movie.Director.Cut.French.1080p.mkv", folders: [])
+        XCTAssertEqual(edition.title, "Example Movie")
+        XCTAssertEqual(edition.edition, "Director’s Cut")
+        XCTAssertEqual(edition.languages, ["French"])
+        let titleWord = MediaNameParser.parse(filename: "The.English.Patient.1080p.mkv", folders: [])
+        XCTAssertEqual(titleWord.title, "The English Patient")
+        XCTAssertTrue(titleWord.languages.isEmpty)
+    }
+
+    func testHomeVideoCaptureDatesDoNotBecomeAiredEpisodeDates() {
+        let filename = "Family Picnic.2024.04.30.mov"
+        let personal = MediaNameParser.parse(filename: filename, folders: ["Home Videos", "Family"])
+        XCTAssertEqual(personal.title, "Family Picnic")
+        XCTAssertNil(personal.airDate)
+        XCTAssertNil(personal.year)
+        XCTAssertTrue(personal.episodes.isEmpty)
+        let broadcast = MediaNameParser.parse(filename: filename, folders: ["TV"])
+        XCTAssertEqual(broadcast.airDate?.day, 30)
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")

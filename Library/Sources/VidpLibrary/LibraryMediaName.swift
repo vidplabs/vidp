@@ -48,6 +48,9 @@ extension MediaNameParser {
     private static let technicalBracket = libraryRegex(
         #"(?i)[\[(][^\]\)]*(?:\b(?:[0-9]{3,4}p|[0-9]{3,4}x[0-9]{3,4}|[xh]26[45]|hevc|bdrip|dvdrip|web[.-]?dl|flac)\b)[^\]\)]*[\])]"#
     )
+    private static let movieTechnicalTrailer = libraryRegex(
+        #"(?i)(?:[. _-]+(?:unrated|remastered|repack|limited|hfr|(?:[0-9]{2,3})fps|multi|dual[. _-]+audio|dl|hindi|bengali|bangla|english|japanese|korean|tamil|telugu|malayalam|french|spanish|german|eng|ita|rus|jpn|ger|fre|spa|ben|hin|french[. _-]+ld|mp4|mpg2|dvd|bd|vostfr|vff|vf|directors?[. _-]+cut|director['’]s[. _-]+cut|extended(?:[. _-]+edition)?|theatrical[. _-]+cut|collector[. _-]+edition|edition[. _-]+collector))+$"#
+    )
     private static let formatSuffix = libraryRegex(
         #"(?i)[. _-]+(?:3d|vr[. _-]*180(?:[. _-]+(?:sbs|lr|ou))?|sbs)[. _-]*$"#
     )
@@ -80,10 +83,10 @@ extension MediaNameParser {
     )
     private static let parenthesizedRegion = libraryRegex(#"(?i)\s+\((?:US|UK|AU|CA|NZ)\)\s*$"#)
     private static let technicalBoundary = libraryRegex(
-        #"(?i)[. _-]+(?:2160p|1080p|1080i|720p|480p|[xh]26[45]|hdtv|web[.-]?dl|webrip|blu[.-]?ray|brrip|bdrip|dvdrip|xvid|hevc|vp9)(?:$|[. _-])"#
+        #"(?i)[. _-]+(?:2160p|1080p|1080i|720p|480p|[xh]26[45]|hdtv|web[.-]?dl|webrip|blu[.-]?ray|brrip|bdrip|dvdrip|xvid|hevc|vp9|hddvd|[0-9]{3,4}x[0-9]{3,4})(?:$|[. _-])"#
     )
     private static let folderYearPattern = libraryRegex(#"(?:^|[ ._-])(?:\((?:19|20)[0-9]{2}\)|\[(?:19|20)[0-9]{2}\])$"#)
-    private static let metadataPattern = libraryRegex(#"(?i)(?<![\p{L}\p{N}])((?:director['’]?s|final)[. _-]+cut|extended(?:[. _-]+edition)?|theatrical(?:[. _-]+cut)?|dual[. _-]+audio|hindi|bengali|bangla|english|japanese|korean|tamil|telugu|malayalam|kannada|marathi|punjabi|mandarin|cantonese|french|spanish|german)(?![\p{L}\p{N}])"#)
+    private static let metadataPattern = libraryRegex(#"(?i)(?<![\p{L}\p{N}])((?:director(?:['’]?s)?|final)[. _-]+cut|extended(?:[. _-]+edition)?|theatrical(?:[. _-]+cut)?|collector[. _-]+edition|edition[. _-]+collector|dual[. _-]+audio|hindi|bengali|bangla|english|japanese|korean|tamil|telugu|malayalam|kannada|marathi|punjabi|mandarin|cantonese|french|spanish|german)(?![\p{L}\p{N}])"#)
 
     /// Parses a filename with caller-provided folders ordered from outermost to nearest.
     /// Folder context is used only when it supplies a recognizable movie or season name.
@@ -108,7 +111,13 @@ extension MediaNameParser {
         )
         let basename = (untaggedFilename as NSString).deletingPathExtension
         let legacy = parse(filename: untaggedFilename)
-        let date = episodeDate(basename)
+        let captureFolders: Set<String> = ["home video", "home videos", "personal videos", "camera roll"]
+        let personalRecording = folders.contains {
+            let plain = removeIdentifiers($0).replacingOccurrences(of: #"[._-]+"#, with: " ", options: .regularExpression)
+            return captureFolders.contains(plain.trimmingCharacters(in: .whitespaces).lowercased())
+        }
+        let fileDate = episodeDate(basename)
+        let date = personalRecording ? nil : fileDate
         let xList = matches(xEpisodeListPattern, in: basename).first
         let sequence = matches(sequencePattern, in: basename).first
         let nearby = folders.last.map(removeIdentifiers)
@@ -133,7 +142,12 @@ extension MediaNameParser {
         var episodes = legacy.episode.map { [$0] } ?? []
         var episodeTitle = legacy.episodeTitle
         var isExtra = false
-        if let date {
+        if personalRecording, let capture = fileDate {
+            title = parseDirectory(name: capture.title).title
+            year = nil
+            season = nil
+            episodes = []
+        } else if let date {
             let show = parseDirectory(name: date.title)
             title = show.title
             year = show.year
@@ -205,7 +219,7 @@ extension MediaNameParser {
             year = movie.year ?? legacy.year
         }
 
-        if let nearby, year == nil, season == nil, date == nil,
+        if !personalRecording, let nearby, year == nil, season == nil, date == nil,
            technicalBoundary.firstMatch(in: nearby, range: NSRange(nearby.startIndex..., in: nearby)) != nil {
             // A release directory can carry the year and title when its
             // nested media file is an obfuscated or shortened filename.
@@ -229,7 +243,7 @@ extension MediaNameParser {
         // basename is opaque. Never override a meaningful file or explicit
         // episode number with the surrounding release's metadata.
         var folderAirDate: DateComponents?
-        if episodes.isEmpty, season == nil, date == nil,
+        if !personalRecording, episodes.isEmpty, season == nil, date == nil,
            !matches(opaqueEpisodeFile, in: basename).isEmpty, let nearby {
             let release = parseDirectory(name: nearby)
             if let number = release.episode, !release.title.isEmpty {
@@ -246,7 +260,7 @@ extension MediaNameParser {
             }
         }
         let hasExplicitMovieFolder = nearby.map { !matches(folderYearPattern, in: $0).isEmpty } ?? false
-        if !hasExplicitMovieFolder, !isExtra, season == nil, episodes.isEmpty, date == nil,
+        if !personalRecording, !hasExplicitMovieFolder, !isExtra, season == nil, episodes.isEmpty, date == nil,
            let yearMatch = releaseYear.firstMatch(in: basename, range: NSRange(basename.startIndex..., in: basename)),
            let yearRange = Range(yearMatch.range(at: 1), in: basename),
            let start = Range(yearMatch.range, in: basename)?.lowerBound,
@@ -265,16 +279,21 @@ extension MediaNameParser {
 
         // Without a year or episode marker, a known technical suffix still
         // separates the movie title from release-group and codec labels.
+        var trailingMetadata = ""
         let fullRange = NSRange(basename.startIndex..., in: basename)
         let technical = [technicalBracket, technicalBoundary].compactMap {
             $0.firstMatch(in: basename, range: fullRange)
         }.min { $0.range.location < $1.range.location }
-        if !isExtra, year == nil, season == nil, episodes.isEmpty, date == nil,
+        if !personalRecording, !isExtra, year == nil, season == nil, episodes.isEmpty, date == nil,
            let technical, let range = Range(technical.range, in: basename) {
             let prefix = String(basename[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let candidate = parseDirectory(name: prefix).title.trimmingCharacters(in: CharacterSet(charactersIn: " [({"))
+            let trailer = movieTechnicalTrailer.firstMatch(in: prefix, range: NSRange(prefix.startIndex..., in: prefix))
+            let split = trailer.flatMap { Range($0.range, in: prefix) }
+            let name = split.map { String(prefix[..<$0.lowerBound]) } ?? prefix
+            let candidate = parseDirectory(name: name).title.trimmingCharacters(in: CharacterSet(charactersIn: " [({"))
             if !candidate.isEmpty && candidate.unicodeScalars.contains(where: { CharacterSet.letters.contains($0) }) {
                 title = candidate
+                if let split { trailingMetadata = String(prefix[split]) }
             }
         }
 
@@ -284,7 +303,7 @@ extension MediaNameParser {
         let cut = marker.firstMatch(in: basename, range: NSRange(basename.startIndex..., in: basename))
         let suffix = cut.map { (basename as NSString).substring(from: NSMaxRange($0.range)) } ?? ""
         let brackets = libraryRegex(#"\[([^\]]+)\]|\(([^)]+)\)"#)
-        let metadata = matches(metadataPattern, in: suffix)
+        let metadata = matches(metadataPattern, in: suffix + trailingMetadata)
             + matches(brackets, in: basename).flatMap { group in
                 matches(metadataPattern, in: group[1] ?? group[2] ?? "")
             }
@@ -294,7 +313,10 @@ extension MediaNameParser {
         for tag in metadata.compactMap({ $0[1] }) {
             let value = tag.replacingOccurrences(of: #"[. _-]+"#, with: " ", options: .regularExpression).lowercased()
             if value == "dual audio" { dualAudio = true }
-            else if value.contains("cut") || value.hasPrefix("extended") { edition = edition ?? (value.hasPrefix("director") ? "Director’s Cut" : value.capitalized) }
+            else if value.contains("cut") || value.hasPrefix("extended") || value.contains("collector") {
+                let label = value.hasPrefix("director") ? "Director’s Cut" : value.capitalized
+                edition = edition ?? label
+            }
             else {
                 let language = value == "bangla" ? "Bengali" : value.capitalized
                 if !languages.contains(language) { languages.append(language) }
