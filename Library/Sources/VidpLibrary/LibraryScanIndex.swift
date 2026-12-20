@@ -164,11 +164,12 @@ enum LibraryScanIndex {
         }, by: { $0.0 })
         func knownIncomingSources(_ current: Discovery) -> [Entry] {
             guard let incoming = current.identity, foundIDs[incoming]?.count == 1,
-                  let known = previousByIdentity[incoming],
-                  Set(known.map(\.1.absolutePath)).count == 1 else { return [] }
-            return known.map(\.1).filter {
-                $0.absolutePath != current.absolutePath && $0.fingerprint == current.file.fingerprint
-            }
+                  let known = previousByIdentity[incoming] else { return [] }
+            let sources = known.map(\.1).filter { $0.absolutePath != current.absolutePath }
+            guard Set(sources.map(\.absolutePath)).count == 1
+                    || uniqueEstablishedMoveSource(sources, fingerprint: current.file.fingerprint) != nil
+            else { return [] }
+            return sources.filter { $0.fingerprint == current.file.fingerprint }
         }
 
         func hasVacated(_ source: Entry) -> Bool {
@@ -188,7 +189,8 @@ enum LibraryScanIndex {
 
             // A verified different occupant proves the incoming file left
             // its old name just as an observed vacancy does.
-            if knownIncomingSources(current).contains(where: hasVacated) { return false }
+            let incomingSources = knownIncomingSources(current)
+            if !incomingSources.isEmpty, incomingSources.allSatisfy(hasVacated) { return false }
 
             // A byte-identical replacement is ordinarily a valid restore.
             // But if the original inode is uniquely observed at another
@@ -272,14 +274,8 @@ enum LibraryScanIndex {
                 if sourcePaths.count == 1 {
                     sourceAliases = verified
                 } else if sourcePaths.count > 1 {
-                    let established = Set(verified.filter { !$0.provisional }.map(\.absolutePath))
-                    // A destination-only scan can leave provisional rows at
-                    // intermediate names of the same inode. Collapse those
-                    // only when both the volume/file ID and content agree,
-                    // and there is exactly one established source.
-                    if established.count == 1, let digest = entry.file.fingerprint,
-                       verified.allSatisfy({ $0.fingerprint == digest }) {
-                        establishedSource = established.first
+                    if let source = uniqueEstablishedMoveSource(verified, fingerprint: entry.file.fingerprint) {
+                        establishedSource = source
                         sourceAliases = verified
                     } else {
                         ambiguousIdentity = true
@@ -435,6 +431,15 @@ enum LibraryScanIndex {
             try db.execute(sql: "UPDATE library_folder SET last_scan_at = ? WHERE id = ?", arguments: [timestamp, id])
         }
         return report
+    }
+
+    // A destination-only scan can leave provisional rows at intermediate
+    // names of the same inode. Combine those aliases only when their
+    // content agrees and there is exactly one established source path.
+    private static func uniqueEstablishedMoveSource(_ sources: [Entry], fingerprint: Data?) -> String? {
+        guard let fingerprint, sources.allSatisfy({ $0.fingerprint == fingerprint }) else { return nil }
+        let established = Set(sources.lazy.filter { !$0.provisional }.map(\.absolutePath))
+        return established.count == 1 ? established.first : nil
     }
 
     private static func conflictingFileIdentity(_ old: Entry, _ current: Discovery) -> Bool {

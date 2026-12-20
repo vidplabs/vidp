@@ -988,6 +988,57 @@ final class LibraryScannerTests: XCTestCase {
                                                     reuseIncomingName: true, initialDestinationOnlyScan: true)
     }
 
+    func testIdenticalCopyKeepsHistoryThroughAnIntermediateFolder() async throws {
+        let (root, destination) = try fixture()
+        let source = root.appendingPathComponent("Source")
+        let intermediate = root.appendingPathComponent("Intermediate")
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(destination)
+        for folder in [source, intermediate] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            try await index.add(folder)
+        }
+        let folders = try await index.folders()
+        let intermediateID = try XCTUnwrap(folders.first { $0.path == intermediate.path }).id
+        let a = destination.appendingPathComponent("A.mp4")
+        let b = source.appendingPathComponent("B.mp4")
+        let c = intermediate.appendingPathComponent("C.mp4")
+        let outside = root.appendingPathComponent("Outside.mp4")
+        try video(a)
+        try FileManager.default.copyItem(at: a, to: b)
+        _ = try await index.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        let (original, _) = try history.bindPlayback(for: a.path)
+        let (copy, _) = try history.bindPlayback(for: b.path)
+        XCTAssertNotEqual(original.id, copy.id)
+        try history.savePosition(for: a.path, position: 42, duration: 600, binding: original)
+        try history.saveTrack(for: a.path, track: .audio, id: 3, binding: original)
+        try history.savePosition(for: b.path, position: 82, duration: 600, binding: copy)
+        try history.saveTrack(for: b.path, track: .audio, id: 4, binding: copy)
+        try FileManager.default.moveItem(at: b, to: c)
+        _ = try await index.scan(intermediateID)
+        let (provisional, _) = try history.bindPlayback(for: c.path)
+        try history.saveTrack(for: c.path, track: .subtitle, id: 2, binding: provisional)
+        try FileManager.default.moveItem(at: a, to: outside)
+        try FileManager.default.moveItem(at: c, to: a)
+        _ = try await index.scan()
+
+        let (incoming, state) = try history.bindPlayback(for: a.path)
+        XCTAssertEqual(incoming.id, copy.id)
+        XCTAssertEqual(state?.resumePosition, 82)
+        XCTAssertEqual(state?.audioTrackID, 4)
+        XCTAssertEqual(state?.subtitleTrackID, 2)
+        let restored = destination.appendingPathComponent("Restored.mp4")
+        try FileManager.default.moveItem(at: outside, to: restored)
+        _ = try await index.scan()
+        let (returned, originalState) = try history.bindPlayback(for: restored.path)
+        XCTAssertEqual(returned.id, original.id)
+        XCTAssertEqual(originalState?.resumePosition, 42)
+        XCTAssertEqual(originalState?.audioTrackID, 3)
+    }
+
     private func assertIdenticalCopiesKeepPlayback(swappingNames: Bool,
                                                    originalLeavesLibrary: Bool = false,
                                                    reuseIncomingName: Bool = false,
