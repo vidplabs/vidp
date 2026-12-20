@@ -41,6 +41,7 @@ enum LibraryScanIndex {
         let size: Int64?
         let mtime: Double?
         let state: String
+        let provisional: Bool
 
         var identity: Identity? {
             guard let volume, let resource else { return nil }
@@ -99,46 +100,84 @@ enum LibraryScanIndex {
         let discovered = Set(discoveries.map(\.path))
         let previous = try Row.fetchAll(db, sql: """
             SELECT m.id, m.folder_id, m.rel_path, m.file_resource_id, m.fingerprint,
-                   m.size, m.mtime, m.state, f.volume_uuid
+                   m.size, m.mtime, m.state, m.scan_provisional, f.volume_uuid
             FROM media_file m JOIN library_folder f ON f.id = m.folder_id
             WHERE f.enabled = 1
             """).map { row in
             Entry(id: row["id"], path: Path(folder: row["folder_id"], relative: row["rel_path"]),
                   volume: row["volume_uuid"], resource: row["file_resource_id"], fingerprint: row["fingerprint"],
-                  size: row["size"], mtime: row["mtime"], state: row["state"])
+                  size: row["size"], mtime: row["mtime"], state: row["state"], provisional: row["scan_provisional"])
         }
         let exact = Dictionary(uniqueKeysWithValues: previous.map { ($0.path, $0) })
-        let candidates = previous.filter {
-            !discovered.contains($0.path)
-                && (scanned.contains($0.path.folder) || $0.state == "missing" || $0.state == "ignored")
+        let byPath = Dictionary(uniqueKeysWithValues: discoveries.map { ($0.path, $0) })
+        let candidates = previous.filter { old in
+            if let current = byPath[old.path] {
+                // A replacement can occupy the old name while the original
+                // file has moved elsewhere in this same scan.
+                return !sameOccupant(old, current)
+            }
+            return scanned.contains(old.path.folder) || old.state == "missing" || old.state == "ignored"
         }
         let byIdentity = Dictionary(grouping: candidates.compactMap { row in row.identity.map { ($0, row) } }, by: { $0.0 })
         let byFingerprint = Dictionary(grouping: candidates.compactMap { row in row.fallback.map { ($0, row) } }, by: { $0.0 })
-        let arriving = discoveries.filter { exact[$0.path] == nil }
-        let arrivingIDs = Dictionary(grouping: arriving.compactMap(\.identity), by: { $0 })
-        let arrivingFingerprints = Dictionary(grouping: arriving.compactMap(\.fallback), by: { $0 })
+        let foundIDs = Dictionary(grouping: discoveries.compactMap(\.identity), by: { $0 })
+        let foundFingerprints = Dictionary(grouping: discoveries.compactMap(\.fallback), by: { $0 })
+        let enabledCount = try Int.fetchOne(db, sql: "SELECT count(*) FROM library_folder WHERE enabled = 1") ?? 0
+        let fullyObserved = scanned.count == enabledCount
+        var assigned: [Path: Int64] = [:]
         var reused: Set<Int64> = []
 
         for entry in discoveries {
             try Task.checkCancellation()
-            let file = entry.file
-            var matchID = exact[entry.path]?.id
-            if matchID == nil, let identity = entry.identity,
-               arrivingIDs[identity]?.count == 1, let matches = byIdentity[identity], matches.count == 1 {
+            let occupant = exact[entry.path].flatMap { sameOccupant($0, entry) ? $0 : nil }
+            if let occupant, !occupant.provisional {
+                assigned[entry.path] = occupant.id
+                reused.insert(occupant.id)
+                continue
+            }
+
+            var verifiedMove: Entry?
+            if let identity = entry.identity, foundIDs[identity]?.count == 1,
+               let matches = byIdentity[identity], matches.count == 1 {
                 let match = matches[0].1
-                // An inode can be reused after deletion. Prefer the inode only
-                // when the sampled content agrees, if both fingerprints exist.
-                if match.fingerprint == nil || file.fingerprint == nil || match.fingerprint == file.fingerprint {
-                    matchID = match.id
-                }
+                if contentAgrees(match, entry) { verifiedMove = match }
             }
-            if matchID == nil, let fingerprint = entry.fallback,
-               arrivingFingerprints[fingerprint]?.count == 1,
+            if verifiedMove == nil, let fingerprint = entry.fallback, foundFingerprints[fingerprint]?.count == 1,
                let matches = byFingerprint[fingerprint], matches.count == 1 {
-                matchID = matches[0].1.id
+                verifiedMove = matches[0].1
             }
-            if let id = matchID, reused.contains(id) { matchID = nil }
-            if matchID == nil {
+            if let move = verifiedMove, !reused.contains(move.id) {
+                assigned[entry.path] = move.id
+                reused.insert(move.id)
+                if let occupant {
+                    // A destination-only scan may have indexed this file before
+                    // absence at the source could be verified. If the viewer
+                    // played it there in the meantime, retain the fresher state.
+                    try absorbPlayback(from: occupant.id, into: move.id, in: db)
+                    try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [occupant.id])
+                }
+            } else if let occupant {
+                assigned[entry.path] = occupant.id
+                reused.insert(occupant.id)
+            }
+        }
+
+        // Free conflicting paths before writing new locations. This also makes
+        // swaps independent of filesystem enumeration order. Unmatched replaced
+        // files keep a hidden row so their history can follow a later proven move.
+        for old in previous where byPath[old.path] != nil && assigned[old.path] != old.id {
+            let internalPath = ".vidp-retired/" + UUID().uuidString
+            try db.execute(sql: """
+                UPDATE media_file SET rel_path = ?, state = 'ignored',
+                    missing_since = coalesce(missing_since, ?) WHERE id = ?
+                """, arguments: [internalPath, timestamp, old.id])
+        }
+
+        for entry in discoveries {
+            try Task.checkCancellation()
+            let file = entry.file
+            var matchID = assigned[entry.path]
+            if matchID == nil && exact[entry.path] == nil {
                 let absolute = entry.root.url.appendingPathComponent(file.path).standardizedFileURL.path
                 matchID = try Int64.fetchOne(db, sql: """
                     SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? ORDER BY id LIMIT 1
@@ -146,20 +185,24 @@ enum LibraryScanIndex {
             }
 
             if let id = matchID {
+                let isVerifiedMove = assigned[entry.path] == id && id != exact[entry.path]?.id
+                let provisional = !fullyObserved && !isVerifiedMove
+                    && (exact[entry.path]?.provisional ?? (assigned[entry.path] == nil))
                 try db.execute(sql: """
                     UPDATE media_file SET folder_id = ?, rel_path = ?, size = ?, mtime = ?,
-                      file_resource_id = ?, fingerprint = ?, state = 'present', missing_since = NULL
+                      file_resource_id = ?, fingerprint = ?, state = 'present', missing_since = NULL,
+                      scan_provisional = ?
                     WHERE id = ?
                     """, arguments: [entry.root.id, file.path, file.size, file.mtime,
-                                      file.resourceID, file.fingerprint, id])
+                                      file.resourceID, file.fingerprint, provisional, id])
                 reused.insert(id)
             } else {
                 try db.execute(sql: """
                     INSERT INTO media_file (folder_id, rel_path, size, mtime, file_resource_id,
-                                           fingerprint, state, added_at)
-                    VALUES (?, ?, ?, ?, ?, ?, 'present', ?)
+                                           fingerprint, state, added_at, scan_provisional)
+                    VALUES (?, ?, ?, ?, ?, ?, 'present', ?, ?)
                     """, arguments: [entry.root.id, file.path, file.size, file.mtime, file.resourceID,
-                                      file.fingerprint, timestamp])
+                                      file.fingerprint, timestamp, !fullyObserved])
             }
             report.indexed += 1
         }
@@ -186,5 +229,36 @@ enum LibraryScanIndex {
             try db.execute(sql: "UPDATE library_folder SET last_scan_at = ? WHERE id = ?", arguments: [timestamp, id])
         }
         return report
+    }
+
+    private static func contentAgrees(_ old: Entry, _ current: Discovery) -> Bool {
+        if let a = old.fingerprint, let b = current.file.fingerprint { return a == b }
+        return old.size == nil || old.size == current.file.size
+    }
+
+    private static func sameOccupant(_ old: Entry, _ current: Discovery) -> Bool {
+        guard contentAgrees(old, current) else { return false }
+        if let a = old.identity, let b = current.identity {
+            // Same bytes may be restored through a replacement or a copy.
+            return a == b || (old.fingerprint != nil && old.fingerprint == current.file.fingerprint)
+        }
+        return true
+    }
+
+    private static func absorbPlayback(from provisional: Int64, into original: Int64, in db: Database) throws {
+        try db.execute(sql: """
+            UPDATE media_file SET item_id = coalesce(item_id, (SELECT item_id FROM media_file WHERE id = ?))
+            WHERE id = ?
+            """, arguments: [provisional, original])
+        try db.execute(sql: """
+            INSERT INTO playback_state (media_file_id, position, duration, watched, play_count,
+                                        last_played_at, aid, sid, speed, updated_at)
+            SELECT ?, position, duration, watched, play_count, last_played_at, aid, sid, speed, updated_at
+            FROM playback_state WHERE media_file_id = ?
+            ON CONFLICT(media_file_id) DO UPDATE SET position = excluded.position, duration = excluded.duration,
+                watched = excluded.watched, play_count = excluded.play_count, last_played_at = excluded.last_played_at,
+                aid = excluded.aid, sid = excluded.sid, speed = excluded.speed, updated_at = excluded.updated_at
+            WHERE excluded.updated_at > playback_state.updated_at
+            """, arguments: [original, provisional])
     }
 }

@@ -112,6 +112,12 @@ enum LibrarySchema {
                 );
                 """)
         }
+        migrator.registerMigration("library-v2-scan-identity") { db in
+            try db.execute(sql: """
+                ALTER TABLE media_file ADD COLUMN scan_provisional INTEGER NOT NULL DEFAULT 0
+                    CHECK(scan_provisional IN (0,1))
+                """)
+        }
         return migrator
     }
 
