@@ -534,6 +534,20 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertNil(recording.airDate)
     }
 
+    func testExplicitCatalogYearSeparatorsAndLanguageLabels() {
+        let leading = MediaNameParser.parse(filename: "1938. Название фильма.webm", folders: [])
+        XCTAssertEqual(leading.title, "Название фильма")
+        XCTAssertEqual(leading.year, 1938)
+        let ambiguous = MediaNameParser.parse(filename: "1917 The True Story.mp4", folders: [])
+        XCTAssertEqual(ambiguous.title, "1917 The True Story")
+        XCTAssertNil(ambiguous.year)
+
+        let tagged = MediaNameParser.parse(filename: "Example Film (Hindi movie, 1939).webm", folders: [])
+        XCTAssertEqual(tagged.title, "Example Film")
+        XCTAssertEqual(tagged.year, 1939)
+        XCTAssertEqual(tagged.languages, ["Hindi"])
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")

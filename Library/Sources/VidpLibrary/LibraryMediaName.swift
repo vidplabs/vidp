@@ -48,6 +48,12 @@ extension MediaNameParser {
     private static let namedDatePattern = libraryRegex(
         #"(?i)^(.+?)[. _-]+(January|February|March|April|May|June|July|August|September|October|November|December)[. _-]+([0-9]{1,2})[, ._-]+((?:19|20)[0-9]{2})(?:$|[. _-])"#
     )
+    private static let yearLedCatalogTitle = libraryRegex(
+        #"^((?:19|20)[0-9]{2})\.[ \t]+([\p{L}\p{M}].*)$"#
+    )
+    private static let languageAndYearLabel = libraryRegex(
+        #"(?i)^(.+?)[. _]+\((?:hindi|bengali|bangla|tamil|telugu|malayalam|english|french|german|spanish|japanese|korean|russian|chinese|mandarin)[. _-]+(?:movie|film)[,. _-]+((?:19|20)[0-9]{2})\)$"#
+    )
     private static let bengaliFilmLabel = libraryRegex(
         #"^(.+?)[. _]+-[. _]+বাংলা[. _]+চলচ্চিত্র[. _]*\(([0-9০-৯]{4})\)$"#
     )
@@ -478,6 +484,20 @@ extension MediaNameParser {
             title = label.replacingOccurrences(of: "_", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             year = filmYear
+        }
+        if !personalRecording, !isExtra, season == nil, episodes.isEmpty, date == nil {
+            if let labeled = matches(languageAndYearLabel, in: basename).first, let name = labeled[1],
+               let labeledYear = labeled[2].flatMap(Int.init) {
+                title = parseDirectory(name: name).title
+                year = labeledYear
+            } else if year == nil, let catalog = matches(yearLedCatalogTitle, in: basename).first,
+                      let catalogYear = catalog[1].flatMap(Int.init), let name = catalog[2] {
+                // A year followed by an actual period and space is an
+                // explicit catalog prefix. Do not treat a bare leading
+                // number like the one in "1917 The True Story" this way.
+                title = parseDirectory(name: name).title
+                year = catalogYear
+            }
         }
         let hasExplicitMovieFolder = nearby.map { !matches(folderYearPattern, in: $0).isEmpty } ?? false
         if !personalRecording, !hasExplicitMovieFolder, !isExtra, season == nil, episodes.isEmpty, date == nil,
