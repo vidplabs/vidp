@@ -90,6 +90,23 @@ final class LibraryMediaNameTests: XCTestCase {
     func testExplicitEpisodeEvidenceWinsAcrossFolderAndDateMatrix() {
         let date = DateComponents(year: 2024, month: 5, day: 1)
         for show in ["Example Show", "24"] {
+            for marker in ["E03", "Ep 03", "Episode 03"] {
+                for (suffix, subtitle, airDate) in [
+                    ("", nil, nil),
+                    (" - The Return", "The Return" as String?, nil),
+                    (" - 2024-05-01", nil, date as DateComponents?),
+                    (" - The Return - 2024-05-01", "The Return", date)
+                ] {
+                    let file = show + " - " + marker + suffix + ".mkv"
+                    let found = MediaNameParser.parse(filename: file, folders: [])
+                    XCTAssertEqual(found.title, show, file)
+                    XCTAssertNil(found.season, file)
+                    XCTAssertEqual(found.episodes, [3], file)
+                    XCTAssertEqual(found.episodeTitle, subtitle, file)
+                    XCTAssertEqual(found.airDate, airDate, file)
+                    XCTAssertTrue(found.requiresEpisodeReview, file)
+                }
+            }
             for (folder, season) in [("Season 01", 1 as Int?), ("Specials", 0), (nil, nil)] {
                 let folders = ["TV", show] + (folder.map { [$0] } ?? [])
                 for marker in ["E03", "Ep 03", "Episode 03"] {

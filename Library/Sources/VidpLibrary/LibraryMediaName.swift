@@ -239,6 +239,7 @@ extension MediaNameParser {
         }
 
         let sequence = episodeSequence(in: basename, showHint: showHint)
+        let namedEpisode = explicitNamedEpisode(in: basename)
         let leadingEpisode = showHint.flatMap { _ in matches(episodeAtStart, in: basename).first }
 
         let leadingFolderEpisode = seasonFolder.flatMap { _ in
@@ -275,7 +276,7 @@ extension MediaNameParser {
             episodes = []
             episodeTitle = nil
         } else if let date, legacy.episode == nil, sequence == nil, leadingEpisode == nil, localized == nil,
-                  calendarSeason == nil, !numberedInFolder {
+                  calendarSeason == nil, namedEpisode == nil, !numberedInFolder {
             let show = parseDirectory(name: date.title)
             title = show.title
             year = show.year
@@ -372,6 +373,13 @@ extension MediaNameParser {
             title = parseDirectory(name: explicit?.title ?? extra).title
             episodes = explicit.map { [$0.number] } ?? []
             isExtra = true
+        } else if legacy.season == nil, let namedEpisode {
+            let show = parseDirectory(name: namedEpisode.title)
+            title = show.title
+            year = show.year
+            season = seasonFolder
+            episodes = [namedEpisode.number]
+            episodeTitle = namedEpisode.subtitle
         } else if legacy.season == nil,
                   let absolute = absoluteEpisode(in: basename, hasReleaseGroup: hasReleaseGroup) {
             let show = parseDirectory(name: absolute.title)
@@ -867,10 +875,20 @@ extension MediaNameParser {
         return compact[2].flatMap(Int.init)
     }
 
+    private static func explicitNamedEpisode(in basename: String) -> (title: String, number: Int, subtitle: String?)? {
+        let range = NSRange(basename.startIndex..., in: basename)
+        guard let match = namedAbsoluteEpisode.firstMatch(in: basename, range: range),
+              let titleRange = Range(match.range(at: 1), in: basename),
+              let numberRange = Range(match.range(at: 2), in: basename),
+              let markerRange = Range(match.range, in: basename),
+              let number = Int(basename[numberRange]) else { return nil }
+        return (String(basename[titleRange]), number,
+                explicitLibraryEpisodeTitle(after: String(basename[markerRange.upperBound...])))
+    }
+
     private static func absoluteEpisode(in basename: String, hasReleaseGroup: Bool) -> (title: String, number: Int)? {
-        if let match = matches(namedAbsoluteEpisode, in: basename).first,
-           let title = match[1], let number = match[2].flatMap(Int.init) {
-            return (title, number)
+        if let named = explicitNamedEpisode(in: basename) {
+            return (named.title, named.number)
         }
         // Bare ending numbers are ambiguous in movie titles. Require both a
         // release-group prefix and a bracketed release tag before treating
