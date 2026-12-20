@@ -99,6 +99,46 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertNil(movie.year)
     }
 
+    func testAnimeAbsoluteNumbersDoNotInventASeason() {
+        let suffix = MediaNameParser.parse(filename: "[Subs] Example Anime - 04v2 [1080p][A1B2C3D4].mkv", folders: [])
+        XCTAssertEqual(suffix.title, "Example Anime")
+        XCTAssertEqual(suffix.episodes, [4])
+        XCTAssertNil(suffix.season)
+        XCTAssertTrue(suffix.requiresEpisodeReview)
+        let prefix = MediaNameParser.parse(filename: "[Subs] 06 - Example Anime [1080p].mkv", folders: [])
+        XCTAssertEqual(prefix.title, "Example Anime")
+        XCTAssertEqual(prefix.episodes, [6])
+        let explicit = MediaNameParser.parse(filename: "Example Anime Episode 366v2.mkv", folders: [])
+        XCTAssertEqual(explicit.episodes, [366])
+        XCTAssertTrue(explicit.requiresEpisodeReview)
+        let movie = MediaNameParser.parse(filename: "Rocky 2 [1080p].mkv", folders: [])
+        XCTAssertTrue(movie.episodes.isEmpty)
+        XCTAssertFalse(movie.requiresEpisodeReview)
+    }
+
+    func testEpisodeOnlyFilenamesUseSpecificShowFolders() {
+        let episode = MediaNameParser.parse(filename: "2x05 - The Return.mkv", folders: ["TV", "Example Show"])
+        XCTAssertEqual(episode.title, "Example Show")
+        XCTAssertEqual(episode.season, 2)
+        XCTAssertEqual(episode.episodes, [5])
+        let ambiguous = MediaNameParser.parse(filename: "2x05 - The Return.mkv", folders: ["Movies"])
+        XCTAssertTrue(ambiguous.episodes.isEmpty)
+    }
+
+    func testSeasonPacksAndEpisodeDatesWithExplicitNumbers() {
+        let pack = MediaNameParser.parse(filename: "Example Show Saison 2.1080p.mkv", folders: [])
+        XCTAssertEqual(pack.title, "Example Show")
+        XCTAssertEqual(pack.season, 2)
+        XCTAssertTrue(pack.episodes.isEmpty)
+        let dates = MediaNameParser.parse(filename: "Example Show.S02E02 - Episode name (14-01-2008).mkv", folders: [])
+        XCTAssertEqual(dates.episodes, [2])
+        XCTAssertEqual(dates.airDate?.day, 14)
+        XCTAssertEqual(dates.airDate?.month, 1)
+        XCTAssertEqual(dates.airDate?.year, 2008)
+        let list = MediaNameParser.parse(filename: "Example Show - 5x44x45x46.mkv", folders: [])
+        XCTAssertEqual(list.episodes, [44, 45, 46])
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")
