@@ -177,17 +177,29 @@ enum LibraryScanIndex {
             try Task.checkCancellation()
             let file = entry.file
             var matchID = assigned[entry.path]
-            let isVerifiedMove = matchID != nil && matchID != exact[entry.path]?.id
-            if isVerifiedMove || (matchID == nil && exact[entry.path] == nil) {
+            let old = exact[entry.path]
+            let isVerifiedMove = matchID != nil && matchID != old?.id
+            let isConfirmedReturn = old.map {
+                $0.id == matchID && $0.state != "present" && positivelyMatches($0, entry)
+            } ?? false
+            if isVerifiedMove || isConfirmedReturn || matchID == nil {
                 let absolute = entry.root.url.appendingPathComponent(file.path).standardizedFileURL.path
-                if let standalone = try Int64.fetchOne(db, sql: """
-                    SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? ORDER BY id LIMIT 1
+                if let standalone = try Row.fetchOne(db, sql: """
+                    SELECT id, fingerprint FROM media_file
+                    WHERE folder_id IS NULL AND rel_path = ? ORDER BY id LIMIT 1
                     """, arguments: [absolute]) {
+                    let id: Int64 = standalone["id"]
+                    let storedFingerprint: Data? = standalone["fingerprint"]
+                    let sameStandalone = storedFingerprint.map { $0 == file.fingerprint } ?? false
                     if let verified = matchID {
-                        try absorbPlayback(from: standalone, into: verified, in: db)
-                        try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [standalone])
-                    } else {
-                        matchID = standalone
+                        // A legacy path alone does not identify the movie
+                        // that produced standalone playback history.
+                        if sameStandalone {
+                            try absorbPlayback(from: id, into: verified, in: db)
+                            try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [id])
+                        }
+                    } else if sameStandalone || (old == nil && storedFingerprint == nil) {
+                        matchID = id
                     }
                 }
             }
@@ -241,6 +253,12 @@ enum LibraryScanIndex {
     private static func contentAgrees(_ old: Entry, _ current: Discovery) -> Bool {
         if let a = old.fingerprint, let b = current.file.fingerprint { return a == b }
         return old.size == nil || old.size == current.file.size
+    }
+
+    private static func positivelyMatches(_ old: Entry, _ current: Discovery) -> Bool {
+        if let a = old.fingerprint, let b = current.file.fingerprint { return a == b }
+        guard let a = old.identity, let b = current.identity else { return false }
+        return a == b && contentAgrees(old, current)
     }
 
     private static func sameOccupant(_ old: Entry, _ current: Discovery) -> Bool {

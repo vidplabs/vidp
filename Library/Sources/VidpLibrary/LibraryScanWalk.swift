@@ -137,6 +137,16 @@ enum LibraryScanWalk {
         return Result(root: root, reachable: true, complete: complete, files: files)
     }
 
+    /// Attach file evidence on the first standalone write. Legacy import and
+    /// subsequent checkpoints do not read the file again.
+    static func playbackFingerprint(at path: String) -> Data? {
+        let url = URL(fileURLWithPath: path)
+        guard let metadata = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              metadata.isRegularFile == true, let size = metadata.fileSize,
+              Int64(size) >= minimumBytes else { return nil }
+        return try? fingerprint(url, size: Int64(size))
+    }
+
     /// A partial-file identifier for matching moves, not a content integrity check.
     private static func fingerprint(_ url: URL, size: Int64) throws -> Data {
         let file = try FileHandle(forReadingFrom: url)

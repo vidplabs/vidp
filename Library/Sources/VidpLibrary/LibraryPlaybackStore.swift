@@ -77,8 +77,9 @@ struct LibraryPlaybackStore {
         guard path.hasPrefix("/"), id >= (track == .audio ? 1 : 0) else { return }
         let timestamp = now.timeIntervalSince1970
         let column = track == .audio ? "aid" : "sid"
+        let fingerprint = try fingerprintForNewFile(path)
         try pool.write { db in
-            let mediaID = try Self.ensureMediaFile(path: path, timestamp: timestamp, in: db)
+            let mediaID = try Self.ensureMediaFile(path: path, timestamp: timestamp, fingerprint: fingerprint, in: db)
             try db.execute(sql: """
                 INSERT INTO playback_state (media_file_id, position, \(column), updated_at, \(column)_updated_at)
                 VALUES (?, 0, ?, ?, ?)
@@ -94,8 +95,9 @@ struct LibraryPlaybackStore {
         let timestamp = now.timeIntervalSince1970
         let position = min(position, duration)
         let watched = position > 0 && (position / duration >= 0.9 || duration - position < 180)
+        let fingerprint = try fingerprintForNewFile(path)
         try pool.write { db in
-            let id = try Self.ensureMediaFile(path: path, timestamp: timestamp, in: db)
+            let id = try Self.ensureMediaFile(path: path, timestamp: timestamp, fingerprint: fingerprint, in: db)
             try db.execute(sql: """
                 INSERT INTO playback_state (media_file_id, position, duration, watched, last_played_at,
                     updated_at, position_updated_at)
@@ -178,9 +180,18 @@ struct LibraryPlaybackStore {
             """
     }
 
-    private static func ensureMediaFile(path: String, timestamp: Double, in db: Database) throws -> Int64 {
+    private func fingerprintForNewFile(_ path: String) throws -> Data? {
+        guard try pool.read({ try Self.mediaFileID(path: path, in: $0) }) == nil else { return nil }
+        // File I/O must not hold a SQLite transaction while a drive responds.
+        return LibraryScanWalk.playbackFingerprint(at: path)
+    }
+
+    private static func ensureMediaFile(
+        path: String, timestamp: Double, fingerprint: Data? = nil, in db: Database
+    ) throws -> Int64 {
         if let existing = try mediaFileID(path: path, in: db) { return existing }
-        try db.execute(sql: "INSERT INTO media_file (rel_path, added_at) VALUES (?, ?)", arguments: [path, timestamp])
+        try db.execute(sql: "INSERT INTO media_file (rel_path, added_at, fingerprint) VALUES (?, ?, ?)",
+                       arguments: [path, timestamp, fingerprint])
         return db.lastInsertedRowID
     }
 }

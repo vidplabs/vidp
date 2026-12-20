@@ -221,6 +221,58 @@ final class LibraryScannerTests: XCTestCase {
         XCTAssertEqual(saved?.subtitleTrackID, 0)
     }
 
+    func testReturningOriginalAtTheSamePathMergesNewerDirectPlayback() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(folder)
+        let original = folder.appendingPathComponent("Film.mp4")
+        let outside = root.appendingPathComponent("Outside.mp4")
+        try video(original)
+        _ = try await index.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        try history.savePosition(for: original.path, position: 42, duration: 600, now: Date(timeIntervalSince1970: 10))
+        try history.saveTrack(for: original.path, track: .subtitle, id: 3, now: Date(timeIntervalSince1970: 11))
+
+        try FileManager.default.moveItem(at: original, to: outside)
+        _ = try await index.scan()
+        XCTAssertNil(try history.position(for: original.path))
+        try FileManager.default.moveItem(at: outside, to: original)
+        try history.savePosition(for: original.path, position: 82, duration: 600, now: Date(timeIntervalSince1970: 20))
+        _ = try await index.scan()
+
+        let restored = try history.position(for: original.path)
+        XCTAssertEqual(restored?.resumePosition, 82)
+        XCTAssertEqual(restored?.subtitleTrackID, 3)
+        try await pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file"), 1)
+        }
+    }
+
+    func testReturningOriginalDoesNotAbsorbAnInterveningReplacementHistory() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(folder)
+        let original = folder.appendingPathComponent("Film.mp4")
+        let outside = root.appendingPathComponent("Outside.mp4")
+        let replacement = root.appendingPathComponent("Other.mp4")
+        try video(original)
+        _ = try await index.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        try history.savePosition(for: original.path, position: 42, duration: 600, now: Date(timeIntervalSince1970: 10))
+        try FileManager.default.moveItem(at: original, to: outside)
+        _ = try await index.scan()
+        try video(original, size: 1_200_000)
+        try history.savePosition(for: original.path, position: 82, duration: 600, now: Date(timeIntervalSince1970: 20))
+        try FileManager.default.moveItem(at: original, to: replacement)
+        try FileManager.default.moveItem(at: outside, to: original)
+        _ = try await index.scan()
+        XCTAssertEqual(try history.position(for: original.path)?.resumePosition, 42)
+    }
+
     func testOfflineDoesNotStartMissingClockAndGraceDoesNotDeletePlayback() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")
