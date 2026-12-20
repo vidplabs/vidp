@@ -42,6 +42,8 @@ enum LibraryScanIndex {
         let mtime: Double?
         let state: String
         let provisional: Bool
+        let absolutePath: String
+        let hasPlayback: Bool
 
         var identity: Identity? {
             guard let volume, let resource else { return nil }
@@ -108,7 +110,7 @@ enum LibraryScanIndex {
             input.result.files.map { Discovery(root: input.result.root, file: $0) }
         }
         let listedPaths = Set(listed.map(\.path))
-        let discoveries = listed.filter { entry in
+        let verifiedDiscoveries = listed.filter { entry in
             // An unreadable file is still present in the directory listing,
             // but it cannot replace verified identity or prove a move.
             guard let fingerprint = entry.file.fingerprint else { return false }
@@ -121,6 +123,11 @@ enum LibraryScanIndex {
                 .appendingPathComponent(path.relative).standardizedFileURL.path
             return newerByPath[absolute] != nil
         }
+        // Overlapping roots can observe one physical path more than once.
+        // If they disagree about its contents mid-walk, defer that path.
+        let snapshots = Dictionary(grouping: verifiedDiscoveries, by: \.absolutePath)
+        let uncertainPaths = Set(snapshots.filter { Set($0.value.compactMap { $0.file.fingerprint }).count > 1 }.keys)
+        let discoveries = verifiedDiscoveries.filter { !uncertainPaths.contains($0.absolutePath) }
         let previouslyObserved = Set(try String.fetchAll(db, sql: "SELECT path FROM playback_path_identity"))
         for entry in discoveries where !previouslyObserved.isEmpty && previouslyObserved.contains(entry.absolutePath) {
             if let fingerprint = entry.file.fingerprint {
@@ -131,29 +138,41 @@ enum LibraryScanIndex {
         }
         let previous = try Row.fetchAll(db, sql: """
             SELECT m.id, m.folder_id, m.rel_path, m.file_resource_id, m.fingerprint,
-                   m.size, m.mtime, m.state, m.scan_provisional, f.volume_uuid
+                   m.size, m.mtime, m.state, m.scan_provisional, f.volume_uuid, f.last_known_path,
+                   EXISTS (SELECT 1 FROM playback_state p WHERE p.media_file_id = m.id) AS has_playback
             FROM media_file m JOIN library_folder f ON f.id = m.folder_id
             WHERE f.enabled = 1
             """).map { row in
-            Entry(id: row["id"], path: Path(folder: row["folder_id"], relative: row["rel_path"]),
+            let relative: String = row["rel_path"]
+            let root: String = row["last_known_path"]
+            return Entry(id: row["id"], path: Path(folder: row["folder_id"], relative: relative),
                   volume: row["volume_uuid"], resource: row["file_resource_id"], fingerprint: row["fingerprint"],
-                  size: row["size"], mtime: row["mtime"], state: row["state"], provisional: row["scan_provisional"])
+                  size: row["size"], mtime: row["mtime"], state: row["state"], provisional: row["scan_provisional"],
+                  absolutePath: URL(fileURLWithPath: root, isDirectory: true)
+                    .appendingPathComponent(relative).standardizedFileURL.path, hasPlayback: row["has_playback"])
         }
         let exact = Dictionary(uniqueKeysWithValues: previous.map { ($0.path, $0) })
         let byPath = Dictionary(uniqueKeysWithValues: discoveries.map { ($0.path, $0) })
+        let previousByAbsolute = Dictionary(grouping: previous, by: \.absolutePath)
+        let listedAbsolutePaths = Set(listed.map(\.absolutePath))
+        let currentByAbsolute = Dictionary(grouping: discoveries, by: \.absolutePath)
         let candidates = previous.filter { old in
-            if let current = byPath[old.path] {
+            if let current = currentByAbsolute[old.absolutePath]?.first {
                 // A replacement can occupy the old name while the original
                 // file has moved elsewhere in this same scan.
                 return !sameOccupant(old, current)
             }
-            guard !listedPaths.contains(old.path), !hasNewerObservation(old.path) else { return false }
+            guard !listedAbsolutePaths.contains(old.absolutePath), !hasNewerObservation(old.path) else { return false }
             return scanned.contains(old.path.folder) || old.state == "missing" || old.state == "ignored"
         }
         let byIdentity = Dictionary(grouping: candidates.compactMap { row in row.identity.map { ($0, row) } }, by: { $0.0 })
         let byFingerprint = Dictionary(grouping: candidates.compactMap { row in row.fallback.map { ($0, row) } }, by: { $0.0 })
-        let foundIDs = Dictionary(grouping: discoveries.compactMap(\.identity), by: { $0 })
-        let foundFingerprints = Dictionary(grouping: discoveries.compactMap(\.fallback), by: { $0 })
+        let foundIDs = Dictionary(grouping: discoveries.compactMap { entry in
+            entry.identity.map { ($0, entry.absolutePath) }
+        }, by: { $0.0 }).mapValues { Set($0.map { $0.1 }) }
+        let foundFingerprints = Dictionary(grouping: discoveries.compactMap { entry in
+            entry.fallback.map { ($0, entry.absolutePath) }
+        }, by: { $0.0 }).mapValues { Set($0.map { $0.1 }) }
         // Snapshot standalone evidence before any discovery can be attached
         // to the newly re-added folder. Either file may be enumerated first.
         var detachedByPath: [String: Int64] = [:]
@@ -187,19 +206,37 @@ enum LibraryScanIndex {
                 continue
             }
 
-            var verifiedMove: Entry?
+            var sourceAliases: [Entry] = []
             if let identity = entry.identity, foundIDs[identity]?.count == 1,
-               let matches = byIdentity[identity], matches.count == 1 {
-                let match = matches[0].1
-                if contentAgrees(match, entry) { verifiedMove = match }
+               let matches = byIdentity[identity] {
+                let verified = matches.map(\.1).filter { contentAgrees($0, entry) }
+                if Set(verified.map(\.absolutePath)).count == 1 { sourceAliases = verified }
             }
-            if verifiedMove == nil, let fingerprint = entry.fallback, foundFingerprints[fingerprint]?.count == 1,
-               let matches = byFingerprint[fingerprint], matches.count == 1 {
-                verifiedMove = matches[0].1
+            if sourceAliases.isEmpty, let fingerprint = entry.fallback, foundFingerprints[fingerprint]?.count == 1,
+               let matches = byFingerprint[fingerprint] {
+                let verified = matches.map(\.1)
+                if Set(verified.map(\.absolutePath)).count == 1 { sourceAliases = verified }
+            }
+            if let first = sourceAliases.first, let digest = entry.file.fingerprint {
+                // The parent or child root may not have been part of this
+                // rescan, but a matching row for the same physical path
+                // is another reference to the same source, not another movie.
+                let siblings = previousByAbsolute[first.absolutePath, default: []].filter { $0.fingerprint == digest }
+                let knownIDs = Set(sourceAliases.map(\.id))
+                sourceAliases += siblings.filter { !knownIDs.contains($0.id) }
+            }
+            let verifiedMove = sourceAliases.min { left, right in
+                if left.hasPlayback != right.hasPlayback { return left.hasPlayback }
+                return left.id < right.id
             }
             if let move = verifiedMove, !reused.contains(move.id) {
                 assigned[entry.path] = move.id
                 reused.insert(move.id)
+                for alias in sourceAliases where alias.id != move.id && !reused.contains(alias.id) {
+                    try absorbPlayback(from: alias.id, into: move.id, in: db)
+                    try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [alias.id])
+                    reused.insert(alias.id)
+                }
                 if let occupant {
                     // A destination-only scan may have indexed this file before
                     // absence at the source could be verified. If the viewer
@@ -287,8 +324,8 @@ enum LibraryScanIndex {
                     """, arguments: [entry.root.id, file.path, file.size, file.mtime, file.resourceID,
                                       file.fingerprint, timestamp, !fullyObserved])
             }
-            report.indexed += 1
         }
+        report.indexed = currentByAbsolute.count
 
         for old in previous where scanned.contains(old.path.folder)
             && !listedPaths.contains(old.path) && !reused.contains(old.id) && old.state != "ignored"

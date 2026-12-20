@@ -667,6 +667,67 @@ final class LibraryScannerTests: XCTestCase {
         }
     }
 
+    func testRenameUnderOverlappingFoldersKeepsPlaybackHistory() async throws {
+        let (root, parent) = try fixture()
+        let child = parent.appendingPathComponent("Drama")
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(parent)
+        try await index.add(child)
+        let a = child.appendingPathComponent("A.mp4")
+        let b = child.appendingPathComponent("B.mp4")
+        try video(a)
+        _ = try await index.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        let (original, _) = try history.bindPlayback(for: a.path)
+        try history.savePosition(for: a.path, position: 42, duration: 600, binding: original)
+        try history.saveTrack(for: a.path, track: .audio, id: 3, binding: original)
+        try FileManager.default.moveItem(at: a, to: b)
+        _ = try await index.scan()
+        let (moved, state) = try history.bindPlayback(for: b.path)
+        XCTAssertEqual(moved.id, original.id)
+        XCTAssertEqual(state?.resumePosition, 42)
+        XCTAssertEqual(state?.audioTrackID, 3)
+        XCTAssertNil(try history.position(for: a.path))
+    }
+
+    func testParentOnlyRescanKeepsHistoryStoredOnAnOverlappingChildRow() async throws {
+        let (root, parent) = try fixture()
+        let child = parent.appendingPathComponent("Drama")
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(parent)
+        try await index.add(child)
+        let a = child.appendingPathComponent("A.mp4")
+        let b = child.appendingPathComponent("B.mp4")
+        try video(a)
+        let initial = try await index.scan()
+        XCTAssertEqual(initial.indexedFiles, 1)
+        let folders = try await index.folders()
+        let parentID = try XCTUnwrap(folders.first { $0.path == parent.path }?.id)
+        let childID = try XCTUnwrap(folders.first { $0.path == child.path }?.id)
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        let childMediaID = try await pool.write { db in
+            let id = try XCTUnwrap(Int64.fetchOne(db, sql: "SELECT id FROM media_file WHERE folder_id = ?",
+                                                  arguments: [childID]))
+            try db.execute(sql: """
+                INSERT INTO playback_state (media_file_id, position, duration, aid, updated_at)
+                VALUES (?, 42, 600, 3, 10)
+                """, arguments: [id])
+            return id
+        }
+        try FileManager.default.moveItem(at: a, to: b)
+        _ = try await index.scan(parentID)
+        let (moved, saved) = try history.bindPlayback(for: b.path)
+        XCTAssertEqual(moved.id, childMediaID)
+        XCTAssertEqual(saved?.resumePosition, 42)
+        XCTAssertEqual(saved?.audioTrackID, 3)
+    }
+
     func testOfflineDoesNotStartMissingClockAndGraceDoesNotDeletePlayback() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")
