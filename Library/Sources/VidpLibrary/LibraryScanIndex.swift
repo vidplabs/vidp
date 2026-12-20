@@ -372,7 +372,7 @@ enum LibraryScanIndex {
         return true
     }
 
-    private static func absorbPlayback(from provisional: Int64, into original: Int64, in db: Database) throws {
+    static func absorbPlayback(from provisional: Int64, into original: Int64, in db: Database) throws {
         try db.execute(sql: """
             UPDATE media_file SET item_id = coalesce(item_id, (SELECT item_id FROM media_file WHERE id = ?))
             WHERE id = ?

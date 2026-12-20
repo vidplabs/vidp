@@ -728,6 +728,70 @@ final class LibraryScannerTests: XCTestCase {
         XCTAssertEqual(saved?.audioTrackID, 3)
     }
 
+    func testRemovingParentKeepsHistoryAndActivePlaybackInItsChildFolder() async throws {
+        let (root, parent) = try fixture()
+        let child = parent.appendingPathComponent("Drama")
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(parent)
+        try await index.add(child)
+        let folders = try await index.folders()
+        let parentID = try XCTUnwrap(folders.first { $0.path == parent.path }?.id)
+        let childID = try XCTUnwrap(folders.first { $0.path == child.path }?.id)
+        let a = child.appendingPathComponent("A.mp4")
+        let b = child.appendingPathComponent("B.mp4")
+        try video(a)
+        _ = try await index.scan()
+
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        let (original, _) = try history.bindPlayback(for: a.path)
+        try history.savePosition(for: a.path, position: 42, duration: 600, binding: original)
+        try history.saveTrack(for: a.path, track: .audio, id: 3, binding: original)
+
+        try await index.remove(parentID)
+        try FileManager.default.moveItem(at: a, to: b)
+        _ = try await index.scan(childID)
+
+        // No new playback session at B: the original active token still has
+        // to resolve through the parent removal and subsequent child rename.
+        XCTAssertEqual(try history.position(for: b.path)?.resumePosition, 42)
+        XCTAssertEqual(try history.position(for: b.path)?.audioTrackID, 3)
+        try history.savePosition(for: a.path, position: 82, duration: 600, binding: original)
+        XCTAssertEqual(try history.position(for: b.path)?.resumePosition, 82)
+        XCTAssertNil(try history.position(for: a.path))
+        try await pool.read { db in
+            XCTAssertEqual(try Int64.fetchAll(db, sql: "SELECT folder_id FROM media_file"), [childID])
+        }
+    }
+
+    func testRemovingParentRebindsPlaybackBeforeTheFirstCheckpoint() async throws {
+        let (root, parent) = try fixture()
+        let child = parent.appendingPathComponent("Drama")
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(parent)
+        try await index.add(child)
+        let folders = try await index.folders()
+        let parentID = try XCTUnwrap(folders.first { $0.path == parent.path }?.id)
+        let a = child.appendingPathComponent("A.mp4")
+        let b = child.appendingPathComponent("B.mp4")
+        try video(a)
+        _ = try await index.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        let (active, saved) = try history.bindPlayback(for: a.path)
+        XCTAssertNil(saved)
+        try await index.remove(parentID)
+        try FileManager.default.moveItem(at: a, to: b)
+        _ = try await index.scan()
+        try history.savePosition(for: a.path, position: 82, duration: 600, binding: active)
+        XCTAssertEqual(try history.position(for: b.path)?.resumePosition, 82)
+        XCTAssertNil(try history.position(for: a.path))
+    }
+
     func testOfflineDoesNotStartMissingClockAndGraceDoesNotDeletePlayback() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")

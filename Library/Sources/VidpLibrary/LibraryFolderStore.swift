@@ -288,7 +288,8 @@ public actor LibraryFolderStore {
             guard let root = try String.fetchOne(db, sql: "SELECT last_known_path FROM library_folder WHERE id = ?",
                                                 arguments: [id]) else { return }
             let files = try Row.fetchAll(db, sql: """
-                SELECT m.id, m.rel_path, m.fingerprint, p.media_file_id AS history_id
+                SELECT m.id, m.rel_path, m.fingerprint, m.item_id, p.media_file_id AS history_id,
+                    EXISTS(SELECT 1 FROM media_playback_binding b WHERE b.media_file_id = m.id) AS has_binding
                 FROM media_file m LEFT JOIN playback_state p ON p.media_file_id = m.id WHERE m.folder_id = ?
                 """, arguments: [id])
             let shows = try Int64.fetchAll(db, sql: """
@@ -301,7 +302,9 @@ public actor LibraryFolderStore {
             for file in files {
                 let fileID: Int64 = file["id"]
                 let historyID: Int64? = file["history_id"]
-                guard historyID != nil else {
+                let itemID: Int64? = file["item_id"]
+                let hasBinding: Bool = file["has_binding"]
+                guard historyID != nil || hasBinding || itemID != nil else {
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                     continue
                 }
@@ -309,6 +312,20 @@ public actor LibraryFolderStore {
                 let absolute = URL(fileURLWithPath: root, isDirectory: true)
                     .appendingPathComponent(relative).standardizedFileURL.path
                 let fingerprint: Data? = file["fingerprint"]
+                if let fingerprint, let survivor = try Self.overlapSurvivor(
+                    at: absolute, fingerprint: fingerprint, excluding: id, in: db
+                ) {
+                    // This is still an indexed movie in another registered
+                    // folder. Keep both its playback and any live session on
+                    // the indexed row so subsequent renames can track them.
+                    try LibraryScanIndex.absorbPlayback(from: fileID, into: survivor, in: db)
+                    try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
+                    continue
+                }
+                guard historyID != nil || hasBinding else {
+                    try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
+                    continue
+                }
                 if let fingerprint, let standalone = try Int64.fetchOne(db, sql: """
                     SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? AND fingerprint = ?
                     ORDER BY playback_detached, id LIMIT 1
@@ -335,5 +352,19 @@ public actor LibraryFolderStore {
                 try LibrarySchema.rebuildSearchIndex(in: db)
             }
         }
+    }
+
+    private static func overlapSurvivor(
+        at path: String, fingerprint: Data, excluding removed: Int64, in db: Database
+    ) throws -> Int64? {
+        try Int64.fetchOne(db, sql: """
+            SELECT m.id
+            FROM library_folder f JOIN media_file m ON m.folder_id = f.id
+                AND m.rel_path = substr(?, length(rtrim(f.last_known_path, '/')) + 2)
+            WHERE f.enabled = 1 AND f.id != ?
+                AND substr(?, 1, length(rtrim(f.last_known_path, '/')) + 1) = rtrim(f.last_known_path, '/') || '/'
+                AND m.fingerprint = ?
+            ORDER BY m.state != 'present', m.id LIMIT 1
+            """, arguments: [path, removed, path, fingerprint])
     }
 }
