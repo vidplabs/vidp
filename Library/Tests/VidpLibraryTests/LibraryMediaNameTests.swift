@@ -60,6 +60,33 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertTrue(titleOnly.episodes.isEmpty)
     }
 
+    func testEpisodeMarkerDateAndFolderPrecedence() {
+        let season = ["Example Show", "Season 01"]
+        let date = DateComponents(year: 2024, month: 5, day: 1)
+        let cases: [(file: String, folders: [String], season: Int?, episodes: [Int],
+                     subtitle: String?, date: DateComponents?)] = [
+            ("E03 - 2024-05-01.mkv", season, 1, [3], nil, date),
+            ("Ep03 - 2024-05-01.mkv", season, 1, [3], nil, date),
+            ("Episode 03 - 2024-05-01.mkv", season, 1, [3], nil, date),
+            ("03 - 2024-05-01.mkv", season, 1, [3], nil, date),
+            ("E03 - The Return - 2024-05-01.mkv", season, 1, [3], "The Return", date),
+            ("Example Show - E03 - The Return.mkv", season, 1, [3], "The Return", nil),
+            ("Example Show - Ep03 - The Return - 2024-05-01.mkv", season, 1, [3], "The Return", date),
+            ("Example Show - The Return.mkv", season, 1, [], "The Return", nil),
+            ("Example Show.S02E03 - 2024-05-01.mkv", season, 2, [3], nil, date),
+            ("Example Show - 2024-05-01.mkv", season, nil, [], nil, date),
+            ("Example Show - 2024-05-01.mkv", [], nil, [], nil, date)
+        ]
+        for entry in cases {
+            let result = MediaNameParser.parse(filename: entry.file, folders: entry.folders)
+            XCTAssertEqual(result.title, "Example Show", entry.file)
+            XCTAssertEqual(result.season, entry.season, entry.file)
+            XCTAssertEqual(result.episodes, entry.episodes, entry.file)
+            XCTAssertEqual(result.episodeTitle, entry.subtitle, entry.file)
+            XCTAssertEqual(result.airDate, entry.date, entry.file)
+        }
+    }
+
     func testOpaqueFileRecoversSequencesFromReleaseFolder() {
         for (release, expected) in [
             ("Example.Show.S01E01-E03.1080p", [1, 2, 3]),
