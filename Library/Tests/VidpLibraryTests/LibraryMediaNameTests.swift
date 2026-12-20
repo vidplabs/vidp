@@ -498,6 +498,28 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(different.episodes, [3])
     }
 
+    func testEpisodeNumbersWithParenthesesAndCompleteSeriesFolders() {
+        let numbered = MediaNameParser.parse(filename: "(8) The Return.mp4", folders: ["Example Show", "Season 3"])
+        XCTAssertEqual(numbered.title, "Example Show")
+        XCTAssertEqual(numbered.season, 3)
+        XCTAssertEqual(numbered.episodes, [8])
+
+        let plain = MediaNameParser.parse(filename: "(8) A Movie.mp4", folders: ["Movies"])
+        XCTAssertEqual(plain.title, "(8) A Movie")
+        XCTAssertTrue(plain.episodes.isEmpty)
+
+        let grouped = MediaNameParser.parse(filename: "S01E01 - The Return.mp4",
+                                             folders: ["Example Show (The Complete Series) [1962 - 1968]", "Season 1"])
+        XCTAssertEqual(grouped.title, "Example Show")
+        XCTAssertEqual(grouped.year, 1962)
+        XCTAssertEqual(grouped.season, 1)
+        XCTAssertEqual(grouped.episodes, [1])
+
+        let actualTitle = MediaNameParser.parse(filename: "S01E01 - The Return.mp4",
+                                                 folders: ["Example Show (The Complete Series)", "Season 1"])
+        XCTAssertEqual(actualTitle.title, "Example Show (The Complete Series)")
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")

@@ -99,9 +99,12 @@ extension MediaNameParser {
     private static let showFolderLanguage = libraryRegex(
         #"(?i)[. _]+\((?:catalan|english|french|spanish|italian|german|hindi|bengali|japanese|korean)\)$"#
     )
-    private static let folderEpisodePattern = libraryRegex(#"(?i)^(?:episode[ ._-]*|ep[ ._-]*|e)?([0-9]{1,3})(?:$|[. _-])"#)
+    private static let folderEpisodePattern = libraryRegex(#"(?i)^(?:episode[ ._-]*|ep[ ._-]*|e)?(?:\(([0-9]{1,3})\)|([0-9]{1,3}))(?:$|[. _-])"#)
     private static let verboseSeasonEpisode = libraryRegex(
         #"(?i)(?<![\p{L}\p{N}])(?:\([. _-]*)?(?:season|saison|stagione|temporada|staffel|s)[. _-]*([0-9]{1,2})(?![0-9A-Za-z])[. _-]*(?:\(((?:19|20)[0-9]{2})\)[. _-]*)?(?:(?:[0-9]{3,4}p)[. _-]+)?(?:\([. _-]*)?(?:episode|episodio|épisode|folge|ep)[. _-]*([0-9]{1,3})(?![0-9A-Za-z])\)?"#
+    )
+    private static let completeSeriesFolderTag = libraryRegex(
+        #"(?i)[. _-]+\((?:the[. _-]+)?complete[. _-]+series\)(?=[. _-]+\[(?:19|20)[0-9]{2}[. _-]+(?:19|20)[0-9]{2}\][. _-]*$)"#
     )
     private static let paddedSeasonEpisode = libraryRegex(
         #"(?i)(?<![\p{L}\p{N}])s(?=[0-9]{3,}e)0+([0-9]{1,2})e([0-9]{1,3})(?![0-9A-Za-z])"#
@@ -244,9 +247,11 @@ extension MediaNameParser {
             if name.caseInsensitiveCompare("Specials") == .orderedSame { return 0 }
             return matches(seasonDirectoryPattern, in: name).first?[1].flatMap(Int.init)
         }
-        let contextualEpisode = seasonFolder.flatMap { _ in matches(folderEpisodePattern, in: basename).first?[1].flatMap(Int.init) }
+        let contextualEpisode = seasonFolder.flatMap { _ in
+            matches(folderEpisodePattern, in: basename).first.flatMap { ($0[1] ?? $0[2]).flatMap(Int.init) }
+        }
         let meaningfulShowFolder = localizedSeasonFolder?.title ?? seasonName?[1] ?? (seasonFolder != nil && folders.count >= 2
-            ? folders.dropLast().last.map(removeIdentifiers) : nil)
+            ? folders.dropLast().last.map { replacing(completeSeriesFolderTag, in: removeIdentifiers($0)) } : nil)
         let compactNumber = seasonFolder.flatMap { number in
             meaningfulShowFolder.flatMap { compactEpisode(in: basename, show: $0, season: number) }
         }
