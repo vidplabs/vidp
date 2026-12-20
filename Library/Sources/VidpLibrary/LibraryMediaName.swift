@@ -457,27 +457,17 @@ extension MediaNameParser {
         var folderAirDate: DateComponents?
         if !personalRecording, episodes.isEmpty, season == nil, date == nil,
            let nearby, looksLikeOpaqueEpisodeFile(basename, releaseFolder: nearby) {
-            let release = parseDirectory(name: nearby)
-            let preparedRelease = prepareLibraryFilename(nearby + ".mkv", folder: nil, trailerFolder: false)
-            let releaseBasename = (preparedRelease.filename as NSString).deletingPathExtension
-            if let sequence = episodeSequence(in: releaseBasename), !sequence.show.title.isEmpty {
-                title = sequence.show.title
-                year = sequence.show.year
-                season = sequence.season
-                episodes = sequence.episodes
-                episodeTitle = sequence.subtitle
-                folderAirDate = episodeDate(releaseBasename)?.components
-            } else if let number = release.episode, !release.title.isEmpty {
+            // Parse an isolated label using the same episode rules as a
+            // filename. An empty context cannot enter folder recovery again.
+            let release = parse(filename: nearby + ".mkv", folders: [])
+            if !release.isExtra, !release.title.isEmpty,
+               !release.episodes.isEmpty || release.airDate != nil {
                 title = release.title
                 year = release.year
                 season = release.season
-                episodes = [number]
+                episodes = release.episodes
                 episodeTitle = release.episodeTitle
-            } else if let dated = episodeDate(nearby) {
-                let show = parseDirectory(name: dated.title)
-                title = show.title
-                year = show.year
-                folderAirDate = dated.components
+                folderAirDate = release.airDate
             }
         }
         // In regional archive names this explicit Bengali phrase describes
@@ -625,11 +615,13 @@ extension MediaNameParser {
                   let year = fields[3].flatMap(Int.init), day > 12 else { return nil }
             return validDate(year: year, month: month, day: day)
         }.first : nil
-        if let date, let subtitle = episodeTitle, episodeDate("Episode " + subtitle)?.components == date.components {
+        let airDate = date?.components ?? folderAirDate ?? supplementalDate
+        if let airDate, let subtitle = episodeTitle,
+           episodeDate("Episode " + subtitle)?.components == airDate {
             episodeTitle = nil
         }
         return LibraryMediaName(title: title, year: year, season: season, episodes: episodes,
-                                airDate: date?.components ?? folderAirDate ?? supplementalDate,
+                                airDate: airDate,
                                 episodeTitle: episodeTitle, tmdbID: tmdbID, imdbID: imdbID,
                                 edition: edition, languages: languages, dualAudio: dualAudio, isExtra: isExtra,
                                 discNumber: disc?.number, discCount: disc?.total, alternativeTitles: alternativeTitles)
@@ -756,7 +748,10 @@ extension MediaNameParser {
             for value in rest.lowercased().split(separator: "x").compactMap({ Int($0) }) where !episodes.contains(value) {
                 episodes.append(value)
             }
-            return (parseDirectory(name: title), season, episodes, nil)
+            let subtitle = xEpisodeListPattern.firstMatch(in: basename, range: range).flatMap {
+                explicitLibraryEpisodeTitle(after: (basename as NSString).substring(from: NSMaxRange($0.range)))
+            }
+            return (parseDirectory(name: title), season, episodes, subtitle)
         }
         return nil
     }

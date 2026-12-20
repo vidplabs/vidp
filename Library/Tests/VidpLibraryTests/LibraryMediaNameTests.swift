@@ -133,6 +133,31 @@ final class LibraryMediaNameTests: XCTestCase {
         }
     }
 
+    func testOpaqueFilePreservesAllDatedReleaseFolderEpisodeFields() {
+        let date = DateComponents(year: 2024, month: 5, day: 1)
+        for (marker, season, episodes) in [
+            ("S01E03", 1 as Int?, [3]), ("S01E03-E05", 1, [3, 4, 5]),
+            ("1x03x05", 1, [3, 5]), ("E03", nil, [3])
+        ] {
+            for subtitle in [nil, "The Return" as String?] {
+                var release = "Example Show - " + marker
+                if let subtitle { release += " - " + subtitle }
+                release += " - 2024-05-01"
+                let parsed = MediaNameParser.parse(filename: "d34db33fd34db33fd34db33f.mkv", folders: [release])
+                XCTAssertEqual(parsed.title, "Example Show", release)
+                XCTAssertEqual(parsed.season, season, release)
+                XCTAssertEqual(parsed.episodes, episodes, release)
+                XCTAssertEqual(parsed.airDate, date, release)
+                XCTAssertEqual(parsed.episodeTitle, subtitle, release)
+            }
+        }
+        let direct = MediaNameParser.parse(filename: "Other Show.S02E04.mkv",
+            folders: ["Example Show S01E03 - 2024-05-01"])
+        XCTAssertEqual(direct.title, "Other Show")
+        XCTAssertEqual(direct.episodes, [4])
+        XCTAssertNil(direct.airDate)
+    }
+
     func testOpaqueFileRecoversSequencesFromReleaseFolder() {
         for (release, expected) in [
             ("Example.Show.S01E01-E03.1080p", [1, 2, 3]),
