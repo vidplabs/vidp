@@ -31,6 +31,8 @@ jobs:
 
       # The parser's standalone checks do not need libmpv installed.
       - run: ./scripts/test-parser.sh
+      - name: Require observed filename coverage and 95% accuracy
+        run: ./scripts/benchmark-observed-parser.sh --gate
 
       # The release workflow runs build.sh; catch syntax errors before a tag.
       - name: Check build script syntax

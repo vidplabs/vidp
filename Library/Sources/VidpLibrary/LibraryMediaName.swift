@@ -153,6 +153,9 @@ extension MediaNameParser {
         #"(?:第([0-9一二两兩三四五六七八九十百零〇]+)[季期]|シーズン[. _]*([0-9]{1,3})|([0-9]{1,3})期)"#
     )
     private static let cjkEpisode = libraryRegex(#"第([0-9一二两兩三四五六七八九十百零〇]+)[話话集]"#)
+    private static let ambiguousShortShowYear = libraryRegex(
+        #"(?i)^([\p{L}\p{M}]+[ \t]+((?:19|20)[0-9]{2}))[ \t]+s[0-9]{1,2}e[0-9]{1,3}(?![0-9A-Za-z])"#
+    )
     private static let calendarSeasonEpisode = libraryRegex(
         #"(?i)^(.+?)[. _-]+s((?:19|20)[0-9]{2})e([0-9]{1,3})(?![0-9A-Za-z])"#
     )
@@ -196,35 +199,9 @@ extension MediaNameParser {
         let trailerFolder = folders.last.map(removeIdentifiers).map {
             $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "trailers"
         } ?? false
-        let unmarkedFilename = removeIdentifiers(filename)
-        let originalFilename = trailerFolder || !matches(confirmedEpisodeOrdinal, in: unmarkedFilename).isEmpty
-            ? replacing(singleDigitOrdinal, in: unmarkedFilename) : unmarkedFilename
-        let withGroupVerified = removeConfirmedReleasePrefix(originalFilename, folder: folders.last)
-        let withoutWebsite = replacing(websitePrefix, in: withGroupVerified)
-        let withoutCodecPair = replacing(leadingCodecPair, in: withoutWebsite)
-        let releaseFilename = matches(technicalBoundary, in: withoutCodecPair).isEmpty ? withoutWebsite : withoutCodecPair
-        let cleanedFilename = replacing(leadingReleaseGroup, in: releaseFilename)
-        let hasReleaseGroup = releaseFilename != cleanedFilename
-        let verbose = verboseSeasonEpisode.stringByReplacingMatches(
-            in: cleanedFilename, range: NSRange(cleanedFilename.startIndex..., in: cleanedFilename),
-            withTemplate: "$2 S$1E$3 "
-        )
-        let normalized = paddedSeasonEpisode.stringByReplacingMatches(
-            in: verbose, range: NSRange(verbose.startIndex..., in: verbose), withTemplate: "S$1E$2"
-        )
-        let spaced = spacedEpisodePattern.stringByReplacingMatches(
-            in: normalized, range: NSRange(normalized.startIndex..., in: normalized),
-            withTemplate: "S$1E$2"
-        )
-        let bracketed = bracketedEpisodePattern.stringByReplacingMatches(
-            in: spaced, range: NSRange(spaced.startIndex..., in: spaced), withTemplate: "$1"
-        )
-        let joined = joinedSeasonEpisode.stringByReplacingMatches(
-            in: bracketed, range: NSRange(bracketed.startIndex..., in: bracketed), withTemplate: "$1E$2E$3"
-        )
-        let numberedFilename = styledXEpisode.stringByReplacingMatches(
-            in: joined, range: NSRange(joined.startIndex..., in: joined), withTemplate: "S$1E$2"
-        )
+        let prepared = prepareLibraryFilename(filename, folder: folders.last, trailerFolder: trailerFolder)
+        let numberedFilename = prepared.filename
+        let hasReleaseGroup = prepared.hasReleaseGroup
         let rawBasename = (numberedFilename as NSString).deletingPathExtension
         let disc = explicitDisc(in: rawBasename)
         let untaggedFilename = disc.map { marker in
@@ -427,6 +404,22 @@ extension MediaNameParser {
                 year = releaseYear
             }
         }
+        // A bare four-digit suffix may be part of a short show title
+        // (for example Space: 1999). Keep the readable title unless an
+        // independently labeled folder or a release separator supplies a year.
+        if !personalRecording, season != nil, !episodes.isEmpty,
+           let numeric = matches(ambiguousShortShowYear, in: basename).first,
+           let fullTitle = numeric[1], let candidateYear = numeric[2].flatMap(Int.init),
+           year == candidateYear {
+            let context = (meaningfulShowFolder ?? nearby).map(parseDirectory)
+            let contextConfirmsYear = context.map {
+                $0.year == candidateYear && normalizedName($0.title) == normalizedName(title)
+            } ?? false
+            if !contextConfirmsYear {
+                title = fullTitle
+                year = nil
+            }
+        }
         if season != nil {
             title = replacing(parenthesizedRegion, in: title)
             if let match = matches(invertedTitleArticle, in: title).first,
@@ -623,6 +616,32 @@ extension MediaNameParser {
                                 episodeTitle: episodeTitle, tmdbID: tmdbID, imdbID: imdbID,
                                 edition: edition, languages: languages, dualAudio: dualAudio, isExtra: isExtra,
                                 discNumber: disc?.number, discCount: disc?.total, alternativeTitles: alternativeTitles)
+    }
+
+    private static let episodeNormalizations: [(NSRegularExpression, String)] = [
+        (verboseSeasonEpisode, "$2 S$1E$3 "),
+        (paddedSeasonEpisode, "S$1E$2"),
+        (spacedEpisodePattern, "S$1E$2"),
+        (bracketedEpisodePattern, "$1"),
+        (joinedSeasonEpisode, "$1E$2E$3"),
+        (styledXEpisode, "S$1E$2")
+    ]
+
+    private static func prepareLibraryFilename(_ filename: String, folder: String?, trailerFolder: Bool) ->
+        (filename: String, hasReleaseGroup: Bool) {
+        let unmarked = removeIdentifiers(filename)
+        let withoutOrdinal = trailerFolder || !matches(confirmedEpisodeOrdinal, in: unmarked).isEmpty
+            ? replacing(singleDigitOrdinal, in: unmarked) : unmarked
+        let withGroupVerified = removeConfirmedReleasePrefix(withoutOrdinal, folder: folder)
+        let withoutWebsite = replacing(websitePrefix, in: withGroupVerified)
+        let withoutCodecPair = replacing(leadingCodecPair, in: withoutWebsite)
+        let release = matches(technicalBoundary, in: withoutCodecPair).isEmpty ? withoutWebsite : withoutCodecPair
+        let cleaned = replacing(leadingReleaseGroup, in: release)
+        let normalized = episodeNormalizations.reduce(cleaned) { value, entry in
+            entry.0.stringByReplacingMatches(in: value, range: NSRange(value.startIndex..., in: value),
+                                             withTemplate: entry.1)
+        }
+        return (normalized, release != cleaned)
     }
 
     private static func corroboratedCompactEpisode(in basename: String, folder: String) ->

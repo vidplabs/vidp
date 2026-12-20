@@ -548,6 +548,22 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(tagged.languages, ["Hindi"])
     }
 
+    func testBareYearShapedShortSeriesTitleStaysIntactWithoutCorroboration() {
+        let numbered = MediaNameParser.parse(filename: "Example 1999 S01E01 Breakaway.mp4", folders: [])
+        XCTAssertEqual(numbered.title, "Example 1999")
+        XCTAssertNil(numbered.year)
+        XCTAssertEqual(numbered.episodes, [1])
+
+        let bracketed = MediaNameParser.parse(filename: "Example (1999) S01E01 Breakaway.mp4", folders: [])
+        XCTAssertEqual(bracketed.title, "Example")
+        XCTAssertEqual(bracketed.year, 1999)
+
+        let corroborated = MediaNameParser.parse(filename: "Example 1999 S01E01 Breakaway.mp4",
+                                                  folders: ["Example (1999)", "Season 1"])
+        XCTAssertEqual(corroborated.title, "Example")
+        XCTAssertEqual(corroborated.year, 1999)
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")

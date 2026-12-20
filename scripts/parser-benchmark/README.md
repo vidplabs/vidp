@@ -23,8 +23,7 @@ Current results: sample **189/206 (91.75%)**; full **390/466 (83.69%)**.
 The expanded scope includes conventions beyond the initial parser and is not
 directly comparable to the sample. The fixture authors include constructed
 regressions as well as real release names: scope and regional coverage still
-need review. The opt-in gate correctly fails; it is not yet wired into required
-CI and LIB-105 is not ready.
+need review. The opt-in upstream gate is a stress check, not the real-filename CI gate.
 
 ## Separate public archive checks
 
@@ -43,8 +42,9 @@ the source metadata and the media rights notices.
 ## Real-filename corpus and separate CI gate
 
 `scripts/benchmark-observed-parser.sh` runs the checked-in, source-linked
-manifest offline. The six archive cases above are the original seed; the
-subsequent batches are still a preliminary sample, not a representative score. For these labeled records, missing fields are
+manifest offline. The corpus has grown from the original six files to
+**325 observed filenames**, with **310/325 passing (95.38%)**. It tests
+filename-based labels, not identification from video contents. For these labeled records, missing fields are
 assertions that the parser should not invent a value. In particular, an
 absolute episode without an identified season must not become season 1.
 
@@ -69,9 +69,9 @@ generate filenames from catalog titles, count multiple encodes of the same
 item, collect private files, or download any video.
 
 `scripts/benchmark-observed-parser.sh --gate` fails until the coverage
-minimums are met and at least 95% of cases pass. Adopt it in CI when the
-independently collected manifest reaches those coverage minimums. Keep the
-original 466-case stress benchmark unchanged and report it separately.
+minimums are met and at least 95% of cases pass. It runs on both macOS CI
+runners as part of the required checks. The original 466-case stress
+benchmark remains unchanged and is reported separately.
 
 ### First archive metadata batch
 
