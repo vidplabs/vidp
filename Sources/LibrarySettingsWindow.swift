@@ -27,6 +27,27 @@ final class LibrarySettingsWindow: NSWindowController {
     }
 }
 
+/// Serialize accepted edits, including callbacks that arrive after a native
+/// picker or confirmation was already presented.
+@MainActor
+final class LibrarySettingsEdits: ObservableObject {
+    @Published private(set) var isBusy = false
+    private var pending: [@MainActor () async -> Void] = []
+
+    func enqueue(_ operation: @escaping @MainActor () async -> Void) {
+        pending.append(operation)
+        guard !isBusy else { return }
+        isBusy = true
+        Task {
+            while !pending.isEmpty {
+                let next = pending.removeFirst()
+                await next()
+            }
+            isBusy = false
+        }
+    }
+}
+
 private struct LibrarySettingsView: View {
     @State private var store = LibraryFolderStore()
     @State private var folders: [LibraryFolderStore.Folder] = []
@@ -39,7 +60,8 @@ private struct LibrarySettingsView: View {
     @State private var showsError = false
     @State private var pendingRemoval: LibraryFolderStore.Folder?
     @State private var dropTarget = false
-    @State private var busy = false
+    @StateObject private var edits = LibrarySettingsEdits()
+    private var busy: Bool { edits.isBusy }
 
     var body: some View {
         ScrollView {
@@ -72,22 +94,27 @@ private struct LibrarySettingsView: View {
                                         Text(hint.title).tag(hint)
                                     }
                                 }
+                                .disabled(busy)
                                 .labelsHidden()
                                 .accessibilityLabel("Content type for \(folder.name)")
                                 .fixedSize()
                                 Button { pendingRemoval = folder } label: {
                                     Image(systemName: "minus.circle")
                                 }
+                                .disabled(busy)
                                 .accessibilityLabel("Remove \(folder.name)")
                                 .help("Remove \(folder.name)")
                             }
                         }
                         Divider()
                         HStack {
-                            Button("Add Folder…") { chooseFolders() }
+                            Button("Add Folder…") { chooseFolders() }.disabled(busy)
                             Text("or drop folders here").foregroundStyle(.secondary)
                             Spacer()
-                            if busy { ProgressView().controlSize(.small) }
+                            if busy {
+                                ProgressView().controlSize(.small)
+                                    .accessibilityLabel("Updating Library folders")
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -112,6 +139,7 @@ private struct LibrarySettingsView: View {
                                     Label(url.lastPathComponent, systemImage: "folder")
                                     Spacer()
                                     Button("Add") { add([url]) }
+                                        .disabled(busy)
                                         .accessibilityLabel("Add \(url.lastPathComponent)")
                                 }
                             }
@@ -161,7 +189,7 @@ private struct LibrarySettingsView: View {
     }
 
     @MainActor private func chooseFolders() {
-        guard let window = NSApp.keyWindow else { return }
+        guard !busy, let window = NSApp.keyWindow else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -187,10 +215,7 @@ private struct LibrarySettingsView: View {
     }
 
     @MainActor private func update(_ operation: @escaping @MainActor () async throws -> Void) {
-        guard !busy else { return }
-        busy = true
-        Task {
-            defer { busy = false }
+        edits.enqueue {
             do { try await operation() }
             catch { report(error) }
             await refresh()
