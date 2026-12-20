@@ -110,6 +110,23 @@ when the filename does not include it. Skip short clips, contradictory
 dates, and metadata insufficient to identify a complete film; only the
 Bengali, German, and Russian lists yielded accepted entries in this batch.
 
+### TV episode metadata batch
+
+The Archive search sampled classic and newer TV series and inspected
+original per-episode video filenames, not DVD images, fan edits, previews,
+or alternate encodes. Show identities were matched to their premiere
+years and labels linked to TVmaze’s air-order episode records
+([API and attribution](https://www.tvmaze.com/api#licensing)); broadcaster
+listings provided additional checks where available. For each show’s first
+usable season, sample at most five distinct episodes evenly through the
+eligible, ordered list, before testing. A filename with both a number
+and title must agree with both catalog labels. A filename containing only
+a season and episode code is usable when the archive names the show and
+season and the catalog confirms it. Records with opaque names, mismatched
+episode titles, promos, or no original episode video were excluded.
+Parenthesized Doctor Who episode numbers use a declared show/season folder
+context; the archive paths of other records are unmodified.
+
 ## Known differences between upstream labels and Vidp policy
 
 Do not remove these rows from the broad benchmark or count them as passes:

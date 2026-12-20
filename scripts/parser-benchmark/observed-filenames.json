@@ -795,5 +795,435 @@
     "source_url": "https://commons.wikimedia.org/wiki/File:%D0%92%D0%BE%D0%B7%D0%B2%D1%80%D0%B0%D1%89%D0%B5%D0%BD%D0%B8%D0%B5_%D0%92%D0%B0%D1%81%D0%B8%D0%BB%D0%B8%D1%8F_%D0%91%D0%BE%D1%80%D1%82%D0%BD%D0%B8%D0%BA%D0%BE%D0%B2%D0%B0_(1953).webm",
     "kind": "movie",
     "catalog_language_bucket": "Russian"
+  },
+  {
+    "path": "The Twilight Zone (1959) - S01e01 - Where Is Everybody (1080P Bluray X265 Ime).mp4",
+    "title": "The Twilight Zone",
+    "episodes": [
+      1
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-twilight-zone-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/69445/the-twilight-zone-1x01-where-is-everybody",
+    "kind": "episode",
+    "year": 1959
+  },
+  {
+    "path": "The Twilight Zone (1959) - S01e10 - Judgment Night (1080P Bluray X265 Ime).mp4",
+    "title": "The Twilight Zone",
+    "episodes": [
+      10
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-twilight-zone-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/69459/the-twilight-zone-1x10-judgment-night",
+    "kind": "episode",
+    "year": 1959
+  },
+  {
+    "path": "The Twilight Zone (1959) - S01e19 - The Purple Testament (1080P Bluray X265 Ime).mp4",
+    "title": "The Twilight Zone",
+    "episodes": [
+      19
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-twilight-zone-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/69478/the-twilight-zone-1x19-the-purple-testament",
+    "kind": "episode",
+    "year": 1959
+  },
+  {
+    "path": "The Twilight Zone (1959) - S01e27 - The Big Tall Wish (1080P Bluray X265 Ime).mp4",
+    "title": "The Twilight Zone",
+    "episodes": [
+      27
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-twilight-zone-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/69494/the-twilight-zone-1x27-the-big-tall-wish",
+    "kind": "episode",
+    "year": 1959
+  },
+  {
+    "path": "The Twilight Zone (1959) - S01e36 - A World Of His Own (1080P Bluray X265 Ime).mp4",
+    "title": "The Twilight Zone",
+    "episodes": [
+      36
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-twilight-zone-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/69512/the-twilight-zone-1x36-a-world-of-his-own",
+    "kind": "episode",
+    "year": 1959
+  },
+  {
+    "path": "The Beverly Hillbillies - 3x01 - Jed Becomes A Movie Mogul.mp4",
+    "title": "The Beverly Hillbillies",
+    "episodes": [
+      1
+    ],
+    "season": 3,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/12-the-life-and-times-of-troy",
+    "label_source_url": "https://www.tvmaze.com/episodes/174225/the-beverly-hillbillies-3x01-jed-becomes-a-movie-mogul",
+    "kind": "episode"
+  },
+  {
+    "path": "The Beverly Hillbillies - 3x10 - The Ballet.mp4",
+    "title": "The Beverly Hillbillies",
+    "episodes": [
+      10
+    ],
+    "season": 3,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/12-the-life-and-times-of-troy",
+    "label_source_url": "https://www.tvmaze.com/episodes/174234/the-beverly-hillbillies-3x10-the-ballet",
+    "kind": "episode"
+  },
+  {
+    "path": "The Beverly Hillbillies - 3x18 - Clampett A-Go-Go.mp4",
+    "title": "The Beverly Hillbillies",
+    "episodes": [
+      18
+    ],
+    "season": 3,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/12-the-life-and-times-of-troy",
+    "label_source_url": "https://www.tvmaze.com/episodes/174242/the-beverly-hillbillies-3x18-clampett-a-go-go",
+    "kind": "episode"
+  },
+  {
+    "path": "The Beverly Hillbillies - 3x26 - Jed And The Countess.mp4",
+    "title": "The Beverly Hillbillies",
+    "episodes": [
+      26
+    ],
+    "season": 3,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/12-the-life-and-times-of-troy",
+    "label_source_url": "https://www.tvmaze.com/episodes/174250/the-beverly-hillbillies-3x26-jed-and-the-countess",
+    "kind": "episode"
+  },
+  {
+    "path": "The Beverly Hillbillies - 3x34 - The Art Center.mp4",
+    "title": "The Beverly Hillbillies",
+    "episodes": [
+      34
+    ],
+    "season": 3,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/12-the-life-and-times-of-troy",
+    "label_source_url": "https://www.tvmaze.com/episodes/174258/the-beverly-hillbillies-3x34-the-art-center",
+    "kind": "episode"
+  },
+  {
+    "path": "The Dick Van Dyke Show - S01E01.mp4",
+    "title": "The Dick Van Dyke Show",
+    "episodes": [
+      1
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-dick-van-dyke-show-s-01",
+    "label_source_url": "https://www.tvmaze.com/episodes/222851/the-dick-van-dyke-show-1x01-the-sick-boy-and-the-sitter",
+    "kind": "episode"
+  },
+  {
+    "path": "The Dick Van Dyke Show - S01E08.mp4",
+    "title": "The Dick Van Dyke Show",
+    "episodes": [
+      8
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-dick-van-dyke-show-s-01",
+    "label_source_url": "https://www.tvmaze.com/episodes/222858/the-dick-van-dyke-show-1x08-to-tell-or-not-to-tell",
+    "kind": "episode"
+  },
+  {
+    "path": "The Dick Van Dyke Show - S01E15.mp4",
+    "title": "The Dick Van Dyke Show",
+    "episodes": [
+      15
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-dick-van-dyke-show-s-01",
+    "label_source_url": "https://www.tvmaze.com/episodes/222865/the-dick-van-dyke-show-1x15-where-did-i-come-from",
+    "kind": "episode"
+  },
+  {
+    "path": "The Dick Van Dyke Show - S01E23.mp4",
+    "title": "The Dick Van Dyke Show",
+    "episodes": [
+      23
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-dick-van-dyke-show-s-01",
+    "label_source_url": "https://www.tvmaze.com/episodes/222873/the-dick-van-dyke-show-1x23-the-twizzle",
+    "kind": "episode"
+  },
+  {
+    "path": "The Dick Van Dyke Show - S01E30.mp4",
+    "title": "The Dick Van Dyke Show",
+    "episodes": [
+      30
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-dick-van-dyke-show-s-01",
+    "label_source_url": "https://www.tvmaze.com/episodes/222880/the-dick-van-dyke-show-1x30-the-return-of-happy-spangler",
+    "kind": "episode"
+  },
+  {
+    "path": "The Adventures of Ozzie and Harriet - S01E01 The Rivals.mp4",
+    "title": "The Adventures of Ozzie and Harriet",
+    "episodes": [
+      1
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-adventures-of-ozzie-and-harriet-season-one",
+    "label_source_url": "https://www.tvmaze.com/episodes/1148326/the-adventures-of-ozzie-and-harriet-1x01-the-rivals",
+    "kind": "episode"
+  },
+  {
+    "path": "The Adventures of Ozzie and Harriet - S01E08 - Ricky Goes To A Dance.mp4",
+    "title": "The Adventures of Ozzie and Harriet",
+    "episodes": [
+      8
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-adventures-of-ozzie-and-harriet-season-one",
+    "label_source_url": "https://www.tvmaze.com/episodes/1148333/the-adventures-of-ozzie-and-harriet-1x08-ricky-goes-to-a-dance",
+    "kind": "episode"
+  },
+  {
+    "path": "The Adventures of Ozzie and Harriet - S01E23 - The Speech.mp4",
+    "title": "The Adventures of Ozzie and Harriet",
+    "episodes": [
+      23
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-adventures-of-ozzie-and-harriet-season-one",
+    "label_source_url": "https://www.tvmaze.com/episodes/1148348/the-adventures-of-ozzie-and-harriet-1x23-the-speech",
+    "kind": "episode"
+  },
+  {
+    "path": "The Adventures of Ozzie and Harriet - S01E32 - The Traders.mp4",
+    "title": "The Adventures of Ozzie and Harriet",
+    "episodes": [
+      32
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-adventures-of-ozzie-and-harriet-season-one",
+    "label_source_url": "https://www.tvmaze.com/episodes/1148358/the-adventures-of-ozzie-and-harriet-1x32-the-traders",
+    "kind": "episode"
+  },
+  {
+    "path": "The Adventures of Ozzie and Harriet - S01E39 - Oscillating Ozzie.mp4",
+    "title": "The Adventures of Ozzie and Harriet",
+    "episodes": [
+      39
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-adventures-of-ozzie-and-harriet-season-one",
+    "label_source_url": "https://www.tvmaze.com/episodes/1148365/the-adventures-of-ozzie-and-harriet-1x39-oscillating-ozzie",
+    "kind": "episode"
+  },
+  {
+    "path": "The Lucy Show (The Complete Series) [1962 - 1968]/Season 1/S01E01 - Lucy Waits Up for Chris.mp4",
+    "title": "The Lucy Show",
+    "episodes": [
+      1
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-lucy-show-the-complete-series-1962-1968-DVD",
+    "label_source_url": "https://www.tvmaze.com/episodes/657310/the-lucy-show-1x01-lucy-waits-up-for-chris",
+    "kind": "episode",
+    "year": 1962
+  },
+  {
+    "path": "The Lucy Show (The Complete Series) [1962 - 1968]/Season 1/S01E08 - Lucy the Music Lover.mp4",
+    "title": "The Lucy Show",
+    "episodes": [
+      8
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-lucy-show-the-complete-series-1962-1968-DVD",
+    "label_source_url": "https://www.tvmaze.com/episodes/657317/the-lucy-show-1x08-lucy-the-music-lover",
+    "kind": "episode",
+    "year": 1962
+  },
+  {
+    "path": "The Lucy Show (The Complete Series) [1962 - 1968]/Season 1/S01E16 - Lucy and Viv Are Volunteer Firemen.mp4",
+    "title": "The Lucy Show",
+    "episodes": [
+      16
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-lucy-show-the-complete-series-1962-1968-DVD",
+    "label_source_url": "https://www.tvmaze.com/episodes/657325/the-lucy-show-1x16-lucy-and-viv-are-volunteer-firemen",
+    "kind": "episode",
+    "year": 1962
+  },
+  {
+    "path": "The Lucy Show (The Complete Series) [1962 - 1968]/Season 1/S01E23 - Lucy Is a Soda Jerk.mp4",
+    "title": "The Lucy Show",
+    "episodes": [
+      23
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-lucy-show-the-complete-series-1962-1968-DVD",
+    "label_source_url": "https://www.tvmaze.com/episodes/657332/the-lucy-show-1x23-lucy-is-a-soda-jerk",
+    "kind": "episode",
+    "year": 1962
+  },
+  {
+    "path": "The Lucy Show (The Complete Series) [1962 - 1968]/Season 1/S01E30 - Lucy Buys a Boat.mp4",
+    "title": "The Lucy Show",
+    "episodes": [
+      30
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-lucy-show-the-complete-series-1962-1968-DVD",
+    "label_source_url": "https://www.tvmaze.com/episodes/657339/the-lucy-show-1x30-lucy-buys-a-boat",
+    "kind": "episode",
+    "year": 1962
+  },
+  {
+    "path": "One Step Beyond - s01e01 - The Bride Possessed.mp4",
+    "title": "One Step Beyond",
+    "episodes": [
+      1
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/one-step-beyond-season-1-1959",
+    "label_source_url": "https://www.tvmaze.com/episodes/842580/one-step-beyond-1x01-the-bride-possessed",
+    "kind": "episode"
+  },
+  {
+    "path": "One Step Beyond - s01e07 - The Dream.mp4",
+    "title": "One Step Beyond",
+    "episodes": [
+      7
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/one-step-beyond-season-1-1959",
+    "label_source_url": "https://www.tvmaze.com/episodes/842586/one-step-beyond-1x07-the-dream",
+    "kind": "episode"
+  },
+  {
+    "path": "One Step Beyond - s01e12 - The Return of Mitchell Campion.mp4",
+    "title": "One Step Beyond",
+    "episodes": [
+      12
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/one-step-beyond-season-1-1959",
+    "label_source_url": "https://www.tvmaze.com/episodes/842591/one-step-beyond-1x12-the-return-of-mitchell-campion",
+    "kind": "episode"
+  },
+  {
+    "path": "One Step Beyond - s01e17 - The Haunted U-Boat.mp4",
+    "title": "One Step Beyond",
+    "episodes": [
+      17
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/one-step-beyond-season-1-1959",
+    "label_source_url": "https://www.tvmaze.com/episodes/842596/one-step-beyond-1x17-the-haunted-u-boat",
+    "kind": "episode"
+  },
+  {
+    "path": "▶ One Step Beyond - s01e22 - The Riddle.mp4",
+    "title": "One Step Beyond",
+    "episodes": [
+      22
+    ],
+    "season": 1,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/one-step-beyond-season-1-1959",
+    "label_source_url": "https://www.tvmaze.com/episodes/842601/one-step-beyond-1x22-the-riddle",
+    "kind": "episode"
+  },
+  {
+    "path": "Doctor Who/Season 3/(1) Smith and Jones.mp4",
+    "title": "Doctor Who",
+    "episodes": [
+      1
+    ],
+    "season": 3,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/1-smith-and-jones",
+    "label_source_url": "https://www.tvmaze.com/episodes/13883/doctor-who-3x01-smith-and-jones",
+    "kind": "episode"
+  },
+  {
+    "path": "Doctor Who/Season 3/(3) Gridlock.mp4",
+    "title": "Doctor Who",
+    "episodes": [
+      3
+    ],
+    "season": 3,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/1-smith-and-jones",
+    "label_source_url": "https://www.tvmaze.com/episodes/13885/doctor-who-3x03-gridlock",
+    "kind": "episode"
+  },
+  {
+    "path": "Doctor Who/Season 3/(5) Evolution of the Daleks.mp4",
+    "title": "Doctor Who",
+    "episodes": [
+      5
+    ],
+    "season": 3,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/1-smith-and-jones",
+    "label_source_url": "https://www.tvmaze.com/episodes/13887/doctor-who-3x05-evolution-of-the-daleks",
+    "kind": "episode"
+  },
+  {
+    "path": "Doctor Who/Season 3/(6) The Lazarus Experiment.mp4",
+    "title": "Doctor Who",
+    "episodes": [
+      6
+    ],
+    "season": 3,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/1-smith-and-jones",
+    "label_source_url": "https://www.tvmaze.com/episodes/13888/doctor-who-3x06-the-lazarus-experiment",
+    "kind": "episode"
+  },
+  {
+    "path": "Doctor Who/Season 3/(8) Human Nature.mp4",
+    "title": "Doctor Who",
+    "episodes": [
+      8
+    ],
+    "season": 3,
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/1-smith-and-jones",
+    "label_source_url": "https://www.tvmaze.com/episodes/13890/doctor-who-3x08-human-nature",
+    "kind": "episode"
   }
 ]
