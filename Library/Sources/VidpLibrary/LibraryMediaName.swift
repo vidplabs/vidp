@@ -99,7 +99,7 @@ extension MediaNameParser {
     private static let alternateTitleMarker = libraryRegex(#"(?i)[. _-]+a[. _]*k[. _]*a[. _-]+"#)
     private static let seasonDirectoryPattern = libraryRegex(#"(?i)^(?:(?:season|saison|stagione|temporada|staffel)[ ._-]*|s)([0-9]{1,2})(?:[ ._-]+(?:français|french|english|hindi|bengali))?$"#)
     private static let titleNumberSeparator = libraryRegex(
-        #"(?i)[. _-]+(?:episode[. _-]*|ep[. _-]*|e[. _-]*)?([0-9]{1,3})(?![0-9A-Za-z])"#
+        #"(?i)[. _-]+(?:(episode|ep|e)[. _-]*)?([0-9]{1,3})(?![0-9A-Za-z])"#
     )
     private static let titledEpisodeSeparator = libraryRegex(#"[. _]+-[. _]+"#)
     private static let showFolderLanguage = libraryRegex(
@@ -159,7 +159,7 @@ extension MediaNameParser {
     private static let calendarSeasonEpisode = libraryRegex(
         #"(?i)^(.+?)[. _-]+s((?:19|20)[0-9]{2})e([0-9]{1,3})(?![0-9A-Za-z])"#
     )
-    private static let folderAbsoluteStart = libraryRegex(#"(?i)^(?:episode[. _-]*|ep[. _-]*|e)([0-9]{1,4})(?:v[0-9]+)?(?:$|[. _-])"#)
+    private static let folderAbsoluteStart = libraryRegex(#"(?i)^(?:episode[. _-]*|ep[. _-]*|e)([0-9]{1,4})(?:v[0-9]+)?(?=$|[. _-])"#)
     private static let explicitEditionSuffix = libraryRegex(
         #"(?i)[. _-]+(edition[. _-]+collector|collector['’]?s?[. _-]+edition|version[. _-]+longue|director(?:['’]?s)?[. _-]+cut)$"#
     )
@@ -252,9 +252,12 @@ extension MediaNameParser {
         let titled = legacy.season == nil ? titledFolder.flatMap {
             titledEpisode(in: basename, showFolder: $0, seasonFolder: seasonFolder)
         } : nil
-        // Keep a date as metadata when the same file has stronger episode evidence.
-        let numberedInFolder = seasonFolder != nil && showHint != nil
-            && (contextualEpisode != nil || titled?.episode != nil)
+        let absoluteInShowFolder = seasonFolder == nil && showHint != nil ? absoluteFolderEpisode(in: basename) : nil
+        // Explicit numbers and season-backed inference identify an episode;
+        // an accompanying date describes it, rather than replacing that identity.
+        let numberedInFolder = absoluteInShowFolder != nil
+            || titled?.explicitlyNumbered == true
+            || (seasonFolder != nil && showHint != nil && (contextualEpisode != nil || titled?.episode != nil))
 
         var title = legacy.title
         var year = legacy.year
@@ -304,13 +307,13 @@ extension MediaNameParser {
             year = show.year
             season = fileSeason
             episodes = [episode]
-        } else if !personalRecording, let showHint, seasonFolder == nil,
-                  let absolute = matches(folderAbsoluteStart, in: basename).first?[1].flatMap(Int.init) {
+        } else if let showHint, let absolute = absoluteInShowFolder {
             let show = parseDirectory(name: showHint)
             title = show.title
             year = show.year
             season = nil
-            episodes = [absolute]
+            episodes = [absolute.number]
+            episodeTitle = absolute.subtitle
         } else if hasReleaseGroup,
                   let grouped = matches(groupedSeasonEpisode, in: basename).first, let name = grouped[1],
                   let number = grouped[3].flatMap(Int.init) {
@@ -342,6 +345,13 @@ extension MediaNameParser {
             season = seasonFolder
             episodes = [number]
             isExtra = true
+        } else if let titled, titled.explicitlyNumbered, let number = titled.episode {
+            // "24 - E03" begins with a show title, not episode 24.
+            title = titled.show.title
+            year = titled.show.year
+            season = seasonFolder
+            episodes = [number]
+            episodeTitle = titled.subtitle
         } else if legacy.episode == nil, let contextualEpisode,
                   let seasonFolder, let meaningfulShowFolder {
             let showName = parseDirectory(name: meaningfulShowFolder)
@@ -667,8 +677,17 @@ extension MediaNameParser {
         return (number, explicitLibraryEpisodeTitle(after: String(basename[offset...])))
     }
 
+    private static func absoluteFolderEpisode(in basename: String) -> (number: Int, subtitle: String?)? {
+        let range = NSRange(basename.startIndex..., in: basename)
+        guard let match = folderAbsoluteStart.firstMatch(in: basename, range: range),
+              let markerRange = Range(match.range, in: basename),
+              let numberRange = Range(match.range(at: 1), in: basename),
+              let number = Int(basename[numberRange]) else { return nil }
+        return (number, explicitLibraryEpisodeTitle(after: String(basename[markerRange.upperBound...])))
+    }
+
     private static func titledEpisode(in basename: String, showFolder: String, seasonFolder: Int?) ->
-        (show: ParsedMedia, episode: Int?, subtitle: String?)? {
+        (show: ParsedMedia, episode: Int?, subtitle: String?, explicitlyNumbered: Bool)? {
         let folderTitle = replacing(showFolderLanguage, in: showFolder)
         let show = parseDirectory(name: folderTitle)
         let name = normalizedName(show.title)
@@ -676,10 +695,10 @@ extension MediaNameParser {
         let fullRange = NSRange(basename.startIndex..., in: basename)
         for match in titleNumberSeparator.matches(in: basename, range: fullRange) {
             guard let start = Range(match.range, in: basename)?.lowerBound,
-                  let numberRange = Range(match.range(at: 1), in: basename), let episode = Int(basename[numberRange]),
+                  let numberRange = Range(match.range(at: 2), in: basename), let episode = Int(basename[numberRange]),
                   normalizedName(String(basename[..<start])) == name else { continue }
             let subtitle = explicitLibraryEpisodeTitle(after: String(basename[numberRange.upperBound...]))
-            return (show, episode, subtitle)
+            return (show, episode, subtitle, match.range(at: 1).location != NSNotFound)
         }
         // A matching show prefix and named season folder identify a titled
         // episode, but do not tell us its episode number.
@@ -687,7 +706,7 @@ extension MediaNameParser {
            let range = Range(separator.range, in: basename),
            normalizedName(String(basename[..<range.lowerBound])) == name {
             let subtitle = parseDirectory(name: String(basename[range.upperBound...])).title
-            if !subtitle.isEmpty { return (show, nil, subtitle) }
+            if !subtitle.isEmpty { return (show, nil, subtitle, false) }
         }
         return nil
     }
