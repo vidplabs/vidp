@@ -157,20 +157,36 @@ enum LibraryScanIndex {
         let previousByAbsolute = Dictionary(grouping: previous, by: \.absolutePath)
         let listedAbsolutePaths = Set(listed.map(\.absolutePath))
         let currentByAbsolute = Dictionary(grouping: discoveries, by: \.absolutePath)
+        let foundIDs = Dictionary(grouping: discoveries.compactMap { entry in
+            entry.identity.map { ($0, entry.absolutePath) }
+        }, by: { $0.0 }).mapValues { Set($0.map { $0.1 }) }
+        func occupiesPreviousPath(_ old: Entry, _ current: Discovery) -> Bool {
+            guard sameOccupant(old, current) else { return false }
+            // A byte-identical replacement is ordinarily a valid restore.
+            // But if the original inode is uniquely observed at another
+            // path with the same contents, its history belongs there.
+            if conflictingFileIdentity(old, current),
+               let identity = old.identity, let paths = foundIDs[identity], paths.count == 1,
+               let movedPath = paths.first, movedPath != old.absolutePath,
+               let digest = old.fingerprint,
+               currentByAbsolute[movedPath]?.contains(where: {
+                   $0.identity == identity && $0.file.fingerprint == digest
+               }) == true {
+                return false
+            }
+            return true
+        }
         let candidates = previous.filter { old in
             if let current = currentByAbsolute[old.absolutePath]?.first {
                 // A replacement can occupy the old name while the original
                 // file has moved elsewhere in this same scan.
-                return !sameOccupant(old, current)
+                return !occupiesPreviousPath(old, current)
             }
             guard !listedAbsolutePaths.contains(old.absolutePath), !hasNewerObservation(old.path) else { return false }
             return scanned.contains(old.path.folder) || old.state == "missing" || old.state == "ignored"
         }
         let byIdentity = Dictionary(grouping: candidates.compactMap { row in row.identity.map { ($0, row) } }, by: { $0.0 })
         let byFingerprint = Dictionary(grouping: candidates.compactMap { row in row.fallback.map { ($0, row) } }, by: { $0.0 })
-        let foundIDs = Dictionary(grouping: discoveries.compactMap { entry in
-            entry.identity.map { ($0, entry.absolutePath) }
-        }, by: { $0.0 }).mapValues { Set($0.map { $0.1 }) }
         let foundFingerprints = Dictionary(grouping: discoveries.compactMap { entry in
             entry.fallback.map { ($0, entry.absolutePath) }
         }, by: { $0.0 }).mapValues { Set($0.map { $0.1 }) }
@@ -200,7 +216,7 @@ enum LibraryScanIndex {
 
         for entry in discoveries {
             try Task.checkCancellation()
-            let occupant = exact[entry.path].flatMap { sameOccupant($0, entry) ? $0 : nil }
+            let occupant = exact[entry.path].flatMap { occupiesPreviousPath($0, entry) ? $0 : nil }
             if let occupant, !occupant.provisional {
                 assigned[entry.path] = occupant.id
                 reused.insert(occupant.id)

@@ -961,6 +961,49 @@ final class LibraryScannerTests: XCTestCase {
         }
     }
 
+    func testIdenticalCopiesKeepPlaybackWhenNamesAreReassigned() async throws {
+        try await assertIdenticalCopiesKeepPlayback(swappingNames: false)
+    }
+
+    func testIdenticalCopiesKeepPlaybackWhenNamesAreSwapped() async throws {
+        try await assertIdenticalCopiesKeepPlayback(swappingNames: true)
+    }
+
+    private func assertIdenticalCopiesKeepPlayback(swappingNames: Bool) async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(folder)
+        let a = folder.appendingPathComponent("A.mp4")
+        let b = folder.appendingPathComponent("B.mp4")
+        let c = folder.appendingPathComponent("C.mp4")
+        try video(a)
+        try FileManager.default.copyItem(at: a, to: b)
+        _ = try await index.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        let (first, _) = try history.bindPlayback(for: a.path)
+        let (second, _) = try history.bindPlayback(for: b.path)
+        XCTAssertNotEqual(first.id, second.id)
+        try history.savePosition(for: a.path, position: 42, duration: 600, binding: first)
+        try history.saveTrack(for: a.path, track: .audio, id: 3, binding: first)
+        try history.savePosition(for: b.path, position: 82, duration: 600, binding: second)
+        try history.saveTrack(for: b.path, track: .audio, id: 4, binding: second)
+        try FileManager.default.moveItem(at: a, to: c)
+        try FileManager.default.moveItem(at: b, to: a)
+        if swappingNames { try FileManager.default.moveItem(at: c, to: b) }
+        _ = try await index.scan()
+
+        let (movedFirst, firstState) = try history.bindPlayback(for: (swappingNames ? b : c).path)
+        let (movedSecond, secondState) = try history.bindPlayback(for: a.path)
+        XCTAssertEqual(movedFirst.id, first.id)
+        XCTAssertEqual(movedSecond.id, second.id)
+        XCTAssertEqual(firstState?.resumePosition, 42)
+        XCTAssertEqual(firstState?.audioTrackID, 3)
+        XCTAssertEqual(secondState?.resumePosition, 82)
+        XCTAssertEqual(secondState?.audioTrackID, 4)
+    }
+
     func testOfflineDoesNotStartMissingClockAndGraceDoesNotDeletePlayback() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")
