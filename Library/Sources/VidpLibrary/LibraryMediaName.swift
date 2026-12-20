@@ -30,11 +30,11 @@ public struct LibraryMediaName: Sendable {
 
 extension MediaNameParser {
     private static let identifierPattern = libraryRegex(#"(?i)\{(?:tmdb-([1-9][0-9]*)|imdb-(tt[0-9]{7,12}))\}"#)
-    private static let sequencePattern = libraryRegex(#"(?i)^(.+?)[. _-]+s([0-9]{1,2})e([0-9]{1,3})((?:(?:[-+]e?|[.]?e)[0-9]{1,3})+)(?![0-9A-Za-z])"#)
+    private static let sequencePattern = libraryRegex(#"(?i)^(?:(.+?)[. _-]+)??s([0-9]{1,2})e([0-9]{1,3})((?:(?:[-+]e?|[.]?e)[0-9]{1,3})+)(?![0-9A-Za-z])"#)
     private static let endEpisodePattern = libraryRegex(#"(?i)(?:([-+])e?|[.]?e)([0-9]{1,3})"#)
     private static let datePattern = libraryRegex(#"^(.+?)[. _-]+((?:19|20)[0-9]{2})[. _-](0[1-9]|1[0-2])[. _-](0[1-9]|[12][0-9]|3[01])(?:$|[. _-])"#)
     private static let xEpisodeListPattern = libraryRegex(
-        #"(?i)^(.+?)[. _-]+([0-9]{1,2})x([0-9]{1,3})((?:x[0-9]{1,3})+)(?![0-9A-Za-z])"#
+        #"(?i)^(?:(.+?)[. _-]+)??([0-9]{1,2})x([0-9]{1,3})((?:x[0-9]{1,3})+)(?![0-9A-Za-z])"#
     )
     private static let episodeAtStart = libraryRegex(
         #"(?i)^(?:s([0-9]{1,2})e([0-9]{1,3})|([0-9]{1,2})x([0-9]{1,3}))(?![0-9A-Za-z])"#
@@ -217,10 +217,8 @@ extension MediaNameParser {
         }
         let fileDate = episodeDate(basename)
         let date = personalRecording ? nil : fileDate
-        let xList = matches(xEpisodeListPattern, in: basename).first
         let localized = localizedEpisode(in: basename)
         let calendarSeason = matches(calendarSeasonEpisode, in: basename).first
-        let sequence = matches(sequencePattern, in: basename).first
         let nearby = folders.last.map(removeIdentifiers)
         let localizedSeasonFolder = nearby.flatMap(localizedEpisode).flatMap {
             $0.season == nil || $0.number != nil ? nil : $0
@@ -241,6 +239,14 @@ extension MediaNameParser {
         let showHint = (meaningfulShowFolder ?? (seasonFolder == nil ? nearby : nil)).flatMap { name in
             let generic = ["tv", "series", "tv shows", "shows", "movies", "videos", "downloads", "desktop", "library"]
             return generic.contains(name.lowercased()) || name.isEmpty ? nil : name
+        }
+
+        // A leading sequence needs a show title from the surrounding folders.
+        let sequence = matches(sequencePattern, in: basename).first.flatMap {
+            ($0[1] ?? showHint) == nil ? nil : $0
+        }
+        let xList = matches(xEpisodeListPattern, in: basename).first.flatMap {
+            ($0[1] ?? showHint) == nil ? nil : $0
         }
 
         var title = legacy.title
@@ -277,7 +283,7 @@ extension MediaNameParser {
             year = show.year
             season = calendarSeason[2].flatMap(Int.init)
             episodes = [number]
-        } else if let sequence, let show = sequence[1], let seasonString = sequence[2],
+        } else if let sequence, let show = sequence[1] ?? showHint, let seasonString = sequence[2],
                   let first = sequence[3].flatMap(Int.init), let rest = sequence[4] {
             let showName = parseDirectory(name: show)
             title = showName.title
@@ -297,7 +303,7 @@ extension MediaNameParser {
             if let firstMatch = sequencePattern.firstMatch(in: basename, range: NSRange(basename.startIndex..., in: basename)) {
                 episodeTitle = explicitLibraryEpisodeTitle(after: (basename as NSString).substring(from: NSMaxRange(firstMatch.range)))
             }
-        } else if let xList, let show = xList[1], let episode = xList[3].flatMap(Int.init), let rest = xList[4] {
+        } else if let xList, let show = xList[1] ?? showHint, let episode = xList[3].flatMap(Int.init), let rest = xList[4] {
             let showName = parseDirectory(name: show)
             title = showName.title
             year = showName.year

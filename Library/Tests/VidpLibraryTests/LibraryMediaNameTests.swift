@@ -37,6 +37,17 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(MediaNameParser.parse(filename: "Show.S01E03.mkv", folders: ["Show", "Season 02"]).season, 1)
     }
 
+    func testFolderTitlePreservesEpisodeRangesAndLists() {
+        let folders = ["Example Show", "Season 01"]
+        let range = MediaNameParser.parse(filename: "S01E01-E03 - Shared Story.mkv", folders: folders)
+        XCTAssertEqual(range.title, "Example Show")
+        XCTAssertEqual(range.season, 1)
+        XCTAssertEqual(range.episodes, [1, 2, 3])
+        XCTAssertEqual(range.episodeTitle, "Shared Story")
+        XCTAssertEqual(MediaNameParser.parse(filename: "S01E01E03.mkv", folders: folders).episodes, [1, 3])
+        XCTAssertEqual(MediaNameParser.parse(filename: "1x01x03.mkv", folders: folders).episodes, [1, 3])
+    }
+
     func testNumberRangesAndBracketedEpisodeMarkers() {
         let joined = MediaNameParser.parse(filename: "Show.S03E01-04 - Shared Story.mkv", folders: [])
         XCTAssertEqual(joined.episodes, [1, 2, 3, 4])
