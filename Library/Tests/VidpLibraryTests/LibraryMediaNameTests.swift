@@ -290,6 +290,73 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertTrue(subtitle.alternativeTitles.isEmpty)
     }
 
+    func testClearlyMarkedAnimeEpisodesAndExtrasStaySeparate() {
+        let absolute = MediaNameParser.parse(filename: "[Subs] Example Anime - 1080 [1080p][x264].mkv", folders: [])
+        XCTAssertEqual(absolute.episodes, [1080])
+        XCTAssertTrue(absolute.requiresEpisodeReview)
+        let group = MediaNameParser.parse(filename: "[Subs] Example Anime - S2 - 01 [1080p].mkv", folders: [])
+        XCTAssertEqual(group.season, 2)
+        XCTAssertEqual(group.episodes, [1])
+        let extra = MediaNameParser.parse(filename: "[Subs] 86 - NCED01 [1080p].mkv", folders: [])
+        XCTAssertEqual(extra.title, "86")
+        XCTAssertTrue(extra.isExtra)
+        XCTAssertTrue(extra.episodes.isEmpty)
+        let ordinaryMovie = MediaNameParser.parse(filename: "Movie - 1917 [1080p].mkv", folders: [])
+        XCTAssertTrue(ordinaryMovie.episodes.isEmpty)
+    }
+
+    func testDatedEpisodesAndNamedSeasonFolders() {
+        let date = MediaNameParser.parse(filename: "Panorama.15-05-2018.Web-DL.mkv", folders: [])
+        XCTAssertEqual(date.title, "Panorama")
+        XCTAssertEqual(date.airDate?.month, 5)
+        XCTAssertEqual(date.airDate?.day, 15)
+        let numbered = MediaNameParser.parse(filename: "Example Show - 07 - The Return.mkv", folders: ["Example Show S03"])
+        XCTAssertEqual(numbered.title, "Example Show")
+        XCTAssertEqual(numbered.season, 3)
+        XCTAssertEqual(numbered.episodes, [7])
+        let unrelated = MediaNameParser.parse(filename: "Different Movie - 07.mkv", folders: ["Example Show S03"])
+        XCTAssertTrue(unrelated.episodes.isEmpty)
+    }
+
+    func testExplicitEditionAndFolderEpisodeHintsPreserveTheDisplayTitle() {
+        let edition = MediaNameParser.parse(filename: "Baraka_Edition_Collector.avi", folders: [])
+        XCTAssertEqual(edition.title, "Baraka")
+        XCTAssertEqual(edition.edition, "Edition Collector")
+        let release = MediaNameParser.parse(filename: "Le.Prestige.(The.Prestige).DVDRip.mkv", folders: [])
+        XCTAssertEqual(release.title, "Le Prestige (The Prestige)")
+        XCTAssertEqual(release.alternativeTitles, ["The Prestige"])
+        let episode = MediaNameParser.parse(filename: "E195.mkv", folders: ["TV", "Example Anime"])
+        XCTAssertEqual(episode.title, "Example Anime")
+        XCTAssertEqual(episode.episodes, [195])
+        XCTAssertTrue(episode.requiresEpisodeReview)
+        let ambiguous = MediaNameParser.parse(filename: "E195.mkv", folders: ["Movies"])
+        XCTAssertTrue(ambiguous.episodes.isEmpty)
+    }
+
+    // Public archive filenames, not generated release names. Source pages
+    // are indexed in the benchmark README; not part of the upstream score.
+    func testPublicArchiveRegionalAndHomeVideoFilenames() {
+        let films: [(filename: String, title: String, year: Int)] = [
+            ("গরমিল - বাংলা চলচ্চিত্র (১৯৪২).webm", "গরমিল", 1942),
+            ("অপুর সংসার - বাংলা চলচ্চিত্র (১৯৫৯).webm", "অপুর সংসার", 1959),
+            ("দেবী - বাংলা চলচ্চিত্র (১৯৬০).webm", "দেবী", 1960),
+            ("Raja Harishchandra (1913).webm", "Raja Harishchandra", 1913),
+        ]
+        for row in films {
+            let result = MediaNameParser.parse(filename: row.filename, folders: ["Archive"])
+            XCTAssertEqual(result.title, row.title, row.filename)
+            XCTAssertEqual(result.year, row.year, row.filename)
+            XCTAssertTrue(result.episodes.isEmpty, row.filename)
+        }
+        for title in ["Hoover Grandchildren Playing Outside (31-MP-613)", "Home Movie 98646 Denver"] {
+            let result = MediaNameParser.parse(filename: title + ".webm", folders: ["Home Videos"])
+            XCTAssertEqual(result.title, title)
+            XCTAssertNil(result.year)
+            XCTAssertNil(result.airDate)
+            XCTAssertTrue(result.episodes.isEmpty)
+        }
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")
