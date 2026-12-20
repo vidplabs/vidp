@@ -59,6 +59,7 @@ enum LibraryScanIndex {
         let file: LibraryScanWalk.File
 
         var path: Path { Path(folder: root.id, relative: file.path) }
+        var absolutePath: String { root.url.appendingPathComponent(file.path).standardizedFileURL.path }
         var identity: Identity? {
             guard let volume = root.volume, let resource = file.resourceID else { return nil }
             return Identity(volume: volume, resource: resource)
@@ -122,6 +123,25 @@ enum LibraryScanIndex {
         let byFingerprint = Dictionary(grouping: candidates.compactMap { row in row.fallback.map { ($0, row) } }, by: { $0.0 })
         let foundIDs = Dictionary(grouping: discoveries.compactMap(\.identity), by: { $0 })
         let foundFingerprints = Dictionary(grouping: discoveries.compactMap(\.fallback), by: { $0 })
+        // Snapshot standalone evidence before any discovery can be attached
+        // to the newly re-added folder. Either file may be enumerated first.
+        var detachedByPath: [String: Int64] = [:]
+        let retained = Set(try Data.fetchAll(db, sql: """
+            SELECT DISTINCT fingerprint FROM media_file
+            WHERE folder_id IS NULL AND playback_detached = 1 AND fingerprint IS NOT NULL
+            """))
+        if !retained.isEmpty {
+            var observed: [String: Data] = [:]
+            for entry in discoveries {
+                if let digest = entry.file.fingerprint { observed[entry.absolutePath] = digest }
+            }
+            let byDigest = Dictionary(grouping: observed, by: { $0.value })
+            for (path, digest) in observed where retained.contains(digest) && byDigest[digest]?.count == 1 {
+                detachedByPath[path] = try LibraryPlaybackStore.detachedHistoryID(at: path, fingerprint: digest,
+                                                                                observed: observed, in: db)
+            }
+        }
+
         let enabledCount = try Int.fetchOne(db, sql: "SELECT count(*) FROM library_folder WHERE enabled = 1") ?? 0
         let fullyObserved = scanned.count == enabledCount
         var assigned: [Path: Int64] = [:]
@@ -183,7 +203,7 @@ enum LibraryScanIndex {
                 $0.id == matchID && $0.state != "present" && positivelyMatches($0, entry)
             } ?? false
             if isVerifiedMove || isConfirmedReturn || matchID == nil {
-                let absolute = entry.root.url.appendingPathComponent(file.path).standardizedFileURL.path
+                let absolute = entry.absolutePath
                 if let standalone = try Row.fetchOne(db, sql: """
                     SELECT id, fingerprint FROM media_file
                     WHERE folder_id IS NULL AND rel_path = ?
@@ -206,8 +226,19 @@ enum LibraryScanIndex {
                 }
             }
 
+            let detached = detachedByPath[entry.absolutePath].flatMap { reused.contains($0) ? nil : $0 }
+            if let detached {
+                if let target = matchID, target != detached {
+                    try absorbPlayback(from: detached, into: target, in: db)
+                    try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [detached])
+                } else {
+                    matchID = detached
+                }
+                reused.insert(detached)
+            }
+
             if let id = matchID {
-                let provisional = !fullyObserved && !isVerifiedMove
+                let provisional = !fullyObserved && !isVerifiedMove && detached == nil
                     && (exact[entry.path]?.provisional ?? (assigned[entry.path] == nil))
                 try db.execute(sql: """
                     UPDATE media_file SET folder_id = ?, rel_path = ?, size = ?, mtime = ?,

@@ -182,28 +182,44 @@ struct LibraryPlaybackStore {
                                   timestamp: timestamp, in: db)
     }
 
+    /// Use observed file content when scanning; direct playback falls back
+    /// to evidence from a different movie opened at the old path. Never
+    /// enumerate a folder that the user removed or claim an ambiguous match.
+    static func detachedHistoryID(
+        at path: String, fingerprint: Data, observed: [String: Data] = [:], in db: Database
+    ) throws -> Int64? {
+        let rows = try Row.fetchAll(db, sql: """
+            SELECT id, rel_path FROM media_file
+            WHERE folder_id IS NULL AND playback_detached = 1 AND fingerprint = ? AND rel_path != ?
+            """, arguments: [fingerprint, path])
+        var match: Int64?
+        for row in rows {
+            let oldPath: String = row["rel_path"]
+            let replaced: Bool
+            if let fresh = observed[oldPath] {
+                replaced = fresh != fingerprint
+            } else {
+                replaced = try Bool.fetchOne(db, sql: """
+                    SELECT EXISTS(SELECT 1 FROM media_file
+                        WHERE folder_id IS NULL AND playback_detached = 0
+                          AND rel_path = ? AND fingerprint != ?)
+                    """, arguments: [oldPath, fingerprint]) == true
+            }
+            if replaced {
+                guard match == nil else { return nil }
+                match = row["id"]
+            }
+        }
+        return match
+    }
+
     private static func boundMediaFile(path: String, fingerprint: Data?, timestamp: Double, in db: Database) throws -> Int64 {
         if let fingerprint {
             if let id = try Int64.fetchOne(db, sql: resolvedPathsSQL(count: 1, requireFingerprint: true) + """
                 SELECT media_id FROM resolved
                 """, arguments: [path, fingerprint, fingerprint]) { return id }
 
-            // The original may have moved before removal. Recover a unique
-            // retained history only when direct playback positively identified
-            // different content at its old path. Do not enumerate or probe a
-            // removed folder or mistake a still-present original for a copy.
-            let detached = try Int64.fetchAll(db, sql: """
-                SELECT old.id FROM media_file old
-                WHERE old.folder_id IS NULL AND old.playback_detached = 1 AND old.fingerprint = ?
-                  AND old.rel_path != ?
-                  AND EXISTS (
-                    SELECT 1 FROM media_file replacement
-                    WHERE replacement.folder_id IS NULL AND replacement.playback_detached = 0
-                      AND replacement.rel_path = old.rel_path AND replacement.fingerprint != old.fingerprint
-                  )
-                LIMIT 2
-                """, arguments: [fingerprint, path])
-            if detached.count == 1, let id = detached.first {
+            if let id = try detachedHistoryID(at: path, fingerprint: fingerprint, in: db) {
                 try db.execute(sql: "UPDATE media_file SET rel_path = ?, playback_detached = 0 WHERE id = ?",
                                arguments: [path, id])
                 return id
