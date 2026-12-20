@@ -13,6 +13,7 @@ public final class LibraryPlaybackSession: @unchecked Sendable {
     // Accessed only on queue.
     private var store: LibraryPlaybackStore?
     private var migrated = false
+    private var activePlayback: LibraryPlaybackStore.Binding?
 
     public init(defaults: UserDefaults = .standard, databaseURL: URL? = nil) {
         self.defaults = defaults
@@ -36,12 +37,45 @@ public final class LibraryPlaybackSession: @unchecked Sendable {
         }
     }
 
+    public func beginPlayback(path: String, completion: @escaping ([String: LibraryPlaybackState]?) -> Void) {
+        queue.async {
+            self.activePlayback = nil
+            guard path.hasPrefix("/") else {
+                DispatchQueue.main.async { completion([:]) }
+                return
+            }
+            do {
+                let (binding, state) = try self.open().bindPlayback(for: path)
+                self.activePlayback = binding
+                DispatchQueue.main.async { completion(state.map { [path: $0] } ?? [:]) }
+            } catch {
+                NSLog("vidp: Library playback binding unavailable (%@)", String(describing: type(of: error)))
+                DispatchQueue.main.async { completion(nil) }
+            }
+        }
+    }
+
     public func savePosition(path: String, position: Double, duration: Double) {
-        perform { try $0.savePosition(for: path, position: position, duration: duration) }
+        guard path.hasPrefix("/") else { return }
+        perform { store in
+            let binding = try self.binding(for: path, in: store)
+            try store.savePosition(for: path, position: position, duration: duration, binding: binding)
+        }
     }
 
     public func saveTrack(path: String, track: Track, id: Int) {
-        perform { try $0.saveTrack(for: path, track: track, id: id) }
+        guard path.hasPrefix("/") else { return }
+        perform { store in
+            let binding = try self.binding(for: path, in: store)
+            try store.saveTrack(for: path, track: track, id: id, binding: binding)
+        }
+    }
+
+    private func binding(for path: String, in store: LibraryPlaybackStore) throws -> LibraryPlaybackStore.Binding {
+        if let activePlayback, activePlayback.path == path { return activePlayback }
+        let (binding, _) = try store.bindPlayback(for: path)
+        activePlayback = binding
+        return binding
     }
 
     /// Calls back on the storage queue after all previously submitted work.

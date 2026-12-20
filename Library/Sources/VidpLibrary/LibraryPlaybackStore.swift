@@ -33,9 +33,12 @@ struct LibraryPlaybackStore {
             for entry in snapshot().entries {
                 let id = try Self.ensureMediaFile(path: entry.path, timestamp: timestamp, in: db)
                 try db.execute(sql: """
-                    INSERT INTO playback_state (media_file_id, position, aid, sid, updated_at)
-                    VALUES (?, ?, ?, ?, ?) ON CONFLICT(media_file_id) DO NOTHING
-                    """, arguments: [id, entry.position ?? 0, entry.audioTrackID, entry.subtitleTrackID, timestamp])
+                    INSERT INTO playback_state (media_file_id, position, aid, sid, updated_at,
+                        position_updated_at, aid_updated_at, sid_updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_file_id) DO NOTHING
+                    """, arguments: [id, entry.position ?? 0, entry.audioTrackID, entry.subtitleTrackID, timestamp,
+                        entry.position.map { _ in timestamp }, entry.audioTrackID.map { _ in timestamp },
+                        entry.subtitleTrackID.map { _ in timestamp }])
                 cleanup.append(contentsOf: entry.sourceKeys)
             }
             let receipt = try JSONEncoder().encode(cleanup)
@@ -56,7 +59,7 @@ struct LibraryPlaybackStore {
             // Bound SQLite bind parameters and share resolution across each batch.
             for start in stride(from: 0, to: paths.count, by: 200) {
                 let batch = Array(paths[start..<min(start + 200, paths.count)])
-                let rows = try Row.fetchAll(db, sql: Self.resolvedPathsSQL(count: batch.count) + """
+                let rows = try Row.fetchAll(db, sql: Self.resolvedPathsSQL(count: batch.count, preferObserved: true) + """
                     SELECT r.idx, p.position, p.duration, p.watched, p.aid, p.sid
                     FROM resolved r JOIN playback_state p ON p.media_file_id = r.media_id
                     """, arguments: StatementArguments(batch))
@@ -70,36 +73,232 @@ struct LibraryPlaybackStore {
         }
     }
 
-    func saveTrack(for path: String, track: LibraryPlaybackSession.Track, id: Int, now: Date = Date()) throws {
+    func saveTrack(for path: String, track: LibraryPlaybackSession.Track, id: Int, now: Date = Date(), binding: Binding? = nil) throws {
         guard path.hasPrefix("/"), id >= (track == .audio ? 1 : 0) else { return }
         let timestamp = now.timeIntervalSince1970
         let column = track == .audio ? "aid" : "sid"
+        let fingerprint = try binding == nil ? fingerprintForNewFile(path) : nil
         try pool.write { db in
-            let mediaID = try Self.ensureMediaFile(path: path, timestamp: timestamp, in: db)
+            let mediaID = try binding.map { try Self.mediaID(for: $0, timestamp: timestamp, in: db) }
+                ?? Self.ensureMediaFile(path: path, timestamp: timestamp, fingerprint: fingerprint, in: db)
             try db.execute(sql: """
-                INSERT INTO playback_state (media_file_id, position, \(column), updated_at)
-                VALUES (?, 0, ?, ?)
+                INSERT INTO playback_state (media_file_id, position, \(column), updated_at, \(column)_updated_at)
+                VALUES (?, 0, ?, ?, ?)
                 ON CONFLICT(media_file_id) DO UPDATE SET
-                    \(column) = excluded.\(column), updated_at = excluded.updated_at
-                """, arguments: [mediaID, id, timestamp])
+                    \(column) = excluded.\(column),
+                    \(column)_updated_at = excluded.\(column)_updated_at, updated_at = excluded.updated_at
+                """, arguments: [mediaID, id, timestamp, timestamp])
         }
     }
 
-    func savePosition(for path: String, position: Double, duration: Double, now: Date = Date()) throws {
+    func savePosition(for path: String, position: Double, duration: Double, now: Date = Date(), binding: Binding? = nil) throws {
         guard path.hasPrefix("/"), position.isFinite, position >= 0, duration.isFinite, duration > 0 else { return }
         let timestamp = now.timeIntervalSince1970
         let position = min(position, duration)
         let watched = position > 0 && (position / duration >= 0.9 || duration - position < 180)
+        let fingerprint = try binding == nil ? fingerprintForNewFile(path) : nil
         try pool.write { db in
-            let id = try Self.ensureMediaFile(path: path, timestamp: timestamp, in: db)
+            let id = try binding.map { try Self.mediaID(for: $0, timestamp: timestamp, in: db) }
+                ?? Self.ensureMediaFile(path: path, timestamp: timestamp, fingerprint: fingerprint, in: db)
             try db.execute(sql: """
-                INSERT INTO playback_state (media_file_id, position, duration, watched, last_played_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO playback_state (media_file_id, position, duration, watched, last_played_at,
+                    updated_at, position_updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(media_file_id) DO UPDATE SET
                     position = excluded.position, duration = excluded.duration, watched = excluded.watched,
-                    last_played_at = excluded.last_played_at, updated_at = excluded.updated_at
-                """, arguments: [id, position, duration, watched, timestamp, timestamp])
+                    last_played_at = excluded.last_played_at, updated_at = excluded.updated_at,
+                    position_updated_at = excluded.position_updated_at
+                """, arguments: [id, position, duration, watched, timestamp, timestamp, timestamp])
         }
+    }
+
+
+    /// Merge only fields that were actually written, each by its own timestamp.
+    /// An audio selection never stands in for a position or subtitle update.
+    static func mergePlayback(from source: Int64, into target: Int64, in db: Database) throws {
+        guard source != target else { return }
+        let groups = [
+            ("position_updated_at", ["position", "duration", "watched", "play_count", "last_played_at"]),
+            ("aid_updated_at", ["aid"]),
+            ("sid_updated_at", ["sid"])
+        ]
+        let updates = groups.flatMap { clock, fields in
+            let newer = "excluded.\(clock) IS NOT NULL AND (playback_state.\(clock) IS NULL OR excluded.\(clock) > playback_state.\(clock))"
+            return (fields + [clock]).map { field in
+                "\(field) = CASE WHEN \(newer) THEN excluded.\(field) ELSE playback_state.\(field) END"
+            }
+        }
+        try db.execute(sql: """
+            INSERT INTO playback_state (media_file_id, position, duration, watched, play_count,
+                last_played_at, aid, sid, speed, updated_at, position_updated_at, aid_updated_at, sid_updated_at)
+            SELECT ?, position, duration, watched, play_count, last_played_at, aid, sid, speed, updated_at,
+                coalesce(position_updated_at, last_played_at,
+                    CASE WHEN position != 0 OR duration IS NOT NULL OR watched != 0 OR play_count != 0 THEN updated_at END),
+                coalesce(aid_updated_at, CASE WHEN aid IS NOT NULL THEN updated_at END),
+                coalesce(sid_updated_at, CASE WHEN sid IS NOT NULL THEN updated_at END)
+            FROM playback_state WHERE media_file_id = ?
+            ON CONFLICT(media_file_id) DO UPDATE SET
+                \(updates.joined(separator: ", ")),
+                speed = coalesce(playback_state.speed, excluded.speed),
+                updated_at = max(playback_state.updated_at, excluded.updated_at)
+            """, arguments: [target, source])
+        // Keep every live session attached through subsequent moves/merges.
+        // Updating tokens in this transaction avoids obsolete path and row-ID reuse.
+        try db.execute(sql: "UPDATE media_playback_binding SET media_file_id = ? WHERE media_file_id = ?",
+                       arguments: [target, source])
+    }
+
+    struct Binding: Sendable {
+        let path: String
+        let id: Int64
+        let fingerprint: Data?
+        let token: String
+    }
+
+    /// Reserve observation order before touching the filesystem, so a slow
+    /// scan/open cannot publish an older observation after a newer one.
+    static func nextObservationRevision(in db: Database) throws -> Int64 {
+        guard let revision = try Int64.fetchOne(db, sql: """
+            UPDATE playback_observation_clock SET revision = revision + 1 WHERE singleton = 1 RETURNING revision
+            """) else { throw CocoaError(.fileReadCorruptFile) }
+        return revision
+    }
+
+    func bindPlayback(for path: String) throws -> (Binding, State?) {
+        let revision = try pool.write { try Self.nextObservationRevision(in: $0) }
+        let fingerprint = LibraryScanWalk.playbackFingerprint(at: path)
+        return try pool.write { db in
+            let id = try Self.boundMediaFile(path: path, fingerprint: fingerprint,
+                                            timestamp: Date().timeIntervalSince1970, in: db)
+            if let fingerprint {
+                // Only opening or scanning can establish what is on disk at
+                // this path. A checkpoint from an already-open stream cannot.
+                try db.execute(sql: """
+                    INSERT INTO playback_path_identity(path, fingerprint, revision) VALUES (?, ?, ?)
+                    ON CONFLICT(path) DO UPDATE SET fingerprint = excluded.fingerprint, revision = excluded.revision
+                    WHERE excluded.revision > playback_path_identity.revision
+                    """, arguments: [path, fingerprint, revision])
+            }
+            let row = try Row.fetchOne(db, sql: """
+                SELECT position, duration, watched, aid, sid FROM playback_state WHERE media_file_id = ?
+                """, arguments: [id])
+            let state = row.map {
+                State(position: $0["position"], duration: $0["duration"], watched: $0["watched"],
+                      audioTrackID: $0["aid"], subtitleTrackID: $0["sid"])
+            }
+            let token = try Self.playbackToken(for: id, in: db)
+            return (Binding(path: path, id: id, fingerprint: fingerprint, token: token), state)
+        }
+    }
+
+    private static func playbackToken(for id: Int64, in db: Database) throws -> String {
+        if let existing = try String.fetchOne(db, sql: """
+            SELECT token FROM media_playback_binding WHERE media_file_id = ? ORDER BY token LIMIT 1
+            """, arguments: [id]) { return existing }
+        let token = UUID().uuidString
+        try db.execute(sql: "INSERT INTO media_playback_binding (token, media_file_id) VALUES (?, ?)",
+                       arguments: [token, id])
+        return token
+    }
+
+    private static func mediaID(for binding: Binding, timestamp: Double, in db: Database) throws -> Int64 {
+        if let row = try Row.fetchOne(db, sql: """
+            SELECT m.id, m.folder_id, m.rel_path, m.fingerprint
+            FROM media_playback_binding b JOIN media_file m ON m.id = b.media_file_id
+            WHERE b.token = ?
+            """, arguments: [binding.token]) {
+            let id: Int64 = row["id"]
+            let digest: Data? = row["fingerprint"]
+            let folder: Int64? = row["folder_id"]
+            let path: String = row["rel_path"]
+            if let expected = binding.fingerprint, digest == expected { return id }
+            if binding.fingerprint == nil, digest == nil, folder == nil, path == binding.path { return id }
+        }
+        let id = try boundMediaFile(path: binding.path, fingerprint: binding.fingerprint,
+                                    timestamp: timestamp, in: db)
+        try db.execute(sql: """
+            INSERT INTO media_playback_binding (token, media_file_id) VALUES (?, ?)
+            ON CONFLICT(token) DO NOTHING
+            """, arguments: [binding.token, id])
+        return id
+    }
+
+    /// Use observed file content when scanning; direct playback falls back
+    /// to evidence from a different movie opened at the old path. Never
+    /// enumerate a folder that the user removed or claim an ambiguous match.
+    static func detachedHistoryID(
+        at path: String, fingerprint: Data, observed: [String: Data] = [:], in db: Database
+    ) throws -> Int64? {
+        let rows = try Row.fetchAll(db, sql: """
+            SELECT id, rel_path FROM media_file
+            WHERE folder_id IS NULL AND playback_detached = 1 AND fingerprint = ? AND rel_path != ?
+            """, arguments: [fingerprint, path])
+        var match: Int64?
+        for row in rows {
+            let oldPath: String = row["rel_path"]
+            let replaced: Bool
+            if let fresh = observed[oldPath] {
+                replaced = fresh != fingerprint
+            } else {
+                replaced = try Bool.fetchOne(db, sql: """
+                    SELECT EXISTS(SELECT 1 FROM playback_path_identity WHERE path = ? AND fingerprint != ?)
+                    """, arguments: [oldPath, fingerprint]) == true
+            }
+            if replaced {
+                guard match == nil else { return nil }
+                match = row["id"]
+            }
+        }
+        return match
+    }
+
+    private static func boundMediaFile(path: String, fingerprint: Data?, timestamp: Double, in db: Database) throws -> Int64 {
+        if let fingerprint {
+            if let id = try Int64.fetchOne(db, sql: resolvedPathsSQL(count: 1, requireFingerprint: true,
+                                                                   includeUnavailable: true) + """
+                SELECT media_id FROM resolved
+                """, arguments: [path, fingerprint, fingerprint]) {
+                // Keep progress saved by an earlier direct session if both
+                // rows have already been verified as the same movie.
+                if try Bool.fetchOne(db, sql: "SELECT folder_id IS NOT NULL FROM media_file WHERE id = ?",
+                                     arguments: [id]) == true {
+                    let duplicates = try Int64.fetchAll(db, sql: """
+                        SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? AND fingerprint = ?
+                        """, arguments: [path, fingerprint])
+                    for duplicate in duplicates {
+                        try mergePlayback(from: duplicate, into: id, in: db)
+                        try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [duplicate])
+                    }
+                }
+                return id
+            }
+
+            if let id = try detachedHistoryID(at: path, fingerprint: fingerprint, in: db) {
+                try db.execute(sql: "UPDATE media_file SET rel_path = ?, playback_detached = 0 WHERE id = ?",
+                               arguments: [path, id])
+                return id
+            }
+        }
+
+        let indexedID = try Int64.fetchOne(db, sql: resolvedPathsSQL(count: 1) + """
+            SELECT m.id FROM resolved r JOIN media_file m ON m.id = r.media_id WHERE m.folder_id IS NOT NULL
+            """, arguments: [path])
+        // Only upgrade unproven legacy path history when no indexed movie
+        // claims this path. Never inherit a known different indexed movie.
+        if indexedID == nil || fingerprint == nil,
+           let old = try Int64.fetchOne(db, sql: """
+                SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ?
+                    AND fingerprint IS NULL AND playback_detached = 0
+                ORDER BY id LIMIT 1
+                """, arguments: [path]) {
+            if let fingerprint {
+                try db.execute(sql: "UPDATE media_file SET fingerprint = ? WHERE id = ?", arguments: [fingerprint, old])
+            }
+            return old
+        }
+        try db.execute(sql: "INSERT INTO media_file (rel_path, added_at, fingerprint) VALUES (?, ?, ?)",
+                       arguments: [path, timestamp, fingerprint])
+        return db.lastInsertedRowID
     }
 
     private static func mediaFileID(path: String, in db: Database) throws -> Int64? {
@@ -107,22 +306,43 @@ struct LibraryPlaybackStore {
                            arguments: [path])
     }
 
-    private static func resolvedPathsSQL(count: Int) -> String {
+    private static func resolvedPathsSQL(count: Int, requireFingerprint: Bool = false,
+                                         preferObserved: Bool = false, includeUnavailable: Bool = false) -> String {
+        let stateClause = includeUnavailable ? "" : " AND m.state = 'present'"
+        let indexedID = includeUnavailable
+            ? "coalesce(min(CASE WHEN m.state = 'present' THEN m.id END), min(m.id))"
+            : "min(m.id)"
+        let fingerprintClause: String
+        if requireFingerprint {
+            fingerprintClause = " AND m.fingerprint = ?"
+        } else if preferObserved {
+            fingerprintClause = " AND (r.observed IS NULL OR m.fingerprint = r.observed)"
+        } else {
+            fingerprintClause = ""
+        }
         let placeholders = (0..<count).map { "(\($0), ?)" }.joined(separator: ", ")
         // Resolve roots first, then look up the suffix through the existing
         // (folder_id, rel_path) index. CROSS JOIN fixes the loop order so SQLite
         // does not start with every media row and reconstruct absolute paths.
         // Preserve scanned precedence and the lowest media ID on overlapping
         // roots; prefer that row even if it has no playback state yet.
+        let requested = preferObserved ? """
+            input(idx, path) AS (VALUES \(placeholders)),
+            requested AS (
+                SELECT i.idx, i.path, p.fingerprint AS observed
+                FROM input i LEFT JOIN playback_path_identity p ON p.path = i.path
+            )
+            """ : "requested(idx, path) AS (VALUES \(placeholders))"
         return """
-            WITH requested(idx, path) AS (VALUES \(placeholders)),
+            WITH \(requested),
             scanned AS (
-                SELECT r.idx, min(m.id) AS media_id
+                SELECT r.idx, \(indexedID) AS media_id
                 FROM requested r
                 CROSS JOIN library_folder f
                 CROSS JOIN media_file m
                 WHERE substr(r.path, 1, length(rtrim(f.last_known_path, '/')) + 1)
                         = rtrim(f.last_known_path, '/') || '/'
+                  AND f.enabled = 1\(stateClause)\(fingerprintClause)
                   AND m.folder_id = f.id
                   AND m.rel_path = substr(r.path, length(rtrim(f.last_known_path, '/')) + 2)
                 GROUP BY r.idx
@@ -130,8 +350,8 @@ struct LibraryPlaybackStore {
             resolved AS (
                 SELECT r.idx, coalesce(s.media_id, (
                     SELECT m.id FROM media_file m
-                    WHERE m.folder_id IS NULL AND m.rel_path = r.path
-                    ORDER BY m.id LIMIT 1
+                    WHERE m.folder_id IS NULL AND m.rel_path = r.path\(fingerprintClause)
+                    ORDER BY m.playback_detached, m.id LIMIT 1
                 )) AS media_id
                 FROM requested r LEFT JOIN scanned s ON s.idx = r.idx
             )
@@ -139,9 +359,18 @@ struct LibraryPlaybackStore {
             """
     }
 
-    private static func ensureMediaFile(path: String, timestamp: Double, in db: Database) throws -> Int64 {
+    private func fingerprintForNewFile(_ path: String) throws -> Data? {
+        guard try pool.read({ try Self.mediaFileID(path: path, in: $0) }) == nil else { return nil }
+        // File I/O must not hold a SQLite transaction while a drive responds.
+        return LibraryScanWalk.playbackFingerprint(at: path)
+    }
+
+    private static func ensureMediaFile(
+        path: String, timestamp: Double, fingerprint: Data? = nil, in db: Database
+    ) throws -> Int64 {
         if let existing = try mediaFileID(path: path, in: db) { return existing }
-        try db.execute(sql: "INSERT INTO media_file (rel_path, added_at) VALUES (?, ?)", arguments: [path, timestamp])
+        try db.execute(sql: "INSERT INTO media_file (rel_path, added_at, fingerprint) VALUES (?, ?, ?)",
+                       arguments: [path, timestamp, fingerprint])
         return db.lastInsertedRowID
     }
 }

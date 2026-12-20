@@ -29,10 +29,12 @@ public actor LibraryFolderStore {
     public enum FolderError: LocalizedError {
         case notFolder
         case volumePathConflict
+        case scanInProgress
 
         public var errorDescription: String? {
             switch self {
             case .notFolder: "Choose a folder Vidp can read."
+            case .scanInProgress: "A Library scan is already running."
             case .volumePathConflict:
                 "A folder on a different drive already uses this path. Rename this drive in Finder, then try adding the folder again."
             }
@@ -42,6 +44,7 @@ public actor LibraryFolderStore {
     private let databaseURL: URL?
     private let volumeUUID: @Sendable (URL) throws -> String?
     private var database: LibraryDatabase?
+    private var scanActive = false
 
     public init(databaseURL: URL? = nil) {
         self.init(databaseURL: databaseURL, volumeUUID: {
@@ -218,6 +221,60 @@ public actor LibraryFolderStore {
         return count
     }
 
+    public struct ScanReport: Sendable {
+        public let indexedFiles: Int
+        public let unavailableFolders: Int
+    }
+
+    public func scan(_ folderID: Int64? = nil, control: LibraryScanControl = LibraryScanControl()) async throws -> ScanReport {
+        guard !scanActive else { throw FolderError.scanInProgress }
+        scanActive = true
+        defer { scanActive = false }
+        _ = try folders()
+        let pool = try pool()
+        let revision = try await pool.write { try LibraryPlaybackStore.nextObservationRevision(in: $0) }
+        let inputs = try await pool.read { db -> [ScanInput] in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT id, last_known_path, volume_uuid, bookmark, is_security_scoped
+                FROM library_folder WHERE enabled = 1 AND (? IS NULL OR id = ?) ORDER BY id
+                """, arguments: [folderID, folderID])
+            return rows.map {
+                ScanInput(id: $0["id"], path: $0["last_known_path"], volume: $0["volume_uuid"],
+                          grant: Grant(data: $0["bookmark"], scoped: $0["is_security_scoped"]))
+            }
+        }
+        let walk = Task.detached(priority: .utility) {
+            try inputs.map { input -> LibraryScanIndex.Input in
+                try control.checkpoint()
+                let result: LibraryScanWalk.Result
+                if let (url, _) = try? input.grant.resolve() {
+                    let root = LibraryScanRoot(id: input.id, url: url.standardizedFileURL.resolvingSymlinksInPath(),
+                                               volume: input.volume)
+                    if root.url.path == input.path {
+                        result = try LibraryScanWalk.walk(root, control: control)
+                    } else {
+                        result = LibraryScanWalk.Result(root: root, reachable: false, complete: false, files: [])
+                    }
+                } else {
+                    let root = LibraryScanRoot(id: input.id, url: URL(fileURLWithPath: input.path), volume: input.volume)
+                    result = LibraryScanWalk.Result(root: root, reachable: false, complete: false, files: [])
+                }
+                return LibraryScanIndex.Input(result: result, registeredPath: input.path, bookmark: input.grant.data)
+            }
+        }
+        let discoveries = try await withTaskCancellationHandler { try await walk.value } onCancel: { walk.cancel() }
+        try Task.checkCancellation()
+        let report = try await pool.write { try LibraryScanIndex.apply(discoveries, observationRevision: revision, in: $0) }
+        return ScanReport(indexedFiles: report.indexed, unavailableFolders: report.unreachable)
+    }
+
+    private struct ScanInput: Sendable {
+        let id: Int64
+        let path: String
+        let volume: String?
+        let grant: Grant
+    }
+
     public func setHint(_ hint: Hint, for id: Int64) throws {
         try pool().write { db in
             try db.execute(sql: "UPDATE library_folder SET content_hint = ? WHERE id = ?",
@@ -231,7 +288,8 @@ public actor LibraryFolderStore {
             guard let root = try String.fetchOne(db, sql: "SELECT last_known_path FROM library_folder WHERE id = ?",
                                                 arguments: [id]) else { return }
             let files = try Row.fetchAll(db, sql: """
-                SELECT m.id, m.rel_path, p.media_file_id AS history_id
+                SELECT m.id, m.rel_path, m.fingerprint, m.item_id, p.media_file_id AS history_id,
+                    EXISTS(SELECT 1 FROM media_playback_binding b WHERE b.media_file_id = m.id) AS has_binding
                 FROM media_file m LEFT JOIN playback_state p ON p.media_file_id = m.id WHERE m.folder_id = ?
                 """, arguments: [id])
             let shows = try Int64.fetchAll(db, sql: """
@@ -244,32 +302,40 @@ public actor LibraryFolderStore {
             for file in files {
                 let fileID: Int64 = file["id"]
                 let historyID: Int64? = file["history_id"]
-                guard historyID != nil else {
+                let itemID: Int64? = file["item_id"]
+                let hasBinding: Bool = file["has_binding"]
+                guard historyID != nil || hasBinding || itemID != nil else {
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                     continue
                 }
                 let relative: String = file["rel_path"]
                 let absolute = URL(fileURLWithPath: root, isDirectory: true)
                     .appendingPathComponent(relative).standardizedFileURL.path
-                if let standalone = try Int64.fetchOne(db, sql: """
-                    SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? ORDER BY id LIMIT 1
-                    """, arguments: [absolute]) {
-                    try db.execute(sql: """
-                        INSERT INTO playback_state (media_file_id, position, duration, watched, play_count,
-                            last_played_at, aid, sid, speed, updated_at)
-                        SELECT ?, position, duration, watched, play_count, last_played_at, aid, sid, speed, updated_at
-                            FROM playback_state WHERE media_file_id = ?
-                        ON CONFLICT(media_file_id) DO UPDATE SET position = excluded.position,
-                            duration = excluded.duration, watched = excluded.watched,
-                            play_count = excluded.play_count, last_played_at = excluded.last_played_at,
-                            aid = excluded.aid, sid = excluded.sid, speed = excluded.speed, updated_at = excluded.updated_at
-                        WHERE excluded.updated_at > playback_state.updated_at
-                        """, arguments: [standalone, fileID])
+                let fingerprint: Data? = file["fingerprint"]
+                if let fingerprint, let survivor = try Self.overlapSurvivor(
+                    at: absolute, fingerprint: fingerprint, excluding: id, in: db
+                ) {
+                    // This is still an indexed movie in another registered
+                    // folder. Keep both its playback and any live session on
+                    // the indexed row so subsequent renames can track them.
+                    try LibraryScanIndex.absorbPlayback(from: fileID, into: survivor, in: db)
+                    try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
+                    continue
+                }
+                guard historyID != nil || hasBinding else {
+                    try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
+                    continue
+                }
+                if let fingerprint, let standalone = try Int64.fetchOne(db, sql: """
+                    SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? AND fingerprint = ?
+                    ORDER BY playback_detached, id LIMIT 1
+                    """, arguments: [absolute, fingerprint]) {
+                    try LibraryPlaybackStore.mergePlayback(from: fileID, into: standalone, in: db)
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                 } else {
                     try db.execute(sql: """
                         UPDATE media_file SET folder_id = NULL, item_id = NULL, rel_path = ?, state = 'present',
-                            missing_since = NULL WHERE id = ?
+                            missing_since = NULL, playback_detached = 1 WHERE id = ?
                         """, arguments: [absolute, fileID])
                 }
             }
@@ -286,5 +352,19 @@ public actor LibraryFolderStore {
                 try LibrarySchema.rebuildSearchIndex(in: db)
             }
         }
+    }
+
+    private static func overlapSurvivor(
+        at path: String, fingerprint: Data, excluding removed: Int64, in db: Database
+    ) throws -> Int64? {
+        try Int64.fetchOne(db, sql: """
+            SELECT m.id
+            FROM library_folder f JOIN media_file m ON m.folder_id = f.id
+                AND m.rel_path = substr(?, length(rtrim(f.last_known_path, '/')) + 2)
+            WHERE f.enabled = 1 AND f.id != ?
+                AND substr(?, 1, length(rtrim(f.last_known_path, '/')) + 1) = rtrim(f.last_known_path, '/') || '/'
+                AND m.fingerprint = ?
+            ORDER BY m.state != 'present', m.id LIMIT 1
+            """, arguments: [path, removed, path, fingerprint])
     }
 }
