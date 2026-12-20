@@ -78,6 +78,12 @@ extension MediaNameParser {
     private static let alternateTitleMarker = libraryRegex(#"(?i)[. _-]+a[. _]*k[. _]*a[. _-]+"#)
     private static let seasonDirectoryPattern = libraryRegex(#"(?i)^(?:(?:season|saison|stagione|temporada|staffel)[ ._-]*|s)([0-9]{1,2})(?:[ ._-]+(?:français|french|english|hindi|bengali))?$"#)
     private static let folderEpisodePattern = libraryRegex(#"(?i)^(?:episode[ ._-]*|ep[ ._-]*|e)?([0-9]{1,3})(?:$|[. _-])"#)
+    private static let verboseSeasonEpisode = libraryRegex(
+        #"(?i)(?<![\p{L}\p{N}])(?:\([. _-]*)?(?:season|saison|stagione|temporada|staffel|s)[. _-]*([0-9]{1,2})(?![0-9A-Za-z])[. _-]*(?:\(((?:19|20)[0-9]{2})\)[. _-]*)?(?:(?:[0-9]{3,4}p)[. _-]+)?(?:\([. _-]*)?(?:episode|episodio|épisode|folge|ep)[. _-]*([0-9]{1,3})(?![0-9A-Za-z])\)?"#
+    )
+    private static let paddedSeasonEpisode = libraryRegex(
+        #"(?i)(?<![\p{L}\p{N}])s(?=[0-9]{3,}e)0+([0-9]{1,2})e([0-9]{1,3})(?![0-9A-Za-z])"#
+    )
     private static let spacedEpisodePattern = libraryRegex(
         #"(?i)(?<![\p{L}\p{N}])s(?:eason[. _-]*)?([0-9]{1,2})(?:[. _-]+|x)e(?:p(?:isode)?[. _-]*)?([0-9]{1,3})(?![0-9A-Za-z])"#
     )
@@ -146,8 +152,15 @@ extension MediaNameParser {
         let withoutWebsite = replacing(websitePrefix, in: withGroupVerified)
         let cleanedFilename = replacing(leadingReleaseGroup, in: withoutWebsite)
         let hasReleaseGroup = withoutWebsite != cleanedFilename
-        let spaced = spacedEpisodePattern.stringByReplacingMatches(
+        let verbose = verboseSeasonEpisode.stringByReplacingMatches(
             in: cleanedFilename, range: NSRange(cleanedFilename.startIndex..., in: cleanedFilename),
+            withTemplate: "$2 S$1E$3 "
+        )
+        let normalized = paddedSeasonEpisode.stringByReplacingMatches(
+            in: verbose, range: NSRange(verbose.startIndex..., in: verbose), withTemplate: "S$1E$2"
+        )
+        let spaced = spacedEpisodePattern.stringByReplacingMatches(
+            in: normalized, range: NSRange(normalized.startIndex..., in: normalized),
             withTemplate: "S$1E$2"
         )
         let bracketed = bracketedEpisodePattern.stringByReplacingMatches(

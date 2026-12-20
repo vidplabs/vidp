@@ -377,6 +377,24 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(region.season, 13)
     }
 
+    func testVerboseAndZeroPaddedSeasonEpisodeMarkers() {
+        let localized = MediaNameParser.parse(filename: "Cooking Italy - Stagione 6 (2016) 720p Episodio 13.mkv", folders: [])
+        XCTAssertEqual(localized.title, "Cooking Italy")
+        XCTAssertEqual(localized.year, 2016)
+        XCTAssertEqual(localized.season, 6)
+        XCTAssertEqual(localized.episodes, [13])
+
+        let verbose = MediaNameParser.parse(filename: "Example Show (Season 9_ Episode 15)_VP8_360p.webm", folders: [])
+        XCTAssertEqual(verbose.title, "Example Show")
+        XCTAssertEqual(verbose.season, 9)
+        XCTAssertEqual(verbose.episodes, [15])
+
+        let padded = MediaNameParser.parse(filename: "Example.Show.S013E18.720p.WEB-DL.mkv", folders: [])
+        XCTAssertEqual(padded.title, "Example Show")
+        XCTAssertEqual(padded.season, 13)
+        XCTAssertEqual(padded.episodes, [18])
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")
