@@ -395,6 +395,20 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(padded.episodes, [18])
     }
 
+    func testOpaqueMixedCaseEpisodeRequiresTaggedReleaseFolder() {
+        let filename = "Ab7rMp98fZt3hLqYxK14.mkv"
+        let tagged = MediaNameParser.parse(filename: filename, folders: ["Example.Show.S01E14.1080p.WEB-DL-GROUP"])
+        XCTAssertEqual(tagged.title, "Example Show")
+        XCTAssertEqual(tagged.season, 1)
+        XCTAssertEqual(tagged.episodes, [14])
+
+        let plain = MediaNameParser.parse(filename: filename, folders: ["Example Show S01E14"])
+        XCTAssertEqual(plain.title, "Ab7rMp98fZt3hLqYxK14")
+        XCTAssertTrue(plain.episodes.isEmpty)
+        let readable = MediaNameParser.parse(filename: "Holiday1080FinalCut.mkv", folders: ["Example.Show.S01E14.1080p.WEB-DL"])
+        XCTAssertTrue(readable.episodes.isEmpty)
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")

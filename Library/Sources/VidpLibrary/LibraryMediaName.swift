@@ -92,6 +92,9 @@ extension MediaNameParser {
         #"(?i)\b(s[0-9]{1,2})e([0-9]{1,3})[. _-]+(?:and|&)[. _-]+\1e([0-9]{1,3})\b"#
     )
     private static let opaqueEpisodeFile = libraryRegex(#"(?i)^(?:[0-9a-f]{16,}|[0-9]{6}_[0-9]{2})$"#)
+    private static let opaqueMixedCaseFile = libraryRegex(
+        #"^(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[0-9][A-Za-z]+[0-9])[A-Za-z0-9]{18,}$"#
+    )
     private static let compactFolderEpisode = libraryRegex(#"(?i)^[. _-]*\[([0-9]{1,2})([0-9]{2})\](?:$|[. _-])"#)
     private static let styledXEpisode = libraryRegex(#"(?i)\b([0-9]{1,2})(?:[ \t]*×[ \t]*|[ \t]+x[ \t]+|x[ \t]+)([0-9]{1,3})(?![0-9A-Za-z])"#)
     private static let animeDatedAbsolute = libraryRegex(
@@ -367,7 +370,7 @@ extension MediaNameParser {
         // episode number with the surrounding release's metadata.
         var folderAirDate: DateComponents?
         if !personalRecording, episodes.isEmpty, season == nil, date == nil,
-           !matches(opaqueEpisodeFile, in: basename).isEmpty, let nearby {
+           let nearby, looksLikeOpaqueEpisodeFile(basename, releaseFolder: nearby) {
             let release = parseDirectory(name: nearby)
             if let number = release.episode, !release.title.isEmpty {
                 title = release.title
@@ -512,6 +515,14 @@ extension MediaNameParser {
                                 episodeTitle: episodeTitle, tmdbID: tmdbID, imdbID: imdbID,
                                 edition: edition, languages: languages, dualAudio: dualAudio, isExtra: isExtra,
                                 discNumber: disc?.number, discCount: disc?.total, alternativeTitles: alternativeTitles)
+    }
+
+    private static func looksLikeOpaqueEpisodeFile(_ basename: String, releaseFolder: String) -> Bool {
+        if !matches(opaqueEpisodeFile, in: basename).isEmpty { return true }
+        // Mixed-case opaque stems are less clear than hexadecimal names.
+        // Require an independently tagged release folder before using it.
+        return !matches(opaqueMixedCaseFile, in: basename).isEmpty
+            && !matches(technicalBoundary, in: releaseFolder).isEmpty
     }
 
     private static func explicitLibraryEpisodeTitle(after marker: String) -> String? {
