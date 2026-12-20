@@ -43,6 +43,66 @@ final class LibraryScannerTests: XCTestCase {
         XCTAssertTrue(result.files.allSatisfy { $0.fingerprint != nil })
     }
 
+    func testNoKeyScanPersistsMoviesShowsSpecialsAndOtherVideos() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        let paths = ["Example.Movie.2024.mkv", "Example Show/Season 2/02 - Story.mkv",
+                     "Example Show/S02/S02E03E05.mkv", "Example Show/Specials/E01.mkv",
+                     "Home Videos/Family Vacation 2024.mkv"]
+        for path in paths {
+            let url = folder.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try video(url)
+        }
+        _ = try await store.scan()
+        _ = try await store.scan() // Idempotent: no duplicate items, shows, or seasons.
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        try await pool.read { db in
+            XCTAssertEqual(try String.fetchAll(db, sql: "SELECT kind FROM item ORDER BY kind"),
+                           ["episode", "episode", "episode", "movie", "other"])
+            XCTAssertEqual(try String.fetchAll(db, sql: "SELECT title FROM show"), ["Example Show"])
+            XCTAssertEqual(try Int.fetchAll(db, sql: "SELECT number FROM season ORDER BY number"), [0, 2])
+            let entry = try XCTUnwrap(Row.fetchOne(db, sql: """
+                SELECT i.season_number, i.episode_number, i.episode_end, m.parsed
+                FROM media_file m JOIN item i ON i.id = m.item_id WHERE m.rel_path LIKE '%S02E03E05.mkv'
+                """))
+            XCTAssertEqual(entry["season_number"] as Int?, 2)
+            XCTAssertEqual(entry["episode_number"] as Int?, 3)
+            XCTAssertNil(entry["episode_end"] as Int?)
+            let json: String = entry["parsed"]
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+            XCTAssertEqual(payload["episodes"] as? [Int], [3, 5])
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM item WHERE match_state = 'needs_review'"), 0)
+        }
+    }
+
+    func testNoKeyScanRespectsFolderHintAndLockedMetadata() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        try video(folder.appendingPathComponent("Film.mkv"))
+        try video(folder.appendingPathComponent("Show.S02E03.mkv"), size: 1_200_000)
+        _ = try await store.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            try db.execute(sql: """
+                UPDATE item SET title = 'Manual choice', locked = 1, match_state = 'manual'
+                WHERE kind = 'movie';
+                UPDATE library_folder SET content_hint = 'other';
+                """)
+        }
+        _ = try await store.scan()
+        try await pool.read { db in
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT title FROM item WHERE kind = 'movie'"), "Manual choice")
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM item WHERE kind = 'other'"), 1)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM show"), 0)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM season"), 0)
+        }
+    }
+
     func testMovePreservesMediaIDAndPlaybackPosition() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")

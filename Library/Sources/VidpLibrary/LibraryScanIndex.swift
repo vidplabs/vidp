@@ -78,14 +78,16 @@ enum LibraryScanIndex {
         var report = Report()
         var available: [Input] = []
         var scanned: Set<Int64> = []
+        var hints: [Int64: LibraryLocalGrouping.Hint] = [:]
         for input in inputs {
             let result = input.result
             let id = result.root.id
             // The picker can remove or reauthorize a folder while I/O runs.
-            guard try Bool.fetchOne(db, sql: """
-                SELECT EXISTS(SELECT 1 FROM library_folder
-                              WHERE id = ? AND enabled = 1 AND last_known_path = ? AND bookmark = ?)
-                """, arguments: [id, input.registeredPath, input.bookmark]) == true else { continue }
+            guard let hint = try String.fetchOne(db, sql: """
+                SELECT content_hint FROM library_folder
+                WHERE id = ? AND enabled = 1 AND last_known_path = ? AND bookmark = ?
+                """, arguments: [id, input.registeredPath, input.bookmark]) else { continue }
+            hints[id] = LibraryLocalGrouping.Hint(rawValue: hint) ?? .mixed
 
             if result.reachable {
                 available.append(input)
@@ -430,6 +432,9 @@ enum LibraryScanIndex {
                     """, arguments: [entry.root.id, file.path, file.size, file.mtime, file.resourceID,
                                       file.fingerprint, timestamp, !fullyObserved])
             }
+            let mediaID = matchID ?? db.lastInsertedRowID
+            try LibraryLocalGroupingStore.assign(mediaID: mediaID, path: file.path,
+                folderName: entry.root.url.lastPathComponent, hint: hints[entry.root.id] ?? .mixed, in: db)
         }
         report.indexed = currentByAbsolute.count
 
@@ -448,13 +453,23 @@ enum LibraryScanIndex {
             try db.execute(sql: """
                 UPDATE media_file SET state = 'ignored'
                 WHERE folder_id = ? AND state = 'missing' AND missing_since <= ?
-                  AND (item_id IS NOT NULL OR EXISTS (SELECT 1 FROM playback_state WHERE media_file_id = media_file.id))
+                  AND (EXISTS (SELECT 1 FROM item WHERE id = media_file.item_id
+                             AND (local_grouping = 0 OR locked = 1 OR provider IS NOT NULL OR match_state = 'manual'))
+                       OR EXISTS (SELECT 1 FROM playback_state WHERE media_file_id = media_file.id))
                 """, arguments: [id, deadline])
             try db.execute(sql: """
                 DELETE FROM media_file WHERE folder_id = ? AND state = 'missing' AND missing_since <= ?
                 """, arguments: [id, deadline])
             try db.execute(sql: "UPDATE library_folder SET last_scan_at = ? WHERE id = ?", arguments: [timestamp, id])
         }
+        try db.execute(sql: """
+            DELETE FROM item WHERE local_grouping = 1 AND locked = 0 AND provider IS NULL AND match_state != 'manual'
+              AND NOT EXISTS (SELECT 1 FROM media_file WHERE item_id = item.id);
+            DELETE FROM season WHERE show_id IN (SELECT id FROM show WHERE local_group_key IS NOT NULL AND provider IS NULL)
+              AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = season.show_id AND season_number = season.number);
+            DELETE FROM show WHERE local_group_key IS NOT NULL AND provider IS NULL
+              AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = show.id);
+            """)
         return report
     }
 

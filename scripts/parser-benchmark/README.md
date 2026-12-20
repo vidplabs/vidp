@@ -202,3 +202,12 @@ These are policy differences, not a claim that every remaining miss falls
 outside scope. Other mismatches still need general parsing rules or stronger
 independent labels. Neither the broad run nor the six archive tests satisfies
 the 95% CI acceptance criterion.
+
+### Offline Library grouping
+
+Run `./scripts/benchmark-observed-parser.sh --grouping --gate` to test the production
+classifier without a network or metadata key. The source-backed labels in the same
+manifest are the ground truth: movies, TV episodes, and Other Videos (recordings and
+extras). For TV, the show title, season, episode list, and air date must also match.
+The grouping score is separate from exact filename parsing and must independently meet
+the 95% threshold on at least 300 records.
