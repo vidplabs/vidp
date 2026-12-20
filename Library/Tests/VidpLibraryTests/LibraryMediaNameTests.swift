@@ -358,6 +358,26 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertTrue(unrelated.episodes.isEmpty)
     }
 
+    func testNumericShowTitleDoesNotOverrideExplicitEpisode() {
+        let explicit = MediaNameParser.parse(filename: "24.S01E03.mkv", folders: ["24", "Season 01"])
+        XCTAssertEqual(explicit.title, "24")
+        XCTAssertEqual(explicit.season, 1)
+        XCTAssertEqual(explicit.episodes, [3])
+        let contextual = MediaNameParser.parse(filename: "03.mkv", folders: ["24", "Season 01"])
+        XCTAssertEqual(contextual.title, "24")
+        XCTAssertEqual(contextual.season, 1)
+        XCTAssertEqual(contextual.episodes, [3])
+    }
+
+    func testTheatricalEditionIsNotALanguage() {
+        let tagged = MediaNameParser.parse(filename: "Example.Movie.2024.Theatrical.English.mkv", folders: [])
+        XCTAssertEqual(tagged.edition, "Theatrical")
+        XCTAssertEqual(tagged.languages, ["English"])
+        let cut = MediaNameParser.parse(filename: "Example.Movie.2024.Theatrical.Cut.English.mkv", folders: [])
+        XCTAssertEqual(cut.edition, "Theatrical Cut")
+        XCTAssertEqual(cut.languages, ["English"])
+    }
+
     func testExplicitEditionAndFolderEpisodeHintsPreserveTheDisplayTitle() {
         let edition = MediaNameParser.parse(filename: "Baraka_Edition_Collector.avi", folders: [])
         XCTAssertEqual(edition.title, "Baraka")

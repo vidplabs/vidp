@@ -330,7 +330,8 @@ extension MediaNameParser {
             season = seasonFolder
             episodes = [number]
             isExtra = true
-        } else if let contextualEpisode = contextualEpisode ?? compactNumber
+        } else if legacy.episode == nil,
+                  let contextualEpisode = contextualEpisode ?? compactNumber
                     ?? compactShowEpisode(in: basename, show: meaningfulShowFolder),
                   let seasonFolder, let meaningfulShowFolder {
             let showName = parseDirectory(name: meaningfulShowFolder)
@@ -535,7 +536,7 @@ extension MediaNameParser {
         for tag in metadata.compactMap({ $0[1] }) {
             let value = tag.replacingOccurrences(of: #"[. _-]+"#, with: " ", options: .regularExpression).lowercased()
             if value == "dual audio" { dualAudio = true }
-            else if value.contains("cut") || value.hasPrefix("extended") || value.contains("collector") {
+            else if value == "theatrical" || value.contains("cut") || value.hasPrefix("extended") || value.contains("collector") {
                 let label = value.hasPrefix("director") ? "Director’s Cut" : value.capitalized
                 edition = edition ?? label
             }
