@@ -152,6 +152,21 @@ conventions. Duplicate edits and dubs, clips or surviving fragments, and
 inconsistent or unverifiable release years were excluded; files remaining
 after provenance checks are retained regardless of score.
 
+### Recording-label batch
+
+Sampled every sixth result in fixed identifier-sorted, 96-record Archive
+windows: A/V Geeks and Prelinger educational first windows, home-movie
+records outside Prelinger (page five), and Prelinger home movies (page
+six). Verified a single original file and the public item description.
+Sample distinct archival shorts and recorded screenings rather than
+adding lots of near-identical screenings from the same playlist. Exclude
+conflicting/no metadata and professionally edited or composite reels
+from the home-movie slice; cap additional wholly opaque Prelinger
+identifiers at 13. This keeps both descriptive travel and event
+filenames and opaque archive labels. `Home Videos` is declared test
+context; the offline label should remain recognizable without a guessed
+movie year or episode. No private home videos or video contents are used.
+
 ## Known differences between upstream labels and Vidp policy
 
 Do not remove these rows from the broad benchmark or count them as passes:
