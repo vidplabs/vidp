@@ -237,6 +237,33 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(bracketed.episodeTitle, "In Camelot")
     }
 
+    func testBracketedEpisodeMarkersKeepTheirTokenBoundaries() {
+        let airDate = DateComponents(year: 2024, month: 5, day: 1)
+        for (open, close) in [("[", "]"), ("(", ")")] {
+            for (marker, episodes) in [("S01E03", [3]), ("1x03", [3]), ("S01E03-E05", [3, 4, 5])] {
+                for (prefix, folders) in [
+                    ("Example.Show", []), ("Example Show - ", []),
+                    ("[ReleaseGroup]", ["Example Show", "Season 01"]),
+                    ("", ["Example Show", "Season 01"])
+                ] {
+                    for (suffix, subtitle, date) in [
+                        (".1080p", nil, nil),
+                        ("1080p", nil, nil),
+                        (" - The Return - 2024-05-01", "The Return" as String?, airDate as DateComponents?)
+                    ] {
+                        let file = prefix + open + marker + close + suffix + ".mkv"
+                        let result = MediaNameParser.parse(filename: file, folders: folders)
+                        XCTAssertEqual(result.title, "Example Show", file)
+                        XCTAssertEqual(result.season, 1, file)
+                        XCTAssertEqual(result.episodes, episodes, file)
+                        XCTAssertEqual(result.episodeTitle, subtitle, file)
+                        XCTAssertEqual(result.airDate, date, file)
+                    }
+                }
+            }
+        }
+    }
+
     func testDateEpisodesValidateTheCalendar() {
         let date = MediaNameParser.parse(filename: "The Daily Show.2024.02.29.1080p.mkv", folders: [])
         XCTAssertEqual(date.title, "The Daily Show")

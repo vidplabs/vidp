@@ -121,7 +121,9 @@ extension MediaNameParser {
     private static let spacedEpisodePattern = libraryRegex(
         #"(?i)(?<![\p{L}\p{N}])s(?:eason[. _-]*)?([0-9]{1,2})(?:[. _-]+|x)e(?:p(?:isode)?[. _-]*)?([0-9]{1,3})(?![0-9A-Za-z])"#
     )
-    private static let bracketedEpisodePattern = libraryRegex(#"(?i)(?:\[|\()(s[0-9]{1,2}e[0-9]{1,3}|[0-9]{1,2}x[0-9]{1,3})(?:\]|\))"#)
+    private static let bracketedEpisodePattern = libraryRegex(
+        #"(?i)[\[(](s[0-9]{1,2}e[0-9]{1,3}(?:(?:[-+]e?|[.]?e)[0-9]{1,3})*|[0-9]{1,2}x[0-9]{1,3}(?:x[0-9]{1,3})*)[\])]"#
+    )
     private static let joinedSeasonEpisode = libraryRegex(
         #"(?i)(?<![\p{L}\p{N}])(s[0-9]{1,2})e([0-9]{1,3})[. _-]+(?:and|&)[. _-]+\1e([0-9]{1,3})(?![\p{L}\p{N}])"#
     )
@@ -627,8 +629,6 @@ extension MediaNameParser {
         (verboseSeasonEpisode, "$2 S$1E$3 "),
         (paddedSeasonEpisode, "S$1E$2"),
         (spacedEpisodePattern, "S$1E$2"),
-        (bracketedEpisodePattern, "$1"),
-        (joinedSeasonEpisode, "$1E$2E$3"),
         (styledXEpisode, "S$1E$2")
     ]
 
@@ -641,12 +641,34 @@ extension MediaNameParser {
         let withoutWebsite = replacing(websitePrefix, in: withGroupVerified)
         let withoutCodecPair = replacing(leadingCodecPair, in: withoutWebsite)
         let release = matches(technicalBoundary, in: withoutCodecPair).isEmpty ? withoutWebsite : withoutCodecPair
-        let cleaned = replacing(leadingReleaseGroup, in: release)
-        let normalized = episodeNormalizations.reduce(cleaned) { value, entry in
+        let prepared = episodeNormalizations.reduce(release) { value, entry in
             entry.0.stringByReplacingMatches(in: value, range: NSRange(value.startIndex..., in: value),
                                              withTemplate: entry.1)
         }
-        return (normalized, release != cleaned)
+        // Unwrap before detecting release groups: a bracketed episode at the
+        // start is file metadata, not a release-group name.
+        let marked = unwrapBracketedEpisodes(in: prepared)
+        let cleaned = replacing(leadingReleaseGroup, in: marked)
+        let normalized = joinedSeasonEpisode.stringByReplacingMatches(
+            in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned), withTemplate: "$1E$2E$3")
+        return (normalized, marked != cleaned)
+    }
+
+    private static func unwrapBracketedEpisodes(in value: String) -> String {
+        let range = NSRange(value.startIndex..., in: value)
+        let result = NSMutableString(string: value)
+        func separator(_ character: Character) -> Bool { character.isWhitespace || "._-".contains(character) }
+        for match in bracketedEpisodePattern.matches(in: value, range: range).reversed() {
+            guard let wrapped = Range(match.range, in: value), let inner = Range(match.range(at: 1), in: value),
+                  (value[wrapped.lowerBound] == "[") == (value[value.index(before: wrapped.upperBound)] == "]")
+            else { continue }
+            let before = wrapped.lowerBound != value.startIndex
+                && !separator(value[value.index(before: wrapped.lowerBound)])
+            let after = wrapped.upperBound != value.endIndex && !separator(value[wrapped.upperBound])
+            let token = (before ? " " : "") + value[inner] + (after ? " " : "")
+            result.replaceCharacters(in: match.range, with: token)
+        }
+        return result as String
     }
 
     private static func corroboratedCompactEpisode(in basename: String, folder: String) ->
