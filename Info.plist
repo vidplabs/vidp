@@ -49,6 +49,16 @@
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2026 Md Mostafijur Rahman</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Vidp can find videos in Desktop when you add it to your Library.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Vidp can find videos in Downloads when you add it to your Library.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Vidp can find videos on removable drives you add to your Library.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Vidp can find videos in network folders you add to your Library.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Vidp can find videos in Documents folders you add to your Library.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>SUEnableAutomaticChecks</key>
