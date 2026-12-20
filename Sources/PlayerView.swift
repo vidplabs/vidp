@@ -17,6 +17,9 @@ final class PlayerView: NSView {
     private var currentMedia: MediaInfo?
     private var lastPaused: Bool?
     private var pendingSkipSeconds: Double?
+    private var pendingPlaybackCheckpoint = false
+    var onSeekRequested: (() -> Void)?
+    var onSeekFinished: (() -> Void)?
     private var playbackBackend: PlayerViewBackend!
     private var playbackEngine: PlaybackEngine!
 
@@ -231,6 +234,7 @@ final class PlayerView: NSView {
     fileprivate func stopBackend() {
         guard let mpv else { return }
         pendingSkipSeconds = nil
+        pendingPlaybackCheckpoint = false
         "stop".withCString { cmd in
             var args: [UnsafePointer<CChar>?] = [cmd, nil]
             mpv_command(mpv, &args)
@@ -321,7 +325,7 @@ final class PlayerView: NSView {
 
     fileprivate func seekBackend(seconds: Double) {
         guard let mpv else { return }
-        let result = String(seconds).withCString { val in
+        let result: Int32 = String(seconds).withCString { val in
             "seek".withCString { cmd in
                 "relative".withCString { flag in
                     var args: [UnsafePointer<CChar>?] = [cmd, val, flag, nil]
@@ -329,7 +333,11 @@ final class PlayerView: NSView {
                 }
             }
         }
-        if result >= 0, fileLoaded { pendingSkipSeconds = seconds }
+        if result >= 0, fileLoaded {
+            pendingSkipSeconds = seconds
+            pendingPlaybackCheckpoint = true
+            onSeekRequested?()
+        }
         emitStateChange()
     }
 
@@ -357,15 +365,25 @@ final class PlayerView: NSView {
     fileprivate func seekAbsoluteBackend(_ seconds: Double) {
         guard let mpv else { return }
         pendingSkipSeconds = nil
-        String(seconds).withCString { val in
+        let result: Int32 = String(seconds).withCString { val in
             "seek".withCString { cmd in
                 "absolute".withCString { flag in
                     var args: [UnsafePointer<CChar>?] = [cmd, val, flag, nil]
-                    mpv_command(mpv, &args)
+                    return mpv_command(mpv, &args)
                 }
             }
         }
+        if result >= 0, fileLoaded {
+            pendingPlaybackCheckpoint = true
+            onSeekRequested?()
+        }
         emitStateChange()
+    }
+
+    var actualPlaybackPath: String? {
+        guard let mpv, let path = mpv_get_property_string(mpv, "path") else { return nil }
+        defer { mpv_free(path) }
+        return String(cString: path)
     }
 
     func boolProperty(_ name: String) -> Bool? {
@@ -386,7 +404,8 @@ final class PlayerView: NSView {
         mpv_set_option_string(mpv, "vo", "libmpv")
         mpv_set_option_string(mpv, "hwdec", "videotoolbox")
         mpv_set_option_string(mpv, "keep-open", "always")
-        mpv_set_option_string(mpv, "save-position-on-quit", "yes")
+        mpv_set_option_string(mpv, "save-position-on-quit", "no")
+        mpv_set_option_string(mpv, "resume-playback", "no")
         AppSettings.applyOptions(to: mpv)
 
         guard mpv_initialize(mpv) >= 0 else {
@@ -447,6 +466,7 @@ final class PlayerView: NSView {
     fileprivate func loadBackend(path: String) {
         guard let mpv else { return }
         pendingSkipSeconds = nil
+        pendingPlaybackCheckpoint = false
         fileLoaded = true
         currentPath = path
         currentMedia = MediaInfo(url: URL(fileURLWithPath: path))
@@ -538,8 +558,7 @@ final class PlayerView: NSView {
         }
     }
 
-    private func restoreSavedTracks() {
-        guard let path = currentPath else { return }
+    func restoreSavedTracks(audio: Int? = nil, subtitle: Int? = nil, restoreAudio: Bool = true, restoreSubtitle: Bool = true) {
         let defaults = UserDefaults.standard
         // Saved aid/sid from another file may not exist here; a nonexistent id
         // leaves mpv with no track selected (silent / missing subs). Only restore
@@ -551,15 +570,13 @@ final class PlayerView: NSView {
                 ($0["type"] as? String) == type && ($0["id"] as? Int64) == Int64(id)
             }
         }
-        if let sub = (defaults.object(forKey: "sid:\(path)") as? Int)
-            ?? (defaults.object(forKey: "sid:last") as? Int),
-            exists(type: "sub", id: sub)
+        if restoreSubtitle, let sub = [subtitle, defaults.object(forKey: "sid:last") as? Int]
+            .compactMap({ $0 }).first(where: { exists(type: "sub", id: $0) })
         {
             setTrack("sid", id: sub)
         }
-        if let audio = (defaults.object(forKey: "aid:\(path)") as? Int)
-            ?? (defaults.object(forKey: "aid:last") as? Int),
-            exists(type: "audio", id: audio)
+        if restoreAudio, let audio = [audio, defaults.object(forKey: "aid:last") as? Int]
+            .compactMap({ $0 }).first(where: { exists(type: "audio", id: $0) })
         {
             setTrack("aid", id: audio)
         }
@@ -608,7 +625,14 @@ final class PlayerView: NSView {
                         }
                     }
                 case MPV_EVENT_PLAYBACK_RESTART:
-                    DispatchQueue.main.async { [weak self] in self?.reportFinishedSkip() }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        self.reportFinishedSkip()
+                        if self.fileLoaded, self.pendingPlaybackCheckpoint, self.boolProperty("seeking") != true {
+                            self.pendingPlaybackCheckpoint = false
+                            self.onSeekFinished?()
+                        }
+                    }
                 case MPV_EVENT_END_FILE:
                     if let endFile = event.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
                         // Only errors surface here; natural EOF arrives via eof-reached,
@@ -623,8 +647,9 @@ final class PlayerView: NSView {
                     }
                 case MPV_EVENT_FILE_LOADED:
                     DispatchQueue.main.async {
-                        if let media = self?.currentMedia {
-                            self?.playbackBackend.eventHandler?(.mediaLoaded(media))
+                        if let self, let media = self.currentMedia,
+                           let expected = self.currentPath, self.actualPlaybackPath == expected {
+                            self.playbackBackend.eventHandler?(.mediaLoaded(media))
                         }
                     }
                 case MPV_EVENT_SHUTDOWN:
@@ -668,7 +693,6 @@ final class PlayerView: NSView {
         switch event {
         case .mediaLoaded:
             lastPaused = boolProperty("pause") ?? true
-            restoreSavedTracks()
             delegate?.playerDidFileLoad()
         case .stateChanged(let state):
             // Use mpv's live pause state. Commands such as volume or seek also emit

@@ -43,6 +43,7 @@ let package = Package(
             dependencies: [
                 "CMPV",
                 "CPIP",
+                "VidpLibrary",
                 .product(name: "VidpEngine", package: "vingine"),
                 .product(name: "Sparkle", package: "Sparkle"),
             ],

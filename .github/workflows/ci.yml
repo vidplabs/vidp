@@ -72,6 +72,10 @@ jobs:
           RES=vidp.app/Contents/Resources
           test -s "$RES/licenses/vingine/LICENSE"
           test -s "$RES/licenses/vingine/REVISION"
+          test -s "$RES/licenses/grdb/LICENSE"
+          test -s "$RES/licenses/grdb/REVISION"
+          test -s "$RES/GRDB_GRDB.bundle/Contents/Resources/PrivacyInfo.xcprivacy" ||
+            test -s "$RES/GRDB_GRDB.bundle/PrivacyInfo.xcprivacy"
           test -s "$RES/SOURCES.txt"
           grep -Fq 'GPL-2.0-or-later AND LGPL-2.1-or-later' "$RES/LICENSES.md"
           codesign --verify --deep --strict vidp.app
@@ -87,6 +91,7 @@ jobs:
             vidp.app/Contents/Resources/LICENSES.md
             vidp.app/Contents/Resources/SOURCE-OFFER.md
             vidp.app/Contents/Resources/licenses/vingine/
+            vidp.app/Contents/Resources/licenses/grdb/
             bundle-licence-files.txt
           if-no-files-found: error
 

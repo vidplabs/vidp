@@ -6,6 +6,7 @@ import MediaPlayer
 import Sparkle
 import UniformTypeIdentifiers
 import CMPV
+import VidpLibrary
 #if canImport(CPIP)
 import CPIP
 #endif
@@ -25,6 +26,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var isPaused = true
     private var currentFilePath: String?
     private var positionTimer: Timer?
+    private let playbackLibrary = LibraryPlaybackSession()
+    private var savedQueuePositions: [String: Double] = [:]
+    private var playbackLoad = UUID()
+    private var resumeGate = PlaybackResumeGate()
+    private var applyingSavedSeek = false
+    private var chosenTracks: Set<LibraryPlaybackSession.Track> = []
+    private var lastPlaybackDuration: Double?
+    private var waitingForPlaybackFlush = false
     private var pendingFilePaths: [String] = []
     private var explicitPlaylist: [HUDPlaylistSource]?
     private var reopenQueueAfterLoad = false
@@ -83,6 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         #endif
 
         setupMainMenu()
+        playbackLibrary.prepare()
 
         playerView = PlayerView(frame: .zero)
 
@@ -139,7 +149,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
         hudOverlay.onBack = { [weak self] in self?.closeCurrentVideo() }
         hudOverlay.onSupport = { [weak self] in self?.showSupportDialog() }
-        hudOverlay.queueSnapshot = { [weak self] in self?.currentQueueSnapshot() }
+        playerView.onSeekRequested = { [weak self] in
+            guard let self, !self.applyingSavedSeek else { return }
+            self.resumeGate.startUserSeek()
+        }
+        playerView.onSeekFinished = { [weak self] in
+            guard let self else { return }
+            self.resumeGate.completeSeek()
+            self.savePosition()
+        }
+        hudOverlay.onScrubEnded = { [weak self] in self?.savePosition() }
+        hudOverlay.onTrackSelected = { [weak self] property, id in
+            self?.saveTrack(property: property, id: id)
+        }
+        hudOverlay.queueSnapshot = { [weak self] in
+            guard let self, let snapshot = self.currentQueueSnapshot() else { return nil }
+            self.loadQueuePositions(paths: snapshot.items.map(\.path))
+            return snapshot
+        }
         hudOverlay.onQueueSelection = { [weak self] path in
             guard let self, let item = self.currentQueueSnapshot()?.items.first(where: { $0.path == path && !$0.isPlaying })
             else { return }
@@ -937,8 +964,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             isOnFullscreenSpace: window.isOnActiveSpace
         )
         if isAutomaticPiP && !keepAutomaticPiP { exitPiP() }
-        recordQueueDeparture()
         savePosition()
+        recordQueueDeparture()
+        resetPlaybackLoad()
         // Capture the homepage size only when opening from it while windowed;
         // overwriting here with a video-sized or fullscreen frame is what leaked
         // the video size into the homepage.
@@ -975,9 +1003,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func closeCurrentVideo() {
-        recordQueueDeparture()
-        if isAutomaticPiP { exitPiP() }
         savePosition()
+        recordQueueDeparture()
+        resetPlaybackLoad()
+        if isAutomaticPiP { exitPiP() }
         saveVolume()
         positionTimer?.invalidate()
         playerView.stop()
@@ -1066,33 +1095,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                                         duration: playerView.doubleProperty("duration"), reachedEnd: reachedEnd)
     }
 
-    private func savePosition() {
-        guard let path = currentFilePath, let playerView else { return }
-        guard let pos = playerView.doubleProperty("time-pos"),
-              let dur = playerView.doubleProperty("duration"), dur > 0 else { return }
-        // Don't save if near the end (within 2s) — reopen will start fresh
-        guard dur - pos > 2 else {
-            UserDefaults.standard.removeObject(forKey: "pos:\(path)")
-            return
-        }
-        UserDefaults.standard.set(pos, forKey: "pos:\(path)")
+    private func resetPlaybackLoad() {
+        playbackLoad = UUID()
+        resumeGate = PlaybackResumeGate()
+        applyingSavedSeek = false
+        chosenTracks.removeAll()
+        lastPlaybackDuration = nil
+        savedQueuePositions.removeAll()
     }
 
-    private func restorePosition(for path: String) {
-        guard let playerView else { return }
-        let key = "pos:\(path)"
-        guard let saved = UserDefaults.standard.object(forKey: key) as? Double else { return }
-        // Seek after a brief delay so mpv has time to settle
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            playerView.seekAbsolute(saved)
+    private func savePosition(reachedEnd: Bool = false) {
+        guard let path = loadedQueuePath, path == currentFilePath, path == playerView?.actualPlaybackPath,
+              reachedEnd || (resumeGate.canCheckpoint && hudOverlay?.isDraggingProgress != true
+                  && playerView?.boolProperty("seeking") != true),
+              let duration = playerView?.doubleProperty("duration") ?? lastPlaybackDuration,
+              duration.isFinite, duration > 0 else { return }
+        lastPlaybackDuration = duration
+        guard let position = reachedEnd ? duration : playerView?.doubleProperty("time-pos"),
+              position.isFinite, position >= 0 else { return }
+        savedQueuePositions[path] = min(position, duration)
+        playbackLibrary.savePosition(path: path, position: position, duration: duration)
+    }
+
+    private func saveTrack(property: String, id: Int) {
+        guard let path = loadedQueuePath, path == currentFilePath, path == playerView?.actualPlaybackPath,
+              property == "aid" || property == "sid" else { return }
+        let track: LibraryPlaybackSession.Track = property == "aid" ? .audio : .subtitle
+        chosenTracks.insert(track)
+        playbackLibrary.saveTrack(path: path, track: track, id: id)
+    }
+
+    private func restorePlayback(for path: String) {
+        let load = playbackLoad
+        playerView.restoreSavedTracks()
+        // Playback proceeds immediately. Never apply a stale resume if storage
+        // is slow, a newer file has opened, or the viewer already sought.
+        let deadline = DispatchTime.now() + 1
+        playbackLibrary.load(paths: [path]) { [weak self] states in
+            guard let self, self.playbackLoad == load, self.loadedQueuePath == path,
+                  self.playerView.actualPlaybackPath == path else { return }
+            let state = states?[path]
+            if let state, self.savedQueuePositions[path] == nil {
+                self.savedQueuePositions[path] = state.position
+            }
+            let isTimely = DispatchTime.now() <= deadline
+            let position = state?.resumePosition ?? 0
+            let duration = self.playerView.doubleProperty("duration")
+            // Legacy positions have no saved duration. Apply the watched rule
+            // using the loaded file before deciding whether a resume is usable.
+            let hasBookmark = position > 0 && (state?.duration != nil
+                || (duration.map { $0 <= 0 || (position / $0 < 0.9 && $0 - position >= 180) } ?? true))
+            let shouldSeek = self.resumeGate.resolveLookup(succeeded: states != nil,
+                hasBookmark: hasBookmark, beforeDeadline: isTimely, scrubbing: self.hudOverlay.isDraggingProgress)
+            if isTimely, let state {
+                self.playerView.restoreSavedTracks(audio: state.audioTrackID, subtitle: state.subtitleTrackID,
+                    restoreAudio: !self.chosenTracks.contains(.audio),
+                    restoreSubtitle: !self.chosenTracks.contains(.subtitle))
+            }
+            if shouldSeek {
+                self.applyingSavedSeek = true
+                defer { self.applyingSavedSeek = false }
+                self.playerView.seekAbsolute(position)
+            }
+        }
+    }
+
+    private func loadQueuePositions(paths: [String]) {
+        let load = playbackLoad
+        playbackLibrary.load(paths: paths) { [weak self] states in
+            guard let self, let states, self.playbackLoad == load, self.hudOverlay.isQueueOpen else { return }
+            for (path, state) in states where self.savedQueuePositions[path] == nil {
+                self.savedQueuePositions[path] = state.position
+            }
+            if let snapshot = self.currentQueueSnapshot() { self.hudOverlay.updateQueueSnapshot(snapshot) }
         }
     }
 
     private func startPositionTimer() {
         positionTimer?.invalidate()
-        positionTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.savePosition()
-            self?.updateNowPlayingInfo()
+        positionTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.playerView?.boolProperty("pause") == false { self.savePosition() }
+            self.updateNowPlayingInfo()
         }
     }
 
@@ -1114,6 +1198,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         !isPiPActive
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if waitingForPlaybackFlush { return .terminateLater }
+        savePosition()
+        positionTimer?.invalidate()
+        waitingForPlaybackFlush = true
+        let finish: () -> Void = { [weak self, weak sender] in
+            guard let self, self.waitingForPlaybackFlush else { return }
+            self.waitingForPlaybackFlush = false
+            sender?.reply(toApplicationShouldTerminate: true)
+        }
+        // AppKit can run a modal loop while waiting for .terminateLater.
+        // Main-queue blocks cannot reenter a quit initiated on that queue.
+        let modes: [RunLoop.Mode] = [.default, .modalPanel, .eventTracking]
+        let timeout = Timer(timeInterval: 1, repeats: false) { _ in finish() }
+        for mode in modes { RunLoop.main.add(timeout, forMode: mode) }
+        playbackLibrary.flush {
+            RunLoop.main.perform(inModes: modes) { finish() }
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         spaceChangeTimer?.invalidate()
@@ -1128,7 +1233,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
         positionTimer?.invalidate()
         recordQueueDeparture()
-        savePosition()
         saveVolume()
     }
 
@@ -1182,6 +1286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     func playerDidUpdatePlaybackState(isPaused: Bool) {
         self.isPaused = isPaused
+        if isPaused { savePosition() }
         pipController?.playing = !isPaused
         hudOverlay.setPaused(isPaused)
         updateSleepActivity(paused: isPaused)
@@ -1205,6 +1310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     func playerDidEncounterError(_ message: String) {
         NSLog("vidp playback error: \(message)")
         loadedQueuePath = nil
+        resetPlaybackLoad()
         if isAutomaticPiP { exitPiP() }
         hudVideoClick.cancel()
         hudOverlay.setFileLoaded(false)
@@ -1220,6 +1326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             revealHomepage()
             return
         }
+        savePosition(reachedEnd: true)
         recordQueueDeparture(reachedEnd: true)
         guard playAdjacent(offset: 1) else {
             closeCurrentVideo()
@@ -1275,18 +1382,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private func currentQueueSnapshot() -> HUDQueueSnapshot? {
         guard let currentFilePath else { return nil }
         let paths = adjacentFiles()?.0 ?? [currentFilePath]
-        let savedPositions = paths.reduce(into: [String: Double]()) { result, path in
-            result[path] = UserDefaults.standard.object(forKey: "pos:\(path)") as? Double
-        }
         return HUDQueueSnapshot(paths: paths, currentPath: currentFilePath,
-                                progress: queueProgress.fractions, savedPositions: savedPositions)
+                                progress: queueProgress.fractions, savedPositions: savedQueuePositions)
     }
 
     func playerDidFileLoad() {
-        guard let path = currentFilePath else { return }
-        if playerView.currentPath == path {
-            loadedQueuePath = path
-        }
+        guard let path = currentFilePath, playerView.currentPath == path else { return }
+        loadedQueuePath = path
+        lastPlaybackDuration = playerView.doubleProperty("duration")
+        restorePlayback(for: path)
         hudOverlay.setFileLoaded(true)
         hudOverlay.refreshTrackButtons()
         if reopenQueueAfterLoad {
@@ -1295,7 +1399,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
         hudOverlay.updateDockVolume(Int(playerView.doubleProperty("volume") ?? 100),
                                     muted: playerView.boolProperty("mute") ?? false)
-        restorePosition(for: path)
         if let item = pendingPlaylistFeedback, item.path == path {
             pendingPlaylistFeedback = nil
             hudOverlay.showStateFeedback("Playing · \(item.title)", symbol: "play.fill")
