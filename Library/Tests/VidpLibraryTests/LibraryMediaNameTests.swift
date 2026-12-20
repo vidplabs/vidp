@@ -477,6 +477,27 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertTrue(ambiguous.episodes.isEmpty)
     }
 
+    func testTrailerFolderAndDuplicateEpisodeOrdinalSupplyIndependentEvidence() {
+        let trailer = MediaNameParser.parse(filename: "03 A Movie (1985) TV Spot.mp4", folders: ["A Movie", "Trailers"])
+        XCTAssertEqual(trailer.title, "A Movie")
+        XCTAssertEqual(trailer.year, 1985)
+        XCTAssertTrue(trailer.isExtra)
+
+        let numericTitle = MediaNameParser.parse(filename: "12 Angry Men (1957) Trailer.mp4", folders: ["Trailers"])
+        XCTAssertEqual(numericTitle.title, "12 Angry Men")
+        XCTAssertTrue(numericTitle.isExtra)
+        let unresolved = MediaNameParser.parse(filename: "03-A Movie.mpg", folders: ["Movies"])
+        XCTAssertEqual(unresolved.title, "03-A Movie")
+        XCTAssertFalse(unresolved.isExtra)
+
+        let indexed = MediaNameParser.parse(filename: "03-Example Show - S01E03 - The Return.mp4", folders: [])
+        XCTAssertEqual(indexed.title, "Example Show")
+        XCTAssertEqual(indexed.episodes, [3])
+        let different = MediaNameParser.parse(filename: "04-Example Show - S01E03 - The Return.mp4", folders: [])
+        XCTAssertEqual(different.title, "04-Example Show")
+        XCTAssertEqual(different.episodes, [3])
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")

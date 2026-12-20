@@ -44,7 +44,8 @@ the source metadata and the media rights notices.
 
 `scripts/benchmark-observed-parser.sh` runs the checked-in, source-linked
 manifest offline. The six archive cases above are the original seed; the
-first metadata batch is also preliminary, not a representative score. For these labeled records, missing fields are
+first metadata batch brings coverage to 38 cases (32 pass). This is still
+a preliminary result, not a representative score. For these labeled records, missing fields are
 assertions that the parser should not invent a value. In particular, an
 absolute episode without an identified season must not become season 1.
 

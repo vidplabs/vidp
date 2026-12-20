@@ -59,6 +59,15 @@ extension MediaNameParser {
     private static let pairedReleaseGroup = libraryRegex(#"(?i)-(?:([a-z][a-z0-9]{1,19}))$"#)
     private static let numberedHyphenatedShow = libraryRegex(#"^[\p{L}\p{M}]+-[0-9]{1,3}$"#)
     private static let releaseYear = libraryRegex(#"(?:[. _-]?)\(((?:19|20)[0-9]{2})\)(?=$|[. _-])"#)
+    private static let singleDigitOrdinal = libraryRegex(
+        #"^(0[1-9])[. _-]+(?=[\p{L}\p{N}])"#
+    )
+    private static let confirmedEpisodeOrdinal = libraryRegex(
+        #"(?i)^(0[1-9])[. _-]+.+?[. _-]+s[0-9]{1,2}e\1(?![0-9A-Za-z])"#
+    )
+    private static let trailerSuffix = libraryRegex(
+        #"(?i)[. _-]+(?:trailer|tv[. _-]+spot)$"#
+    )
     private static let websitePrefix = libraryRegex(#"(?i)^www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+[. _]+-[. _]+"#)
     private static let leadingCodecPair = libraryRegex(
         #"(?i)^(?:[hx]26[45])[. _]+-[. _]+(?:hevc|avc)[. _-]+(?=[\p{L}\p{N}])"#
@@ -175,7 +184,12 @@ extension MediaNameParser {
         let identifiers = components.reversed().flatMap { matches(identifierPattern, in: $0) }
         let tmdbID = identifiers.lazy.compactMap { $0[1].flatMap(Int.init) }.first
         let imdbID = identifiers.lazy.compactMap { $0[2]?.lowercased() }.first
-        let originalFilename = removeIdentifiers(filename)
+        let trailerFolder = folders.last.map(removeIdentifiers).map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "trailers"
+        } ?? false
+        let unmarkedFilename = removeIdentifiers(filename)
+        let originalFilename = trailerFolder || !matches(confirmedEpisodeOrdinal, in: unmarkedFilename).isEmpty
+            ? replacing(singleDigitOrdinal, in: unmarkedFilename) : unmarkedFilename
         let withGroupVerified = removeConfirmedReleasePrefix(originalFilename, folder: folders.last)
         let withoutWebsite = replacing(websitePrefix, in: withGroupVerified)
         let withoutCodecPair = replacing(leadingCodecPair, in: withoutWebsite)
@@ -544,6 +558,11 @@ extension MediaNameParser {
                 }
                 title = plain
             }
+        }
+        if trailerFolder {
+            let withoutTrailerTag = replacing(trailerSuffix, in: title)
+            if !withoutTrailerTag.isEmpty { title = withoutTrailerTag }
+            isExtra = true
         }
         var alternativeTitles: [String] = []
         if let marker = alternateTitleMarker.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
