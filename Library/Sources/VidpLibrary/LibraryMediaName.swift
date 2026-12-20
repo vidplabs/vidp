@@ -83,6 +83,13 @@ extension MediaNameParser {
     )
     private static let alternateTitleMarker = libraryRegex(#"(?i)[. _-]+a[. _]*k[. _]*a[. _-]+"#)
     private static let seasonDirectoryPattern = libraryRegex(#"(?i)^(?:(?:season|saison|stagione|temporada|staffel)[ ._-]*|s)([0-9]{1,2})(?:[ ._-]+(?:français|french|english|hindi|bengali))?$"#)
+    private static let titleNumberSeparator = libraryRegex(
+        #"(?i)[. _-]+(?:episode[. _-]*|ep[. _-]*)?([0-9]{1,3})(?![0-9A-Za-z])"#
+    )
+    private static let titledEpisodeSeparator = libraryRegex(#"[. _]+-[. _]+"#)
+    private static let showFolderLanguage = libraryRegex(
+        #"(?i)[. _]+\((?:catalan|english|french|spanish|italian|german|hindi|bengali|japanese|korean)\)$"#
+    )
     private static let folderEpisodePattern = libraryRegex(#"(?i)^(?:episode[ ._-]*|ep[ ._-]*|e)?([0-9]{1,3})(?:$|[. _-])"#)
     private static let verboseSeasonEpisode = libraryRegex(
         #"(?i)(?<![\p{L}\p{N}])(?:\([. _-]*)?(?:season|saison|stagione|temporada|staffel|s)[. _-]*([0-9]{1,2})(?![0-9A-Za-z])[. _-]*(?:\(((?:19|20)[0-9]{2})\)[. _-]*)?(?:(?:[0-9]{3,4}p)[. _-]+)?(?:\([. _-]*)?(?:episode|episodio|épisode|folge|ep)[. _-]*([0-9]{1,3})(?![0-9A-Za-z])\)?"#
@@ -312,6 +319,15 @@ extension MediaNameParser {
             year = showName.year
             season = seasonFolder
             episodes = [contextualEpisode]
+        } else if !personalRecording, legacy.season == nil, let showFolder = meaningfulShowFolder ??
+                    (folders.dropLast().contains { ["series", "tv", "tv shows", "shows"].contains($0.lowercased()) }
+                        ? showHint : nil),
+                  let contextual = titledEpisode(in: basename, showFolder: showFolder, seasonFolder: seasonFolder) {
+            title = contextual.show.title
+            year = contextual.show.year
+            season = seasonFolder
+            episodes = contextual.episode.map { [$0] } ?? []
+            episodeTitle = contextual.subtitle
         } else if legacy.season == nil, (hasReleaseGroup || !matches(animeEvidence, in: basename).isEmpty),
                   let extra = matches(animeExtra, in: basename).first?[1] {
             let explicit = absoluteEpisode(in: extra, hasReleaseGroup: hasReleaseGroup)
@@ -524,6 +540,31 @@ extension MediaNameParser {
                                 episodeTitle: episodeTitle, tmdbID: tmdbID, imdbID: imdbID,
                                 edition: edition, languages: languages, dualAudio: dualAudio, isExtra: isExtra,
                                 discNumber: disc?.number, discCount: disc?.total, alternativeTitles: alternativeTitles)
+    }
+
+    private static func titledEpisode(in basename: String, showFolder: String, seasonFolder: Int?) ->
+        (show: ParsedMedia, episode: Int?, subtitle: String?)? {
+        let folderTitle = replacing(showFolderLanguage, in: showFolder)
+        let show = parseDirectory(name: folderTitle)
+        let name = normalizedName(show.title)
+        guard !name.isEmpty else { return nil }
+        let fullRange = NSRange(basename.startIndex..., in: basename)
+        for match in titleNumberSeparator.matches(in: basename, range: fullRange) {
+            guard let start = Range(match.range, in: basename)?.lowerBound,
+                  let numberRange = Range(match.range(at: 1), in: basename), let episode = Int(basename[numberRange]),
+                  normalizedName(String(basename[..<start])) == name else { continue }
+            let subtitle = explicitLibraryEpisodeTitle(after: String(basename[numberRange.upperBound...]))
+            return (show, episode, subtitle)
+        }
+        // A matching show prefix and named season folder identify a titled
+        // episode, but do not tell us its episode number.
+        if seasonFolder != nil, let separator = titledEpisodeSeparator.firstMatch(in: basename, range: fullRange),
+           let range = Range(separator.range, in: basename),
+           normalizedName(String(basename[..<range.lowerBound])) == name {
+            let subtitle = parseDirectory(name: String(basename[range.upperBound...])).title
+            if !subtitle.isEmpty { return (show, nil, subtitle) }
+        }
+        return nil
     }
 
     private static func looksLikeOpaqueEpisodeFile(_ basename: String, releaseFolder: String) -> Bool {
