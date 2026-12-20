@@ -983,16 +983,27 @@ final class LibraryScannerTests: XCTestCase {
                                                     reuseIncomingName: true, initiallyUnreadable: true)
     }
 
+    func testDestinationOnlyScanDefersConflictingIdentityUntilSourceIsScanned() async throws {
+        try await assertIdenticalCopiesKeepPlayback(swappingNames: false, originalLeavesLibrary: true,
+                                                    reuseIncomingName: true, initialDestinationOnlyScan: true)
+    }
+
     private func assertIdenticalCopiesKeepPlayback(swappingNames: Bool,
                                                    originalLeavesLibrary: Bool = false,
                                                    reuseIncomingName: Bool = false,
-                                                   initiallyUnreadable: Bool = false) async throws {
+                                                   initiallyUnreadable: Bool = false,
+                                                   initialDestinationOnlyScan: Bool = false) async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")
         let index = LibraryFolderStore(databaseURL: database)
         try await index.add(folder)
         let a = folder.appendingPathComponent("A.mp4")
-        let b = folder.appendingPathComponent("B.mp4")
+        let source = initialDestinationOnlyScan ? root.appendingPathComponent("Other") : folder
+        if initialDestinationOnlyScan {
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+            try await index.add(source)
+        }
+        let b = source.appendingPathComponent("B.mp4")
         let c = (originalLeavesLibrary ? root : folder).appendingPathComponent("C.mp4")
         try video(a)
         try FileManager.default.copyItem(at: a, to: b)
@@ -1010,6 +1021,11 @@ final class LibraryScannerTests: XCTestCase {
         try FileManager.default.moveItem(at: b, to: a)
         if swappingNames { try FileManager.default.moveItem(at: c, to: b) }
         if reuseIncomingName { try video(b, size: 1_200_000) }
+        if initialDestinationOnlyScan {
+            let folders = try await index.folders()
+            let destination = try XCTUnwrap(folders.first { $0.path == folder.path })
+            _ = try await index.scan(destination.id)
+        }
         if initiallyUnreadable {
             let row = try await pool.read { db -> (Int64, String, Data, String?) in
                 let row = try XCTUnwrap(Row.fetchOne(db, sql:

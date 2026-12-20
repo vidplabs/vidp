@@ -203,15 +203,13 @@ enum LibraryScanIndex {
             }
             return true
         }
-        // If the old name was listed but unreadable, wait rather than
-        // replacing the stored identity through a weaker same-path match.
+        // An unreadable or unscanned source is not proof of a vacancy.
+        // Keep both identities until the incoming file's move can be resolved.
         let deferredPaths = Set(discoveries.compactMap { current -> String? in
             guard let old = exact[current.path], conflictingFileIdentity(old, current),
                   occupiesPreviousPath(old, current),
-                  knownIncomingSources(current).contains(where: { source in
-                      listedAbsolutePaths.contains(source.absolutePath)
-                          && currentByAbsolute[source.absolutePath] == nil
-                  }) else { return nil }
+                  knownIncomingSources(current).contains(where: { !hasVacated($0) })
+            else { return nil }
             return current.absolutePath
         })
         let reconcilable = discoveries.filter { !deferredPaths.contains($0.absolutePath) }
