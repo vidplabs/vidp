@@ -133,6 +133,27 @@ final class LibraryMediaNameTests: XCTestCase {
         }
     }
 
+    func testValidatedDatesDoNotBecomeEpisodeRanges() {
+        let may1 = DateComponents(year: 2024, month: 5, day: 1)
+        let may17 = DateComponents(year: 2024, month: 5, day: 17)
+        let cases: [(String, [Int], DateComponents?)] = [
+            ("Example_Show_S01E03_2024-05-01.mkv", [3], may1),
+            ("Example_Show_1x03_2024-05-01.mkv", [3], may1),
+            ("Example_Show_S01E03_1080p.mkv", [3], nil),
+            ("Example.Show.S01E03-17-05-2024.mkv", [3], may17),
+            ("Example.Show.S01E03-E05-17-05-2024.mkv", [3, 4, 5], may17),
+            ("Example.Show.S01E03E05-17-05-2024.mkv", [3, 5], may17),
+            ("Example.Show.S01E03-17.mkv", Array(3...17), nil)
+        ]
+        for (file, episodes, date) in cases {
+            let result = MediaNameParser.parse(filename: file, folders: [])
+            XCTAssertEqual(result.title, "Example Show", file)
+            XCTAssertEqual(result.season, 1, file)
+            XCTAssertEqual(result.episodes, episodes, file)
+            XCTAssertEqual(result.airDate, date, file)
+        }
+    }
+
     func testOpaqueFilePreservesAllDatedReleaseFolderEpisodeFields() {
         let date = DateComponents(year: 2024, month: 5, day: 1)
         for (marker, season, episodes) in [
