@@ -973,8 +973,20 @@ final class LibraryScannerTests: XCTestCase {
         try await assertIdenticalCopiesKeepPlayback(swappingNames: false, originalLeavesLibrary: true)
     }
 
+    func testIdenticalCopyKeepsPlaybackWhenItsOldNameIsReused() async throws {
+        try await assertIdenticalCopiesKeepPlayback(swappingNames: false, originalLeavesLibrary: true,
+                                                    reuseIncomingName: true)
+    }
+
+    func testUnreadableReplacementDefersReassigningIdenticalCopyHistory() async throws {
+        try await assertIdenticalCopiesKeepPlayback(swappingNames: false, originalLeavesLibrary: true,
+                                                    reuseIncomingName: true, initiallyUnreadable: true)
+    }
+
     private func assertIdenticalCopiesKeepPlayback(swappingNames: Bool,
-                                                   originalLeavesLibrary: Bool = false) async throws {
+                                                   originalLeavesLibrary: Bool = false,
+                                                   reuseIncomingName: Bool = false,
+                                                   initiallyUnreadable: Bool = false) async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")
         let index = LibraryFolderStore(databaseURL: database)
@@ -997,8 +1009,29 @@ final class LibraryScannerTests: XCTestCase {
         try FileManager.default.moveItem(at: a, to: c)
         try FileManager.default.moveItem(at: b, to: a)
         if swappingNames { try FileManager.default.moveItem(at: c, to: b) }
+        if reuseIncomingName { try video(b, size: 1_200_000) }
+        if initiallyUnreadable {
+            let row = try await pool.read { db -> (Int64, String, Data, String?) in
+                let row = try XCTUnwrap(Row.fetchOne(db, sql:
+                    "SELECT id, last_known_path, bookmark, volume_uuid FROM library_folder"))
+                return (row[0], row[1], row[2], row[3])
+            }
+            let scan = try LibraryScanWalk.walk(.init(id: row.0, url: folder, volume: row.3),
+                                                control: LibraryScanControl())
+            let files = scan.files.map { file in
+                file.path == "B.mp4" ? LibraryScanWalk.File(path: file.path, size: file.size,
+                    mtime: file.mtime, resourceID: file.resourceID, fingerprint: nil) : file
+            }
+            let transient = LibraryScanWalk.Result(root: scan.root, reachable: true, complete: true, files: files)
+            try await pool.write { db in
+                _ = try LibraryScanIndex.apply([.init(result: transient, registeredPath: row.1, bookmark: row.2)], in: db)
+                XCTAssertEqual(try Int64.fetchOne(db, sql: "SELECT id FROM media_file WHERE rel_path = 'A.mp4'"), first.id)
+                XCTAssertEqual(try Int64.fetchOne(db, sql: "SELECT id FROM media_file WHERE rel_path = 'B.mp4'"), second.id)
+            }
+        }
         _ = try await index.scan()
 
+        if reuseIncomingName { XCTAssertNil(try history.position(for: b.path)) }
         if originalLeavesLibrary {
             let (incoming, state) = try history.bindPlayback(for: a.path)
             XCTAssertEqual(incoming.id, second.id)

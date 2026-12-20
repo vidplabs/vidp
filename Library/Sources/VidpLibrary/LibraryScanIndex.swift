@@ -153,7 +153,6 @@ enum LibraryScanIndex {
         }
         let exact = Dictionary(uniqueKeysWithValues: previous.map { ($0.path, $0) })
         let provisionalIDs = Set(previous.lazy.filter(\.provisional).map(\.id))
-        let byPath = Dictionary(uniqueKeysWithValues: discoveries.map { ($0.path, $0) })
         let previousByAbsolute = Dictionary(grouping: previous, by: \.absolutePath)
         let listedAbsolutePaths = Set(listed.map(\.absolutePath))
         let currentByAbsolute = Dictionary(grouping: discoveries, by: \.absolutePath)
@@ -163,24 +162,33 @@ enum LibraryScanIndex {
         let previousByIdentity = Dictionary(grouping: previous.compactMap { entry in
             entry.identity.map { ($0, entry) }
         }, by: { $0.0 })
+        func knownIncomingSources(_ current: Discovery) -> [Entry] {
+            guard let incoming = current.identity, foundIDs[incoming]?.count == 1,
+                  let known = previousByIdentity[incoming],
+                  Set(known.map(\.1.absolutePath)).count == 1 else { return [] }
+            return known.map(\.1).filter {
+                $0.absolutePath != current.absolutePath && $0.fingerprint == current.file.fingerprint
+            }
+        }
+
+        func hasVacated(_ source: Entry) -> Bool {
+            guard !hasNewerObservation(source.path) else { return false }
+            if let observed = currentByAbsolute[source.absolutePath] {
+                return observed.allSatisfy {
+                    $0.file.fingerprint != source.fingerprint || conflictingFileIdentity(source, $0)
+                }
+            }
+            guard !listedAbsolutePaths.contains(source.absolutePath) else { return false }
+            return scanned.contains(source.path.folder) || source.state == "missing" || source.state == "ignored"
+        }
+
         func occupiesPreviousPath(_ old: Entry, _ current: Discovery) -> Bool {
             guard sameOccupant(old, current) else { return false }
             guard conflictingFileIdentity(old, current) else { return true }
 
-            // The incoming inode can prove a move from a vanished path even
-            // when the file that previously occupied this name is out of scope.
-            if let incoming = current.identity, foundIDs[incoming]?.count == 1,
-               let known = previousByIdentity[incoming],
-               Set(known.map(\.1.absolutePath)).count == 1,
-               known.contains(where: { _, source in
-                   source.absolutePath != current.absolutePath
-                       && source.fingerprint == current.file.fingerprint
-                       && !listedAbsolutePaths.contains(source.absolutePath)
-                       && !hasNewerObservation(source.path)
-                       && (scanned.contains(source.path.folder) || source.state == "missing" || source.state == "ignored")
-               }) {
-                return false
-            }
+            // A verified different occupant proves the incoming file left
+            // its old name just as an observed vacancy does.
+            if knownIncomingSources(current).contains(where: hasVacated) { return false }
 
             // A byte-identical replacement is ordinarily a valid restore.
             // But if the original inode is uniquely observed at another
@@ -195,7 +203,21 @@ enum LibraryScanIndex {
             }
             return true
         }
+        // If the old name was listed but unreadable, wait rather than
+        // replacing the stored identity through a weaker same-path match.
+        let deferredPaths = Set(discoveries.compactMap { current -> String? in
+            guard let old = exact[current.path], conflictingFileIdentity(old, current),
+                  occupiesPreviousPath(old, current),
+                  knownIncomingSources(current).contains(where: { source in
+                      listedAbsolutePaths.contains(source.absolutePath)
+                          && currentByAbsolute[source.absolutePath] == nil
+                  }) else { return nil }
+            return current.absolutePath
+        })
+        let reconcilable = discoveries.filter { !deferredPaths.contains($0.absolutePath) }
+        let byPath = Dictionary(uniqueKeysWithValues: reconcilable.map { ($0.path, $0) })
         let candidates = previous.filter { old in
+            guard !deferredPaths.contains(old.absolutePath) else { return false }
             if let current = currentByAbsolute[old.absolutePath]?.first {
                 // A replacement can occupy the old name while the original
                 // file has moved elsewhere in this same scan.
@@ -233,7 +255,7 @@ enum LibraryScanIndex {
         var assigned: [Path: Int64] = [:]
         var reused: Set<Int64> = []
 
-        for entry in discoveries {
+        for entry in reconcilable {
             try Task.checkCancellation()
             let occupant = exact[entry.path].flatMap { occupiesPreviousPath($0, entry) ? $0 : nil }
             if let occupant, !occupant.provisional {
@@ -324,7 +346,7 @@ enum LibraryScanIndex {
                 """, arguments: [internalPath, timestamp, old.id])
         }
 
-        for entry in discoveries {
+        for entry in reconcilable {
             try Task.checkCancellation()
             let file = entry.file
             var matchID = assigned[entry.path]
