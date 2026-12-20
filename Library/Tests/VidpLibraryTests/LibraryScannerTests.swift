@@ -823,6 +823,38 @@ final class LibraryScannerTests: XCTestCase {
         }
     }
 
+    func testRepeatedDestinationOnlyScansKeepTheOriginalHistoryAfterRename() async throws {
+        let (root, source) = try fixture()
+        let destination = root.appendingPathComponent("Other")
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(source)
+        try await index.add(destination)
+        let folders = try await index.folders()
+        let target = try XCTUnwrap(folders.first { $0.path == destination.path })
+        let a = source.appendingPathComponent("A.mp4")
+        let b = destination.appendingPathComponent("B.mp4")
+        let c = destination.appendingPathComponent("C.mp4")
+        try video(a)
+        _ = try await index.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        let (original, _) = try history.bindPlayback(for: a.path)
+        try history.savePosition(for: a.path, position: 42, duration: 600, binding: original)
+        try history.saveTrack(for: a.path, track: .audio, id: 3, binding: original)
+        try FileManager.default.moveItem(at: a, to: b)
+        _ = try await index.scan(target.id)
+        try FileManager.default.moveItem(at: b, to: c)
+        _ = try await index.scan(target.id)
+        _ = try await index.scan()
+        XCTAssertEqual(try history.position(for: c.path)?.resumePosition, 42)
+        XCTAssertEqual(try history.position(for: c.path)?.audioTrackID, 3)
+        try await pool.read { db in
+            XCTAssertEqual(try Int64.fetchAll(db, sql: "SELECT id FROM media_file"), [original.id])
+        }
+    }
+
     func testSecondRenameAbsorbsNewerProvisionalPlaybackWithoutLosingTrackChoice() async throws {
         let (root, source) = try fixture()
         let destination = root.appendingPathComponent("Other")

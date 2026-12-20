@@ -152,6 +152,7 @@ enum LibraryScanIndex {
                     .appendingPathComponent(relative).standardizedFileURL.path, hasPlayback: row["has_playback"])
         }
         let exact = Dictionary(uniqueKeysWithValues: previous.map { ($0.path, $0) })
+        let provisionalIDs = Set(previous.lazy.filter(\.provisional).map(\.id))
         let byPath = Dictionary(uniqueKeysWithValues: discoveries.map { ($0.path, $0) })
         let previousByAbsolute = Dictionary(grouping: previous, by: \.absolutePath)
         let listedAbsolutePaths = Set(listed.map(\.absolutePath))
@@ -331,8 +332,10 @@ enum LibraryScanIndex {
             }
 
             if let id = matchID {
-                let provisional = !fullyObserved && !isVerifiedMove && detached == nil
-                    && (exact[entry.path]?.provisional ?? (assigned[entry.path] == nil))
+                // A move can prove where a provisional record went without
+                // proving what happened at the original, unscanned source.
+                let provisional = !fullyObserved
+                    && (assigned[entry.path].map { provisionalIDs.contains($0) } ?? (detached == nil))
                 try db.execute(sql: """
                     UPDATE media_file SET folder_id = ?, rel_path = ?, size = ?, mtime = ?,
                       file_resource_id = ?, fingerprint = ?, state = 'present', missing_since = NULL,
