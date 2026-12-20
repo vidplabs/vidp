@@ -112,6 +112,57 @@ enum LibrarySchema {
                 );
                 """)
         }
+        migrator.registerMigration("library-v2-scan-identity") { db in
+            try db.execute(sql: """
+                ALTER TABLE media_file ADD COLUMN scan_provisional INTEGER NOT NULL DEFAULT 0
+                    CHECK(scan_provisional IN (0,1))
+                """)
+        }
+        migrator.registerMigration("library-v3-playback-field-clocks") { db in
+            try db.execute(sql: """
+                ALTER TABLE playback_state ADD COLUMN position_updated_at REAL;
+                ALTER TABLE playback_state ADD COLUMN aid_updated_at REAL;
+                ALTER TABLE playback_state ADD COLUMN sid_updated_at REAL;
+                UPDATE playback_state SET
+                    position_updated_at = coalesce(last_played_at,
+                        CASE WHEN position != 0 OR duration IS NOT NULL OR watched != 0 OR play_count != 0 THEN updated_at END),
+                    aid_updated_at = CASE WHEN aid IS NOT NULL THEN updated_at END,
+                    sid_updated_at = CASE WHEN sid IS NOT NULL THEN updated_at END;
+                """)
+        }
+        migrator.registerMigration("library-v4-detached-playback") { db in
+            try db.execute(sql: """
+                ALTER TABLE media_file ADD COLUMN playback_detached INTEGER NOT NULL DEFAULT 0
+                    CHECK(playback_detached IN (0,1))
+                """)
+        }
+        migrator.registerMigration("library-v5-observed-playback-paths") { db in
+            try db.execute(sql: """
+                CREATE TABLE playback_path_identity (
+                    path TEXT PRIMARY KEY NOT NULL,
+                    fingerprint BLOB NOT NULL
+                ) WITHOUT ROWID
+                """)
+        }
+        migrator.registerMigration("library-v6-observation-revision") { db in
+            try db.execute(sql: """
+                ALTER TABLE playback_path_identity ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+                CREATE TABLE playback_observation_clock (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                    revision INTEGER NOT NULL
+                );
+                INSERT INTO playback_observation_clock (singleton, revision) VALUES (1, 0);
+                """)
+        }
+        migrator.registerMigration("library-v7-playback-bindings") { db in
+            try db.execute(sql: """
+                CREATE TABLE media_playback_binding (
+                    token TEXT PRIMARY KEY NOT NULL,
+                    media_file_id INTEGER NOT NULL REFERENCES media_file(id) ON DELETE CASCADE
+                ) WITHOUT ROWID;
+                CREATE INDEX media_playback_binding_media_id ON media_playback_binding(media_file_id);
+                """)
+        }
         return migrator
     }
 

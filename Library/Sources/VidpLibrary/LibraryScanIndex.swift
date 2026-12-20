@@ -1,0 +1,503 @@
+// SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+import GRDB
+
+enum LibraryScanIndex {
+    struct Input: Sendable {
+        let result: LibraryScanWalk.Result
+        let registeredPath: String
+        let bookmark: Data
+    }
+
+    struct Report: Sendable {
+        var indexed = 0
+        var unreachable = 0
+    }
+
+    private struct Path: Hashable {
+        let folder: Int64
+        let relative: String
+    }
+
+    private struct Identity: Hashable {
+        let volume: String
+        let resource: Data
+    }
+
+    private struct Fingerprint: Hashable {
+        let bytes: Data
+        let size: Int64
+        let mtime: Double
+    }
+
+    private struct Entry {
+        let id: Int64
+        let path: Path
+        let volume: String?
+        let resource: Data?
+        let fingerprint: Data?
+        let size: Int64?
+        let mtime: Double?
+        let state: String
+        let provisional: Bool
+        let absolutePath: String
+        let hasPlayback: Bool
+
+        var identity: Identity? {
+            guard let volume, let resource else { return nil }
+            return Identity(volume: volume, resource: resource)
+        }
+
+        var fallback: Fingerprint? {
+            guard let fingerprint, let size, let mtime else { return nil }
+            return Fingerprint(bytes: fingerprint, size: size, mtime: mtime)
+        }
+    }
+
+    private struct Discovery {
+        let root: LibraryScanRoot
+        let file: LibraryScanWalk.File
+
+        var path: Path { Path(folder: root.id, relative: file.path) }
+        var absolutePath: String { root.url.appendingPathComponent(file.path).standardizedFileURL.path }
+        var identity: Identity? {
+            guard let volume = root.volume, let resource = file.resourceID else { return nil }
+            return Identity(volume: volume, resource: resource)
+        }
+        var fallback: Fingerprint? {
+            file.fingerprint.map { Fingerprint(bytes: $0, size: file.size, mtime: file.mtime) }
+        }
+    }
+
+    static func apply(_ inputs: [Input], at now: Date = Date(),
+                      observationRevision: Int64? = nil, in db: Database) throws -> Report {
+        let revision = try observationRevision ?? LibraryPlaybackStore.nextObservationRevision(in: db)
+        let timestamp = now.timeIntervalSince1970
+        var report = Report()
+        var available: [Input] = []
+        var scanned: Set<Int64> = []
+        for input in inputs {
+            let result = input.result
+            let id = result.root.id
+            // The picker can remove or reauthorize a folder while I/O runs.
+            guard try Bool.fetchOne(db, sql: """
+                SELECT EXISTS(SELECT 1 FROM library_folder
+                              WHERE id = ? AND enabled = 1 AND last_known_path = ? AND bookmark = ?)
+                """, arguments: [id, input.registeredPath, input.bookmark]) == true else { continue }
+
+            if result.reachable {
+                available.append(input)
+                if result.complete { scanned.insert(id) }
+            } else {
+                report.unreachable += 1
+                try db.execute(sql: """
+                    UPDATE media_file SET state = 'offline'
+                    WHERE folder_id = ? AND state = 'present'
+                      AND NOT EXISTS (SELECT 1 FROM playback_path_identity
+                        WHERE path = rtrim(?, '/') || '/' || media_file.rel_path AND revision > ?)
+                    """, arguments: [id, input.registeredPath, revision])
+            }
+        }
+
+        let roots = Dictionary(uniqueKeysWithValues: available.map { ($0.result.root.id, $0.registeredPath) })
+        let newer = try Row.fetchAll(db, sql: """
+            SELECT path, fingerprint FROM playback_path_identity WHERE revision > ?
+            """, arguments: [revision])
+        let newerByPath: [String: Data] = Dictionary(uniqueKeysWithValues: newer.map { ($0["path"], $0["fingerprint"]) })
+        let listed = available.flatMap { input in
+            input.result.files.map { Discovery(root: input.result.root, file: $0) }
+        }
+        let listedPaths = Set(listed.map(\.path))
+        let verifiedDiscoveries = listed.filter { entry in
+            // An unreadable file is still present in the directory listing,
+            // but it cannot replace verified identity or prove a move.
+            guard let fingerprint = entry.file.fingerprint else { return false }
+            guard let later = newerByPath[entry.absolutePath] else { return true }
+            return fingerprint == later
+        }
+        func hasNewerObservation(_ path: Path) -> Bool {
+            guard let root = roots[path.folder] else { return false }
+            let absolute = URL(fileURLWithPath: root, isDirectory: true)
+                .appendingPathComponent(path.relative).standardizedFileURL.path
+            return newerByPath[absolute] != nil
+        }
+        // Overlapping roots can observe one physical path more than once.
+        // If they disagree about its contents mid-walk, defer that path.
+        let snapshots = Dictionary(grouping: verifiedDiscoveries, by: \.absolutePath)
+        let uncertainPaths = Set(snapshots.filter { Set($0.value.compactMap { $0.file.fingerprint }).count > 1 }.keys)
+        let discoveries = verifiedDiscoveries.filter { !uncertainPaths.contains($0.absolutePath) }
+        let previouslyObserved = Set(try String.fetchAll(db, sql: "SELECT path FROM playback_path_identity"))
+        for entry in discoveries where !previouslyObserved.isEmpty && previouslyObserved.contains(entry.absolutePath) {
+            if let fingerprint = entry.file.fingerprint {
+                try db.execute(sql: """
+                    UPDATE playback_path_identity SET fingerprint = ?, revision = ? WHERE path = ? AND revision <= ?
+                    """, arguments: [fingerprint, revision, entry.absolutePath, revision])
+            }
+        }
+        let previous = try Row.fetchAll(db, sql: """
+            SELECT m.id, m.folder_id, m.rel_path, m.file_resource_id, m.fingerprint,
+                   m.size, m.mtime, m.state, m.scan_provisional, f.volume_uuid, f.last_known_path,
+                   EXISTS (SELECT 1 FROM playback_state p WHERE p.media_file_id = m.id) AS has_playback
+            FROM media_file m JOIN library_folder f ON f.id = m.folder_id
+            WHERE f.enabled = 1
+            """).map { row in
+            let relative: String = row["rel_path"]
+            let root: String = row["last_known_path"]
+            return Entry(id: row["id"], path: Path(folder: row["folder_id"], relative: relative),
+                  volume: row["volume_uuid"], resource: row["file_resource_id"], fingerprint: row["fingerprint"],
+                  size: row["size"], mtime: row["mtime"], state: row["state"], provisional: row["scan_provisional"],
+                  absolutePath: URL(fileURLWithPath: root, isDirectory: true)
+                    .appendingPathComponent(relative).standardizedFileURL.path, hasPlayback: row["has_playback"])
+        }
+        let exact = Dictionary(uniqueKeysWithValues: previous.map { ($0.path, $0) })
+        let provisionalIDs = Set(previous.lazy.filter(\.provisional).map(\.id))
+        let previousByAbsolute = Dictionary(grouping: previous, by: \.absolutePath)
+        let listedAbsolutePaths = Set(listed.map(\.absolutePath))
+        let currentByAbsolute = Dictionary(grouping: discoveries, by: \.absolutePath)
+        let foundIDs = Dictionary(grouping: discoveries.compactMap { entry in
+            entry.identity.map { ($0, entry.absolutePath) }
+        }, by: { $0.0 }).mapValues { Set($0.map { $0.1 }) }
+        let previousByIdentity = Dictionary(grouping: previous.compactMap { entry in
+            entry.identity.map { ($0, entry) }
+        }, by: { $0.0 })
+        func knownIncomingSources(_ current: Discovery) -> [Entry] {
+            guard let incoming = current.identity, foundIDs[incoming]?.count == 1,
+                  let known = previousByIdentity[incoming] else { return [] }
+            let sources = known.map(\.1).filter { $0.absolutePath != current.absolutePath }
+            guard Set(sources.map(\.absolutePath)).count == 1
+                    || preferredMoveSource(sources, fingerprint: current.file.fingerprint) != nil
+            else { return [] }
+            return sources.filter { $0.fingerprint == current.file.fingerprint }
+        }
+
+        func hasVacated(_ source: Entry) -> Bool {
+            guard !hasNewerObservation(source.path) else { return false }
+            if let observed = currentByAbsolute[source.absolutePath] {
+                return observed.allSatisfy {
+                    $0.file.fingerprint != source.fingerprint || conflictingFileIdentity(source, $0)
+                }
+            }
+            guard !listedAbsolutePaths.contains(source.absolutePath) else { return false }
+            return scanned.contains(source.path.folder) || source.state == "missing" || source.state == "ignored"
+        }
+
+        func occupiesPreviousPath(_ old: Entry, _ current: Discovery) -> Bool {
+            guard sameOccupant(old, current) else { return false }
+            guard conflictingFileIdentity(old, current) else { return true }
+
+            // A verified different occupant proves the incoming file left
+            // its old name just as an observed vacancy does.
+            let incomingSources = knownIncomingSources(current)
+            if !incomingSources.isEmpty, incomingSources.allSatisfy(hasVacated) { return false }
+
+            // A byte-identical replacement is ordinarily a valid restore.
+            // But if the original inode is uniquely observed at another
+            // path with the same contents, its history belongs there.
+            if let identity = old.identity, let paths = foundIDs[identity], paths.count == 1,
+               let movedPath = paths.first, movedPath != old.absolutePath,
+               let digest = old.fingerprint,
+               currentByAbsolute[movedPath]?.contains(where: {
+                   $0.identity == identity && $0.file.fingerprint == digest
+               }) == true {
+                return false
+            }
+            return true
+        }
+        // An unreadable or unscanned source is not proof of a vacancy.
+        // Keep both identities until the incoming file's move can be resolved.
+        let deferredPaths = Set(discoveries.compactMap { current -> String? in
+            guard let old = exact[current.path], conflictingFileIdentity(old, current),
+                  occupiesPreviousPath(old, current),
+                  knownIncomingSources(current).contains(where: { !hasVacated($0) })
+            else { return nil }
+            return current.absolutePath
+        })
+        let reconcilable = discoveries.filter { !deferredPaths.contains($0.absolutePath) }
+        let byPath = Dictionary(uniqueKeysWithValues: reconcilable.map { ($0.path, $0) })
+        let candidates = previous.filter { old in
+            guard !deferredPaths.contains(old.absolutePath) else { return false }
+            if let current = currentByAbsolute[old.absolutePath]?.first {
+                // A replacement can occupy the old name while the original
+                // file has moved elsewhere in this same scan.
+                return !occupiesPreviousPath(old, current)
+            }
+            guard !listedAbsolutePaths.contains(old.absolutePath), !hasNewerObservation(old.path) else { return false }
+            return scanned.contains(old.path.folder) || old.state == "missing" || old.state == "ignored"
+        }
+        let byIdentity = Dictionary(grouping: candidates.compactMap { row in row.identity.map { ($0, row) } }, by: { $0.0 })
+        let byFingerprint = Dictionary(grouping: candidates.compactMap { row in row.fallback.map { ($0, row) } }, by: { $0.0 })
+        let previousByFingerprint = Dictionary(grouping: previous.compactMap { row in
+            row.fallback.map { ($0, row) }
+        }, by: { $0.0 })
+        let foundFingerprints = Dictionary(grouping: discoveries.compactMap { entry in
+            entry.fallback.map { ($0, entry.absolutePath) }
+        }, by: { $0.0 }).mapValues { Set($0.map { $0.1 }) }
+        // Snapshot standalone evidence before any discovery can be attached
+        // to the newly re-added folder. Either file may be enumerated first.
+        var detachedByPath: [String: Int64] = [:]
+        let retained = Set(try Data.fetchAll(db, sql: """
+            SELECT DISTINCT fingerprint FROM media_file
+            WHERE folder_id IS NULL AND playback_detached = 1 AND fingerprint IS NOT NULL
+            """))
+        if !retained.isEmpty {
+            var observed: [String: Data] = [:]
+            for entry in discoveries {
+                if let digest = entry.file.fingerprint { observed[entry.absolutePath] = digest }
+            }
+            let byDigest = Dictionary(grouping: observed, by: { $0.value })
+            for (path, digest) in observed where retained.contains(digest) && byDigest[digest]?.count == 1 {
+                detachedByPath[path] = try LibraryPlaybackStore.detachedHistoryID(at: path, fingerprint: digest,
+                                                                                observed: observed, in: db)
+            }
+        }
+
+        let enabledCount = try Int.fetchOne(db, sql: "SELECT count(*) FROM library_folder WHERE enabled = 1") ?? 0
+        let fullyObserved = scanned.count == enabledCount
+        var assigned: [Path: Int64] = [:]
+        var reused: Set<Int64> = []
+
+        for entry in reconcilable {
+            try Task.checkCancellation()
+            let occupant = exact[entry.path].flatMap { occupiesPreviousPath($0, entry) ? $0 : nil }
+            if let occupant, !occupant.provisional {
+                assigned[entry.path] = occupant.id
+                reused.insert(occupant.id)
+                continue
+            }
+
+            var sourceAliases: [Entry] = []
+            var preferredSource: String?
+            var ambiguousIdentity = false
+            if let identity = entry.identity, foundIDs[identity]?.count == 1,
+               let matches = byIdentity[identity] {
+                let verified = matches.map(\.1).filter { contentAgrees($0, entry) }
+                let sourcePaths = Set(verified.map(\.absolutePath))
+                if sourcePaths.count == 1 {
+                    sourceAliases = verified
+                } else if sourcePaths.count > 1 {
+                    if verified.allSatisfy(hasVacated),
+                       let source = preferredMoveSource(verified, fingerprint: entry.file.fingerprint) {
+                        preferredSource = source
+                        sourceAliases = verified
+                    } else {
+                        ambiguousIdentity = true
+                    }
+                }
+            }
+            // A same-volume rename can identify a provisional destination
+            // of an earlier cross-volume move, but not its original inode.
+            // Look past that provisional chain only when a single older
+            // cross-volume source with the same content is proven vacated.
+            if let identity = entry.identity,
+               let fingerprint = entry.fallback, foundFingerprints[fingerprint]?.count == 1,
+               let earliest = sourceAliases.map(\.id).min(),
+               sourceAliases.allSatisfy({
+                   $0.provisional && $0.identity == identity && $0.fallback == fingerprint && hasVacated($0)
+               }) {
+                let originals = previousByFingerprint[fingerprint, default: []].map(\.1).filter {
+                    if let volume = $0.volume { return volume != identity.volume && $0.id < earliest }
+                    return false
+                }
+                let paths = Set(originals.map(\.absolutePath))
+                if paths.count == 1, originals.allSatisfy(hasVacated) {
+                    preferredSource = paths.first
+                    sourceAliases += originals
+                }
+            }
+            if sourceAliases.isEmpty, !ambiguousIdentity,
+               let fingerprint = entry.fallback, foundFingerprints[fingerprint]?.count == 1,
+               let matches = byFingerprint[fingerprint] {
+                // Identical bytes and timestamps cannot override two
+                // verified, distinct file IDs on the same volume.
+                let verified = matches.map(\.1).filter { !conflictingFileIdentity($0, entry) }
+                if Set(verified.map(\.absolutePath)).count == 1 { sourceAliases = verified }
+            }
+            if !sourceAliases.isEmpty, let digest = entry.file.fingerprint {
+                // Another registered root can hold a row for the same
+                // physical path even when not selected for this rescan.
+                let paths = Set(sourceAliases.map(\.absolutePath))
+                let siblings = paths.flatMap { previousByAbsolute[$0, default: []] }
+                    .filter { $0.fingerprint == digest && !conflictingFileIdentity($0, entry) }
+                let knownIDs = Set(sourceAliases.map(\.id))
+                sourceAliases += siblings.filter { !knownIDs.contains($0.id) }
+            }
+            let verifiedMove = sourceAliases.min { left, right in
+                if let preferredSource {
+                    let leftIsOriginal = left.absolutePath == preferredSource
+                    let rightIsOriginal = right.absolutePath == preferredSource
+                    if leftIsOriginal != rightIsOriginal { return leftIsOriginal }
+                    if leftIsOriginal && left.provisional != right.provisional { return !left.provisional }
+                }
+                if left.hasPlayback != right.hasPlayback { return left.hasPlayback }
+                return left.id < right.id
+            }
+            if let move = verifiedMove, !reused.contains(move.id) {
+                assigned[entry.path] = move.id
+                reused.insert(move.id)
+                for alias in sourceAliases where alias.id != move.id && !reused.contains(alias.id) {
+                    try absorbPlayback(from: alias.id, into: move.id, in: db)
+                    try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [alias.id])
+                    reused.insert(alias.id)
+                }
+                if let occupant {
+                    // A destination-only scan may have indexed this file before
+                    // absence at the source could be verified. If the viewer
+                    // played it there in the meantime, retain the fresher state.
+                    try absorbPlayback(from: occupant.id, into: move.id, in: db)
+                    try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [occupant.id])
+                }
+            } else if let occupant {
+                assigned[entry.path] = occupant.id
+                reused.insert(occupant.id)
+            }
+        }
+
+        // Free conflicting paths before writing new locations. This also makes
+        // swaps independent of filesystem enumeration order. Unmatched replaced
+        // files keep a hidden row so their history can follow a later proven move.
+        for old in previous where byPath[old.path] != nil && assigned[old.path] != old.id {
+            let internalPath = ".vidp-retired/" + UUID().uuidString
+            try db.execute(sql: """
+                UPDATE media_file SET rel_path = ?, state = 'ignored',
+                    missing_since = coalesce(missing_since, ?) WHERE id = ?
+                """, arguments: [internalPath, timestamp, old.id])
+        }
+
+        for entry in reconcilable {
+            try Task.checkCancellation()
+            let file = entry.file
+            var matchID = assigned[entry.path]
+            let old = exact[entry.path]
+            let isVerifiedMove = matchID != nil && matchID != old?.id
+            let isConfirmedReturn = old.map {
+                $0.id == matchID && $0.state != "present" && positivelyMatches($0, entry)
+            } ?? false
+            if isVerifiedMove || isConfirmedReturn || matchID == nil {
+                let absolute = entry.absolutePath
+                if let standalone = try Row.fetchOne(db, sql: """
+                    SELECT id, fingerprint FROM media_file
+                    WHERE folder_id IS NULL AND rel_path = ?
+                      AND (fingerprint = ? OR (fingerprint IS NULL AND playback_detached = 0))
+                    ORDER BY fingerprint IS NULL, playback_detached, id LIMIT 1
+                    """, arguments: [absolute, file.fingerprint]) {
+                    let id: Int64 = standalone["id"]
+                    let storedFingerprint: Data? = standalone["fingerprint"]
+                    let sameStandalone = storedFingerprint.map { $0 == file.fingerprint } ?? false
+                    if let verified = matchID {
+                        // A legacy path alone does not identify the movie
+                        // that produced standalone playback history.
+                        if sameStandalone {
+                            try absorbPlayback(from: id, into: verified, in: db)
+                            try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [id])
+                        }
+                    } else if sameStandalone || (old == nil && storedFingerprint == nil) {
+                        matchID = id
+                    }
+                }
+            }
+
+            let detached = detachedByPath[entry.absolutePath].flatMap { reused.contains($0) ? nil : $0 }
+            if let detached {
+                if let target = matchID, target != detached {
+                    try absorbPlayback(from: detached, into: target, in: db)
+                    try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [detached])
+                } else {
+                    matchID = detached
+                }
+                reused.insert(detached)
+            }
+
+            if let id = matchID {
+                // A move can prove where a provisional record went without
+                // proving what happened at the original, unscanned source.
+                let provisional = !fullyObserved
+                    && (assigned[entry.path].map { provisionalIDs.contains($0) } ?? (detached == nil))
+                try db.execute(sql: """
+                    UPDATE media_file SET folder_id = ?, rel_path = ?, size = ?, mtime = ?,
+                      file_resource_id = ?, fingerprint = ?, state = 'present', missing_since = NULL,
+                      scan_provisional = ?, playback_detached = 0
+                    WHERE id = ?
+                    """, arguments: [entry.root.id, file.path, file.size, file.mtime,
+                                      file.resourceID, file.fingerprint, provisional, id])
+                reused.insert(id)
+            } else {
+                try db.execute(sql: """
+                    INSERT INTO media_file (folder_id, rel_path, size, mtime, file_resource_id,
+                                           fingerprint, state, added_at, scan_provisional)
+                    VALUES (?, ?, ?, ?, ?, ?, 'present', ?, ?)
+                    """, arguments: [entry.root.id, file.path, file.size, file.mtime, file.resourceID,
+                                      file.fingerprint, timestamp, !fullyObserved])
+            }
+        }
+        report.indexed = currentByAbsolute.count
+
+        for old in previous where scanned.contains(old.path.folder)
+            && !listedPaths.contains(old.path) && !reused.contains(old.id) && old.state != "ignored"
+            && !hasNewerObservation(old.path) {
+            try db.execute(sql: """
+                UPDATE media_file SET state = 'missing', missing_since = coalesce(missing_since, ?)
+                WHERE id = ?
+                """, arguments: [timestamp, old.id])
+        }
+        for id in scanned {
+            let deadline = timestamp - 30 * 24 * 60 * 60
+            // Keep history and hand-edited matches available to a later move
+            // while dropping the old slot from the active library.
+            try db.execute(sql: """
+                UPDATE media_file SET state = 'ignored'
+                WHERE folder_id = ? AND state = 'missing' AND missing_since <= ?
+                  AND (item_id IS NOT NULL OR EXISTS (SELECT 1 FROM playback_state WHERE media_file_id = media_file.id))
+                """, arguments: [id, deadline])
+            try db.execute(sql: """
+                DELETE FROM media_file WHERE folder_id = ? AND state = 'missing' AND missing_since <= ?
+                """, arguments: [id, deadline])
+            try db.execute(sql: "UPDATE library_folder SET last_scan_at = ? WHERE id = ?", arguments: [timestamp, id])
+        }
+        return report
+    }
+
+    // Multiple vacated paths can describe the same verified inode after
+    // partial scans. Prefer an established path, or the earliest record
+    // when an incomplete scan left every observation provisional.
+    private static func preferredMoveSource(_ sources: [Entry], fingerprint: Data?) -> String? {
+        guard let fingerprint, sources.allSatisfy({ $0.fingerprint == fingerprint }) else { return nil }
+        let established = Set(sources.lazy.filter { !$0.provisional }.map(\.absolutePath))
+        if established.isEmpty { return sources.min { $0.id < $1.id }?.absolutePath }
+        return established.count == 1 ? established.first : nil
+    }
+
+    private static func conflictingFileIdentity(_ old: Entry, _ current: Discovery) -> Bool {
+        guard let original = old.identity, let observed = current.identity else { return false }
+        return original.volume == observed.volume && original.resource != observed.resource
+    }
+
+    private static func contentAgrees(_ old: Entry, _ current: Discovery) -> Bool {
+        if let a = old.fingerprint, let b = current.file.fingerprint { return a == b }
+        return old.size == nil || old.size == current.file.size
+    }
+
+    private static func positivelyMatches(_ old: Entry, _ current: Discovery) -> Bool {
+        if let a = old.fingerprint, let b = current.file.fingerprint { return a == b }
+        guard let a = old.identity, let b = current.identity else { return false }
+        return a == b && contentAgrees(old, current)
+    }
+
+    private static func sameOccupant(_ old: Entry, _ current: Discovery) -> Bool {
+        guard contentAgrees(old, current) else { return false }
+        if let a = old.identity, let b = current.identity {
+            // Same bytes may be restored through a replacement or a copy.
+            return a == b || (old.fingerprint != nil && old.fingerprint == current.file.fingerprint)
+        }
+        return true
+    }
+
+    static func absorbPlayback(from provisional: Int64, into original: Int64, in db: Database) throws {
+        try db.execute(sql: """
+            UPDATE media_file SET item_id = coalesce(item_id, (SELECT item_id FROM media_file WHERE id = ?))
+            WHERE id = ?
+            """, arguments: [provisional, original])
+        try LibraryPlaybackStore.mergePlayback(from: provisional, into: original, in: db)
+    }
+}
