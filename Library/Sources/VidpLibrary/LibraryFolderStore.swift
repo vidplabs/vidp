@@ -28,15 +28,30 @@ public actor LibraryFolderStore {
 
     public enum FolderError: LocalizedError {
         case notFolder
+        case volumePathConflict
 
-        public var errorDescription: String? { "Choose a folder Vidp can read." }
+        public var errorDescription: String? {
+            switch self {
+            case .notFolder: "Choose a folder Vidp can read."
+            case .volumePathConflict:
+                "A folder on a different drive already uses this path. Rename this drive in Finder, then try adding the folder again."
+            }
+        }
     }
 
     private let databaseURL: URL?
+    private let volumeUUID: @Sendable (URL) throws -> String?
     private var database: LibraryDatabase?
 
     public init(databaseURL: URL? = nil) {
+        self.init(databaseURL: databaseURL, volumeUUID: {
+            try $0.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+        })
+    }
+
+    init(databaseURL: URL?, volumeUUID: @escaping @Sendable (URL) throws -> String?) {
         self.databaseURL = databaseURL
+        self.volumeUUID = volumeUUID
     }
 
     private func pool() throws -> DatabasePool {
@@ -81,7 +96,7 @@ public actor LibraryFolderStore {
         let pool = try pool()
         let stored = try pool.read { db in
             try Row.fetchAll(db, sql: """
-                SELECT id, display_name, last_known_path, content_hint, bookmark, is_security_scoped
+                SELECT id, display_name, last_known_path, content_hint, bookmark, is_security_scoped, volume_uuid
                 FROM library_folder WHERE enabled = 1 ORDER BY added_at, id
                 """)
         }
@@ -96,12 +111,21 @@ public actor LibraryFolderStore {
             }
             let accessing = url.startAccessingSecurityScopedResource()
             defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .volumeUUIDStringKey])
-            guard values?.isDirectory == true else {
+            let storedVolume: String? = row["volume_uuid"]
+            guard (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true,
+                  let currentVolume = try? Self.ResolvedVolume(uuid: volumeUUID(url)),
+                  storedVolume == nil || currentVolume.uuid == storedVolume else {
                 return Folder(id: id, name: name, path: path, hint: hint, isAvailable: false)
             }
 
-            let current = url.standardizedFileURL.path
+            let current = url.standardizedFileURL.resolvingSymlinksInPath().path
+            if current != path {
+                let collision = try pool.read { db in
+                    try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM library_folder WHERE last_known_path = ? AND id != ?)",
+                                      arguments: [current, id]) ?? false
+                }
+                if collision { return Folder(id: id, name: name, path: path, hint: hint, isAvailable: false) }
+            }
             let currentName = url.lastPathComponent.isEmpty ? name : url.lastPathComponent
             if stale || current != path {
                 let candidate = stale ? try? Grant(url: url) : nil
@@ -110,7 +134,7 @@ public actor LibraryFolderStore {
                     try db.execute(sql: """
                         UPDATE library_folder SET last_known_path = ?, display_name = ?, volume_uuid = ?,
                             bookmark = ?, is_security_scoped = ? WHERE id = ?
-                        """, arguments: [current, currentName, values?.volumeUUIDString,
+                        """, arguments: [current, currentName, currentVolume.uuid,
                                           renewal?.data ?? grant.data, renewal?.scoped ?? grant.scoped, id])
                 }
             }
@@ -118,12 +142,17 @@ public actor LibraryFolderStore {
         }
     }
 
+    private struct ResolvedVolume {
+        let uuid: String?
+    }
+
     public func add(_ selection: URL) throws {
         guard selection.isFileURL else { throw FolderError.notFolder }
         let accessing = selection.startAccessingSecurityScopedResource()
         defer { if accessing { selection.stopAccessingSecurityScopedResource() } }
         let url = selection.standardizedFileURL.resolvingSymlinksInPath()
-        let values = try url.resourceValues(forKeys: [.isDirectoryKey, .volumeUUIDStringKey])
+        let values = try url.resourceValues(forKeys: [.isDirectoryKey])
+        let selectedVolume = try volumeUUID(url)
         guard values.isDirectory == true, FileManager.default.isReadableFile(atPath: url.path) else {
             throw FolderError.notFolder
         }
@@ -132,36 +161,46 @@ public actor LibraryFolderStore {
         let grant = try Grant(url: selection)
         let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
         try pool().write { db in
-            if let id = try Int64.fetchOne(db, sql: "SELECT id FROM library_folder WHERE last_known_path = ?",
-                                          arguments: [url.path]) {
+            if let existing = try Row.fetchOne(db, sql: """
+                SELECT id, volume_uuid FROM library_folder WHERE last_known_path = ? ORDER BY id LIMIT 1
+                """, arguments: [url.path]) {
+                let storedVolume: String? = existing["volume_uuid"]
+                guard storedVolume == selectedVolume else { throw FolderError.volumePathConflict }
+                let id: Int64 = existing["id"]
                 try db.execute(sql: """
                     UPDATE library_folder SET bookmark = ?, is_security_scoped = ?, display_name = ?,
                         volume_uuid = ?, enabled = 1 WHERE id = ?
-                    """, arguments: [grant.data, grant.scoped, name, values.volumeUUIDString, id])
+                    """, arguments: [grant.data, grant.scoped, name, selectedVolume, id])
             } else {
                 try db.execute(sql: """
                     INSERT INTO library_folder (bookmark, is_security_scoped, last_known_path, display_name,
                         volume_uuid, added_at) VALUES (?, ?, ?, ?, ?, ?)
-                    """, arguments: [grant.data, grant.scoped, url.path, name, values.volumeUUIDString,
+                    """, arguments: [grant.data, grant.scoped, url.path, name, selectedVolume,
                                     Date().timeIntervalSince1970])
             }
         }
     }
 
     public func videoCount(for id: Int64) async throws -> Int {
-        let grant = try await pool().read { db -> Grant? in
-            guard let row = try Row.fetchOne(db, sql: "SELECT bookmark, is_security_scoped FROM library_folder WHERE id = ?",
-                                             arguments: [id]) else { return nil }
-            return Grant(data: row["bookmark"], scoped: row["is_security_scoped"])
+        let saved = try await pool().read { db -> (Grant, String?)? in
+            guard let row = try Row.fetchOne(db, sql: """
+                SELECT bookmark, is_security_scoped, volume_uuid FROM library_folder WHERE id = ? AND enabled = 1
+                """, arguments: [id]) else { return nil }
+            return (Grant(data: row["bookmark"], scoped: row["is_security_scoped"]), row["volume_uuid"])
         }
-        guard let grant else { return 0 }
+        guard let (grant, expectedVolume) = saved else { return 0 }
         let (url, _) = try grant.resolve()
-        return try await Task.detached(priority: .utility) { try Self.countVideos(at: url) }.value
+        let identify = volumeUUID
+        let count = Task.detached(priority: .utility) {
+            try Self.countVideos(at: url, expectedVolume: expectedVolume, identify: identify)
+        }
+        return try await withTaskCancellationHandler { try await count.value } onCancel: { count.cancel() }
     }
 
-    private static func countVideos(at url: URL) throws -> Int {
+    private static func countVideos(at url: URL, expectedVolume: String?, identify: (URL) throws -> String?) throws -> Int {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        if let expectedVolume, try identify(url) != expectedVolume { throw FolderError.volumePathConflict }
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
         let extensions: Set<String> = ["mp4", "m4v", "mov", "mkv", "webm", "avi"]
         guard let entries = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys),
@@ -170,6 +209,7 @@ public actor LibraryFolderStore {
         }
         var count = 0
         for case let file as URL in entries {
+            try Task.checkCancellation()
             guard extensions.contains(file.pathExtension.lowercased()),
                   let info = try? file.resourceValues(forKeys: keys),
                   info.isRegularFile == true, info.isSymbolicLink != true else { continue }

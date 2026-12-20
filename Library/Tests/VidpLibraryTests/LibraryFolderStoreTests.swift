@@ -50,6 +50,49 @@ final class LibraryFolderStoreTests: XCTestCase {
         XCTAssertEqual(count, 2)
     }
 
+    func testConflictingVolumeCannotReplaceGrantOrSupplyCount() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("db.sqlite")
+        let original = LibraryFolderStore(databaseURL: database, volumeUUID: { _ in "drive-A" })
+        try await original.add(folder)
+        let initial = try await original.folders()
+        let first = try XCTUnwrap(initial.first)
+        try await original.setHint(.movies, for: first.id)
+        let replacement = LibraryFolderStore(databaseURL: database, volumeUUID: { _ in "drive-B" })
+        let offline = try await replacement.folders()
+        XCTAssertEqual(offline.first?.isAvailable, false)
+        do {
+            try await replacement.add(folder)
+            XCTFail("A different volume must not take over the existing path.")
+        } catch LibraryFolderStore.FolderError.volumePathConflict {}
+        do {
+            _ = try await replacement.videoCount(for: first.id)
+            XCTFail("A different volume must not be counted under the original folder.")
+        } catch LibraryFolderStore.FolderError.volumePathConflict {}
+
+        let distinct = root.appendingPathComponent("Other mount", isDirectory: true)
+        try FileManager.default.createDirectory(at: distinct, withIntermediateDirectories: false)
+        try await replacement.add(distinct)
+        let after = try await original.folders()
+        XCTAssertEqual(after.first?.id, first.id)
+        XCTAssertEqual(after.first?.hint, .movies)
+        XCTAssertEqual(after.first?.isAvailable, true)
+        XCTAssertEqual(after.count, 2)
+    }
+
+    func testRescanReturnsNewCountAfterFilesChange() async throws {
+        let (root, folder) = try fixture()
+        let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("db.sqlite"))
+        try await store.add(folder)
+        let folders = try await store.folders()
+        let id = try XCTUnwrap(folders.first?.id)
+        let before = try await store.videoCount(for: id)
+        XCTAssertEqual(before, 0)
+        try Data().write(to: folder.appendingPathComponent("New.mp4"))
+        let after = try await store.videoCount(for: id)
+        XCTAssertEqual(after, 1)
+    }
+
     func testRemoveDropsLibraryItemsButPreservesStandaloneHistory() async throws {
         let (root, folder) = try fixture()
         let url = root.appendingPathComponent("db.sqlite")

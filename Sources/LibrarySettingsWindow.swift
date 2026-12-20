@@ -31,8 +31,10 @@ private struct LibrarySettingsView: View {
     @State private var store = LibraryFolderStore()
     @State private var folders: [LibraryFolderStore.Folder] = []
     @State private var suggestions: [URL] = []
-    @State private var counts: [String: Int] = [:]
-    @State private var counting: Set<String> = []
+    @State private var counts: [Int64: Int] = [:]
+    @State private var counting: Set<Int64> = []
+    @State private var refreshGeneration = UUID()
+    @State private var countTask: Task<Void, Never>?
     @State private var errorMessage = ""
     @State private var showsError = false
     @State private var pendingRemoval: LibraryFolderStore.Folder?
@@ -100,7 +102,7 @@ private struct LibrarySettingsView: View {
                     return true
                 } isTargeted: { dropTarget = $0 }
 
-                let paths = Set(folders.map(\.path))
+                let paths = Set(folders.filter(\.isAvailable).map(\.path))
                 let remaining = suggestions.filter { !paths.contains($0.path) }
                 if !remaining.isEmpty {
                     GroupBox("Suggested Places") {
@@ -151,10 +153,10 @@ private struct LibrarySettingsView: View {
 
     private func detail(for folder: LibraryFolderStore.Folder) -> String {
         guard folder.isAvailable else { return "Unavailable · " + folder.path }
-        if let count = counts[folder.path] {
+        if let count = counts[folder.id] {
             return "\(count) \(count == 1 ? "video" : "videos") · " + folder.path
         }
-        if counting.contains(folder.path) { return "Counting videos… · " + folder.path }
+        if counting.contains(folder.id) { return "Counting videos… · " + folder.path }
         return folder.path
     }
 
@@ -196,21 +198,31 @@ private struct LibrarySettingsView: View {
     }
 
     @MainActor private func refresh() async {
+        let generation = UUID()
+        refreshGeneration = generation
+        countTask?.cancel()
         do {
-            folders = try await store.folders()
-            let visiblePaths = Set(folders.map(\.path))
-            counts = counts.filter { visiblePaths.contains($0.key) }
-            for folder in folders where folder.isAvailable && counts[folder.path] == nil && !counting.contains(folder.path) {
-                counting.insert(folder.path)
-                Task {
+            let latest = try await store.folders()
+            guard refreshGeneration == generation else { return }
+            folders = latest
+            let available = latest.filter(\.isAvailable)
+            counts.removeAll()
+            counting = Set(available.map(\.id))
+            countTask = Task {
+                for folder in available {
+                    guard !Task.isCancelled, generation == refreshGeneration else { return }
                     let count = try? await store.videoCount(for: folder.id)
-                    counting.remove(folder.path)
-                    if folders.contains(where: { $0.id == folder.id && $0.path == folder.path }) {
-                        counts[folder.path] = count
-                    }
+                    guard !Task.isCancelled, generation == refreshGeneration else { return }
+                    counting.remove(folder.id)
+                    counts[folder.id] = count
                 }
             }
-        } catch { report(error) }
+        } catch {
+            guard refreshGeneration == generation else { return }
+            counts.removeAll()
+            counting.removeAll()
+            report(error)
+        }
     }
 
     private func report(_ error: Error) {
