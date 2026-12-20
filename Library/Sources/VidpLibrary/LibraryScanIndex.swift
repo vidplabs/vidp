@@ -228,6 +228,9 @@ enum LibraryScanIndex {
         }
         let byIdentity = Dictionary(grouping: candidates.compactMap { row in row.identity.map { ($0, row) } }, by: { $0.0 })
         let byFingerprint = Dictionary(grouping: candidates.compactMap { row in row.fallback.map { ($0, row) } }, by: { $0.0 })
+        let previousByFingerprint = Dictionary(grouping: previous.compactMap { row in
+            row.fallback.map { ($0, row) }
+        }, by: { $0.0 })
         let foundFingerprints = Dictionary(grouping: discoveries.compactMap { entry in
             entry.fallback.map { ($0, entry.absolutePath) }
         }, by: { $0.0 }).mapValues { Set($0.map { $0.1 }) }
@@ -281,6 +284,26 @@ enum LibraryScanIndex {
                     } else {
                         ambiguousIdentity = true
                     }
+                }
+            }
+            // A same-volume rename can identify a provisional destination
+            // of an earlier cross-volume move, but not its original inode.
+            // Look past that provisional chain only when a single older
+            // cross-volume source with the same content is proven vacated.
+            if let identity = entry.identity,
+               let fingerprint = entry.fallback, foundFingerprints[fingerprint]?.count == 1,
+               let earliest = sourceAliases.map(\.id).min(),
+               sourceAliases.allSatisfy({
+                   $0.provisional && $0.identity == identity && $0.fallback == fingerprint && hasVacated($0)
+               }) {
+                let originals = previousByFingerprint[fingerprint, default: []].map(\.1).filter {
+                    if let volume = $0.volume { return volume != identity.volume && $0.id < earliest }
+                    return false
+                }
+                let paths = Set(originals.map(\.absolutePath))
+                if paths.count == 1, originals.allSatisfy(hasVacated) {
+                    preferredSource = paths.first
+                    sourceAliases += originals
                 }
             }
             if sourceAliases.isEmpty, !ambiguousIdentity,

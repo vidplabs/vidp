@@ -884,6 +884,73 @@ final class LibraryScannerTests: XCTestCase {
         }
     }
 
+    func testSecondRenameKeepsHistoryAfterCrossVolumeMove() async throws {
+        try await assertCrossVolumeRenameKeepsSeparateHistory(removesSource: true)
+    }
+
+    func testSecondRenameDoesNotTakeHistoryFromAVisibleCrossVolumeCopy() async throws {
+        try await assertCrossVolumeRenameKeepsSeparateHistory(removesSource: false)
+    }
+
+    private func assertCrossVolumeRenameKeepsSeparateHistory(removesSource: Bool) async throws {
+        let (root, source) = try fixture()
+        let destination = root.appendingPathComponent("OtherVolume")
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database, volumeUUID: {
+            $0.lastPathComponent == "OtherVolume" ? "volume-C" : "volume-B"
+        })
+        try await index.add(source)
+        try await index.add(destination)
+        let folders = try await index.folders()
+        let target = try XCTUnwrap(folders.first { $0.path == destination.path })
+        let a = source.appendingPathComponent("A.mp4")
+        let b = destination.appendingPathComponent("B.mp4")
+        let c = destination.appendingPathComponent("C.mp4")
+        let modification = Date(timeIntervalSince1970: 1_700_000_000)
+        try video(a)
+        try FileManager.default.setAttributes([.modificationDate: modification], ofItemAtPath: a.path)
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let registry = try await pool.read { db -> [(Int64, String, Data, String?)] in
+            try Row.fetchAll(db, sql: "SELECT id, last_known_path, bookmark, volume_uuid FROM library_folder")
+                .map { ($0[0], $0[1], $0[2], $0[3]) }
+        }
+        func scan(_ folderID: Int64? = nil) async throws {
+            let inputs = try registry.filter { folderID == nil || $0.0 == folderID }.map { id, path, bookmark, volume in
+                let url = URL(fileURLWithPath: path)
+                let walk = try LibraryScanWalk.walk(.init(id: id, url: url, volume: nil), control: LibraryScanControl())
+                let simulated = LibraryScanWalk.Result(root: .init(id: id, url: url, volume: volume),
+                    reachable: walk.reachable, complete: walk.complete, files: walk.files)
+                return LibraryScanIndex.Input(result: simulated, registeredPath: path, bookmark: bookmark)
+            }
+            try await pool.write { db in
+                _ = try LibraryScanIndex.apply(inputs, in: db)
+            }
+        }
+        try await scan()
+        let history = LibraryPlaybackStore(pool: pool)
+        let (original, _) = try history.bindPlayback(for: a.path)
+        try history.savePosition(for: a.path, position: 42, duration: 600, binding: original)
+        try history.saveTrack(for: a.path, track: .audio, id: 3, binding: original)
+
+        // A move across volumes copies the bytes to a new filesystem ID.
+        try FileManager.default.copyItem(at: a, to: b)
+        try FileManager.default.setAttributes([.modificationDate: modification], ofItemAtPath: b.path)
+        if removesSource { try FileManager.default.removeItem(at: a) }
+        try await scan(target.id)
+        let (intermediate, _) = try history.bindPlayback(for: b.path)
+        XCTAssertNotEqual(intermediate.id, original.id)
+        try history.saveTrack(for: b.path, track: .subtitle, id: 2, binding: intermediate)
+        try FileManager.default.moveItem(at: b, to: c)
+        try await scan()
+        let (resolved, state) = try history.bindPlayback(for: c.path)
+        XCTAssertEqual(resolved.id, removesSource ? original.id : intermediate.id)
+        XCTAssertEqual(state?.resumePosition, removesSource ? 42 : 0)
+        XCTAssertEqual(state?.audioTrackID, removesSource ? 3 : nil)
+        XCTAssertEqual(state?.subtitleTrackID, 2)
+        if !removesSource { XCTAssertEqual(try history.position(for: a.path)?.resumePosition, 42) }
+    }
+
     func testRepeatedDestinationOnlyScansKeepTheOriginalHistoryAfterRename() async throws {
         let (root, source) = try fixture()
         let destination = root.appendingPathComponent("Other")
