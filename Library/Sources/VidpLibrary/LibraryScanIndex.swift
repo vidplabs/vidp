@@ -187,8 +187,8 @@ enum LibraryScanIndex {
                 if let standalone = try Row.fetchOne(db, sql: """
                     SELECT id, fingerprint FROM media_file
                     WHERE folder_id IS NULL AND rel_path = ?
-                      AND (fingerprint = ? OR fingerprint IS NULL)
-                    ORDER BY fingerprint IS NULL, id LIMIT 1
+                      AND (fingerprint = ? OR (fingerprint IS NULL AND playback_detached = 0))
+                    ORDER BY fingerprint IS NULL, playback_detached, id LIMIT 1
                     """, arguments: [absolute, file.fingerprint]) {
                     let id: Int64 = standalone["id"]
                     let storedFingerprint: Data? = standalone["fingerprint"]
@@ -212,7 +212,7 @@ enum LibraryScanIndex {
                 try db.execute(sql: """
                     UPDATE media_file SET folder_id = ?, rel_path = ?, size = ?, mtime = ?,
                       file_resource_id = ?, fingerprint = ?, state = 'present', missing_since = NULL,
-                      scan_provisional = ?
+                      scan_provisional = ?, playback_detached = 0
                     WHERE id = ?
                     """, arguments: [entry.root.id, file.path, file.size, file.mtime,
                                       file.resourceID, file.fingerprint, provisional, id])

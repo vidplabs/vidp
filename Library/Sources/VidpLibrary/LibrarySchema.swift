@@ -130,6 +130,12 @@ enum LibrarySchema {
                     sid_updated_at = CASE WHEN sid IS NOT NULL THEN updated_at END;
                 """)
         }
+        migrator.registerMigration("library-v4-detached-playback") { db in
+            try db.execute(sql: """
+                ALTER TABLE media_file ADD COLUMN playback_detached INTEGER NOT NULL DEFAULT 0
+                    CHECK(playback_detached IN (0,1))
+                """)
+        }
         return migrator
     }
 

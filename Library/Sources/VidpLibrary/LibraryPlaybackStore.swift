@@ -187,6 +187,27 @@ struct LibraryPlaybackStore {
             if let id = try Int64.fetchOne(db, sql: resolvedPathsSQL(count: 1, requireFingerprint: true) + """
                 SELECT media_id FROM resolved
                 """, arguments: [path, fingerprint, fingerprint]) { return id }
+
+            // The original may have moved before removal. Recover a unique
+            // retained history only when direct playback positively identified
+            // different content at its old path. Do not enumerate or probe a
+            // removed folder or mistake a still-present original for a copy.
+            let detached = try Int64.fetchAll(db, sql: """
+                SELECT old.id FROM media_file old
+                WHERE old.folder_id IS NULL AND old.playback_detached = 1 AND old.fingerprint = ?
+                  AND old.rel_path != ?
+                  AND EXISTS (
+                    SELECT 1 FROM media_file replacement
+                    WHERE replacement.folder_id IS NULL AND replacement.playback_detached = 0
+                      AND replacement.rel_path = old.rel_path AND replacement.fingerprint != old.fingerprint
+                  )
+                LIMIT 2
+                """, arguments: [fingerprint, path])
+            if detached.count == 1, let id = detached.first {
+                try db.execute(sql: "UPDATE media_file SET rel_path = ?, playback_detached = 0 WHERE id = ?",
+                               arguments: [path, id])
+                return id
+            }
         }
 
         let indexedID = try Int64.fetchOne(db, sql: resolvedPathsSQL(count: 1) + """
@@ -196,7 +217,8 @@ struct LibraryPlaybackStore {
         // claims this path. Never inherit a known different indexed movie.
         if indexedID == nil || fingerprint == nil,
            let old = try Int64.fetchOne(db, sql: """
-                SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? AND fingerprint IS NULL
+                SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ?
+                    AND fingerprint IS NULL AND playback_detached = 0
                 ORDER BY id LIMIT 1
                 """, arguments: [path]) {
             if let fingerprint {
@@ -240,7 +262,7 @@ struct LibraryPlaybackStore {
                 SELECT r.idx, coalesce(s.media_id, (
                     SELECT m.id FROM media_file m
                     WHERE m.folder_id IS NULL AND m.rel_path = r.path\(fingerprintClause)
-                    ORDER BY m.id LIMIT 1
+                    ORDER BY m.playback_detached, m.id LIMIT 1
                 )) AS media_id
                 FROM requested r LEFT JOIN scanned s ON s.idx = r.idx
             )

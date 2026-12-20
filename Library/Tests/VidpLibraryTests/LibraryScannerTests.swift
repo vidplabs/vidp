@@ -362,6 +362,41 @@ final class LibraryScannerTests: XCTestCase {
         XCTAssertEqual(try history.position(for: original.path)?.resumePosition, 102)
     }
 
+    func testRemoveBeforeRescanKeepsReplacementAndMovedMovieHistoriesSeparate() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(folder)
+        let folders = try await index.folders()
+        let folderID = try XCTUnwrap(folders.first?.id)
+        let a = folder.appendingPathComponent("A.mp4")
+        let b = folder.appendingPathComponent("B.mp4")
+        try video(a)
+        _ = try await index.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        let (original, _) = try history.bindPlayback(for: a.path)
+        try history.savePosition(for: a.path, position: 42, duration: 600, binding: original)
+        try history.saveTrack(for: a.path, track: .audio, id: 3, binding: original)
+        try FileManager.default.moveItem(at: a, to: b)
+        try video(a, size: 1_200_000)
+        let (replacement, _) = try history.bindPlayback(for: a.path)
+        try history.savePosition(for: a.path, position: 82, duration: 600, binding: replacement)
+
+        try await index.remove(folderID)
+
+        let (_, replacementState) = try history.bindPlayback(for: a.path)
+        let (_, originalState) = try history.bindPlayback(for: b.path)
+        XCTAssertEqual(replacementState?.resumePosition, 82)
+        XCTAssertNil(replacementState?.audioTrackID)
+        XCTAssertEqual(originalState?.resumePosition, 42)
+        XCTAssertEqual(originalState?.audioTrackID, 3)
+        try await pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM playback_state"), 2)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM library_folder"), 0)
+        }
+    }
+
     func testOfflineDoesNotStartMissingClockAndGraceDoesNotDeletePlayback() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")

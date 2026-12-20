@@ -110,6 +110,7 @@ final class LibraryFolderStoreTests: XCTestCase {
                   (1, ?, 'clip.mp4', 0, 1), (2, ?, 'empty.mp4', 0, 2),
                   (3, ?, 'duplicate.mp4', 0, 1), (4, NULL, ?, 0, NULL)
                 """, arguments: [id, id, id, duplicate.path])
+            try db.execute(sql: "UPDATE media_file SET fingerprint = X'22' WHERE id IN (3,4)")
             try db.execute(sql: """
                 INSERT INTO playback_state (media_file_id, position, aid, updated_at)
                 VALUES (1, 42, 3, 10), (3, 60, 4, 20), (4, 30, 2, 5)

@@ -287,7 +287,7 @@ public actor LibraryFolderStore {
             guard let root = try String.fetchOne(db, sql: "SELECT last_known_path FROM library_folder WHERE id = ?",
                                                 arguments: [id]) else { return }
             let files = try Row.fetchAll(db, sql: """
-                SELECT m.id, m.rel_path, p.media_file_id AS history_id
+                SELECT m.id, m.rel_path, m.fingerprint, p.media_file_id AS history_id
                 FROM media_file m LEFT JOIN playback_state p ON p.media_file_id = m.id WHERE m.folder_id = ?
                 """, arguments: [id])
             let shows = try Int64.fetchAll(db, sql: """
@@ -307,15 +307,17 @@ public actor LibraryFolderStore {
                 let relative: String = file["rel_path"]
                 let absolute = URL(fileURLWithPath: root, isDirectory: true)
                     .appendingPathComponent(relative).standardizedFileURL.path
-                if let standalone = try Int64.fetchOne(db, sql: """
-                    SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? ORDER BY id LIMIT 1
-                    """, arguments: [absolute]) {
+                let fingerprint: Data? = file["fingerprint"]
+                if let fingerprint, let standalone = try Int64.fetchOne(db, sql: """
+                    SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? AND fingerprint = ?
+                    ORDER BY playback_detached, id LIMIT 1
+                    """, arguments: [absolute, fingerprint]) {
                     try LibraryPlaybackStore.mergePlayback(from: fileID, into: standalone, in: db)
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                 } else {
                     try db.execute(sql: """
                         UPDATE media_file SET folder_id = NULL, item_id = NULL, rel_path = ?, state = 'present',
-                            missing_since = NULL WHERE id = ?
+                            missing_since = NULL, playback_detached = 1 WHERE id = ?
                         """, arguments: [absolute, fileID])
                 }
             }
