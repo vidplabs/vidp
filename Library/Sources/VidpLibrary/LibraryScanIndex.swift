@@ -186,8 +186,10 @@ enum LibraryScanIndex {
                 let absolute = entry.root.url.appendingPathComponent(file.path).standardizedFileURL.path
                 if let standalone = try Row.fetchOne(db, sql: """
                     SELECT id, fingerprint FROM media_file
-                    WHERE folder_id IS NULL AND rel_path = ? ORDER BY id LIMIT 1
-                    """, arguments: [absolute]) {
+                    WHERE folder_id IS NULL AND rel_path = ?
+                      AND (fingerprint = ? OR fingerprint IS NULL)
+                    ORDER BY fingerprint IS NULL, id LIMIT 1
+                    """, arguments: [absolute, file.fingerprint]) {
                     let id: Int64 = standalone["id"]
                     let storedFingerprint: Data? = standalone["fingerprint"]
                     let sameStandalone = storedFingerprint.map { $0 == file.fingerprint } ?? false

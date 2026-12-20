@@ -1161,7 +1161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         // Playback proceeds immediately. Never apply a stale resume if storage
         // is slow, a newer file has opened, or the viewer already sought.
         let deadline = DispatchTime.now() + 1
-        playbackLibrary.load(paths: [path]) { [weak self] states in
+        playbackLibrary.beginPlayback(path: path) { [weak self] states in
             guard let self, self.playbackLoad == load, self.loadedQueuePath == path,
                   self.playerView.actualPlaybackPath == path else { return }
             let state = states?[path]

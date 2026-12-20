@@ -273,6 +273,95 @@ final class LibraryScannerTests: XCTestCase {
         XCTAssertEqual(try history.position(for: original.path)?.resumePosition, 42)
     }
 
+    func testOpeningReplacementBeforeRescanBindsPlaybackToTheNewMovie() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(folder)
+        let a = folder.appendingPathComponent("A.mp4")
+        let b = folder.appendingPathComponent("B.mp4")
+        try video(a)
+        _ = try await index.scan()
+
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        try history.savePosition(for: a.path, position: 42, duration: 600, now: Date(timeIntervalSince1970: 10))
+        try history.saveTrack(for: a.path, track: .subtitle, id: 3, now: Date(timeIntervalSince1970: 11))
+        try FileManager.default.moveItem(at: a, to: b)
+        try video(a, size: 1_200_000)
+
+        let suite = "vidp-scanner-session-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let session = LibraryPlaybackSession(defaults: defaults, databaseURL: database)
+        let loaded = expectation(description: "open replacement without old history")
+        session.beginPlayback(path: a.path) { states in
+            XCTAssertNil(states?[a.path])
+            loaded.fulfill()
+        }
+        await fulfillment(of: [loaded], timeout: 3)
+        session.savePosition(path: a.path, position: 82, duration: 600)
+        session.saveTrack(path: a.path, track: .audio, id: 2)
+        let flushed = expectation(description: "replacement checkpoint persisted")
+        session.flush { flushed.fulfill() }
+        await fulfillment(of: [flushed], timeout: 3)
+
+        _ = try await index.scan()
+        XCTAssertEqual(try history.position(for: b.path)?.resumePosition, 42)
+        XCTAssertEqual(try history.position(for: b.path)?.subtitleTrackID, 3)
+        XCTAssertEqual(try history.position(for: a.path)?.resumePosition, 82)
+        XCTAssertEqual(try history.position(for: a.path)?.audioTrackID, 2)
+        XCTAssertNil(try history.position(for: a.path)?.subtitleTrackID)
+
+        // The scanner can absorb a temporary row while the player stays open.
+        // Later checkpoints must still resolve to the replacement.
+        session.savePosition(path: a.path, position: 102, duration: 600)
+        let postScan = expectation(description: "checkpoint after rescan")
+        session.flush { postScan.fulfill() }
+        await fulfillment(of: [postScan], timeout: 3)
+        XCTAssertEqual(try history.position(for: a.path)?.resumePosition, 102)
+        XCTAssertEqual(try history.position(for: b.path)?.resumePosition, 42)
+    }
+
+    func testOpenSessionRebindsAfterTheScannerAbsorbsItsStandaloneRow() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(folder)
+        let original = folder.appendingPathComponent("Film.mp4")
+        let outside = root.appendingPathComponent("Outside.mp4")
+        try video(original)
+        _ = try await index.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        try history.savePosition(for: original.path, position: 42, duration: 600, now: Date(timeIntervalSince1970: 10))
+        try FileManager.default.moveItem(at: original, to: outside)
+        _ = try await index.scan()
+        try FileManager.default.moveItem(at: outside, to: original)
+
+        let suite = "vidp-scanner-session-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let session = LibraryPlaybackSession(defaults: defaults, databaseURL: database)
+        let loaded = expectation(description: "bind standalone before rescan")
+        session.beginPlayback(path: original.path) { _ in loaded.fulfill() }
+        await fulfillment(of: [loaded], timeout: 3)
+        session.savePosition(path: original.path, position: 82, duration: 600)
+        let first = expectation(description: "save standalone checkpoint")
+        session.flush { first.fulfill() }
+        await fulfillment(of: [first], timeout: 3)
+        _ = try await index.scan()
+        try await pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file"), 1)
+        }
+
+        session.savePosition(path: original.path, position: 102, duration: 600)
+        let second = expectation(description: "flush rebound checkpoint")
+        session.flush { second.fulfill() }
+        await fulfillment(of: [second], timeout: 3)
+        XCTAssertEqual(try history.position(for: original.path)?.resumePosition, 102)
+    }
+
     func testOfflineDoesNotStartMissingClockAndGraceDoesNotDeletePlayback() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")
