@@ -44,8 +44,7 @@ the source metadata and the media rights notices.
 
 `scripts/benchmark-observed-parser.sh` runs the checked-in, source-linked
 manifest offline. The six archive cases above are the original seed; the
-first metadata batch brings coverage to 38 cases (32 pass). This is still
-a preliminary result, not a representative score. For these labeled records, missing fields are
+subsequent batches are still a preliminary sample, not a representative score. For these labeled records, missing fields are
 assertions that the parser should not invent a value. In particular, an
 absolute episode without an identified season must not become season 1.
 
@@ -96,6 +95,20 @@ Verified parsing misses stay in the manifest. This batch is deliberately
 not the final mix: most of its recordings and extras come from single
 collections, so expand source and format coverage before using the gate
 in CI.
+
+### Multilingual catalog batch
+
+Sampled fixed Commons full-film language/year categories: Bengali
+1932/1933/1937/1939/1940/1961–1963, German 1920–1922/1924/1926,
+Russian 1928/1929/1953, and French 1928/1930/1953. File namespaces,
+video MIME types, collection years, and editorial file descriptions were
+checked before running the parser. Use one copy of each film, preferring
+the film’s language over a duplicate Romanized or translated rendition.
+Where a catalog offers multiple titles, expect the title used in the
+original filename. Do not turn a category year into an expected year
+when the filename does not include it. Skip short clips, contradictory
+dates, and metadata insufficient to identify a complete film; only the
+Bengali, German, and Russian lists yielded accepted entries in this batch.
 
 ## Known differences between upstream labels and Vidp policy
 
