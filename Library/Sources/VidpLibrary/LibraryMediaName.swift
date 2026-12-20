@@ -241,13 +241,8 @@ extension MediaNameParser {
             return generic.contains(name.lowercased()) || name.isEmpty ? nil : name
         }
 
-        // A leading sequence needs a show title from the surrounding folders.
-        let sequence = matches(sequencePattern, in: basename).first.flatMap {
-            ($0[1] ?? showHint) == nil ? nil : $0
-        }
-        let xList = matches(xEpisodeListPattern, in: basename).first.flatMap {
-            ($0[1] ?? showHint) == nil ? nil : $0
-        }
+        let sequence = episodeSequence(in: basename, showHint: showHint)
+        let leadingEpisode = showHint.flatMap { _ in matches(episodeAtStart, in: basename).first }
 
         var title = legacy.title
         var year = legacy.year
@@ -264,7 +259,7 @@ extension MediaNameParser {
             season = nil
             episodes = []
             episodeTitle = nil
-        } else if let date, legacy.episode == nil, sequence == nil, xList == nil, localized == nil,
+        } else if let date, legacy.episode == nil, sequence == nil, leadingEpisode == nil, localized == nil,
                   calendarSeason == nil {
             let show = parseDirectory(name: date.title)
             title = show.title
@@ -283,36 +278,13 @@ extension MediaNameParser {
             year = show.year
             season = calendarSeason[2].flatMap(Int.init)
             episodes = [number]
-        } else if let sequence, let show = sequence[1] ?? showHint, let seasonString = sequence[2],
-                  let first = sequence[3].flatMap(Int.init), let rest = sequence[4] {
-            let showName = parseDirectory(name: show)
-            title = showName.title
-            year = showName.year
-            season = Int(seasonString)
-            episodes = [first]
-            var previous = first
-            for token in matches(endEpisodePattern, in: rest) {
-                guard let number = token[2].flatMap(Int.init) else { continue }
-                if token[1] == "-", number > previous {
-                    episodes += ((previous + 1)...number).filter { !episodes.contains($0) }
-                } else if !episodes.contains(number) {
-                    episodes.append(number)
-                }
-                previous = number
-            }
-            if let firstMatch = sequencePattern.firstMatch(in: basename, range: NSRange(basename.startIndex..., in: basename)) {
-                episodeTitle = explicitLibraryEpisodeTitle(after: (basename as NSString).substring(from: NSMaxRange(firstMatch.range)))
-            }
-        } else if let xList, let show = xList[1] ?? showHint, let episode = xList[3].flatMap(Int.init), let rest = xList[4] {
-            let showName = parseDirectory(name: show)
-            title = showName.title
-            year = showName.year
-            season = xList[2].flatMap(Int.init)
-            episodes = [episode]
-            for value in rest.lowercased().split(separator: "x").compactMap({ Int($0) }) where !episodes.contains(value) {
-                episodes.append(value)
-            }
-        } else if let showHint, let prefix = matches(episodeAtStart, in: basename).first,
+        } else if let sequence {
+            title = sequence.show.title
+            year = sequence.show.year
+            season = sequence.season
+            episodes = sequence.episodes
+            episodeTitle = sequence.subtitle
+        } else if let showHint, let prefix = leadingEpisode,
                   let fileSeason = (prefix[1] ?? prefix[3]).flatMap(Int.init),
                   let episode = (prefix[2] ?? prefix[4]).flatMap(Int.init) {
             let show = parseDirectory(name: showHint)
@@ -459,7 +431,16 @@ extension MediaNameParser {
         if !personalRecording, episodes.isEmpty, season == nil, date == nil,
            let nearby, looksLikeOpaqueEpisodeFile(basename, releaseFolder: nearby) {
             let release = parseDirectory(name: nearby)
-            if let number = release.episode, !release.title.isEmpty {
+            let preparedRelease = prepareLibraryFilename(nearby + ".mkv", folder: nil, trailerFolder: false)
+            let releaseBasename = (preparedRelease.filename as NSString).deletingPathExtension
+            if let sequence = episodeSequence(in: releaseBasename), !sequence.show.title.isEmpty {
+                title = sequence.show.title
+                year = sequence.show.year
+                season = sequence.season
+                episodes = sequence.episodes
+                episodeTitle = sequence.subtitle
+                folderAirDate = episodeDate(releaseBasename)?.components
+            } else if let number = release.episode, !release.title.isEmpty {
                 title = release.title
                 year = release.year
                 season = release.season
@@ -695,6 +676,40 @@ extension MediaNameParser {
         // Require an independently tagged release folder before using it.
         return !matches(opaqueMixedCaseFile, in: basename).isEmpty
             && !matches(technicalBoundary, in: releaseFolder).isEmpty
+    }
+
+    private static func episodeSequence(in basename: String, showHint: String? = nil)
+        -> (show: ParsedMedia, season: Int, episodes: [Int], subtitle: String?)? {
+        let range = NSRange(basename.startIndex..., in: basename)
+        if let fields = matches(sequencePattern, in: basename).first,
+           let title = fields[1] ?? showHint, let season = fields[2].flatMap(Int.init),
+           let first = fields[3].flatMap(Int.init), let rest = fields[4] {
+            var episodes = [first]
+            var previous = first
+            for token in matches(endEpisodePattern, in: rest) {
+                guard let number = token[2].flatMap(Int.init) else { continue }
+                if token[1] == "-", number > previous {
+                    episodes += ((previous + 1)...number).filter { !episodes.contains($0) }
+                } else if !episodes.contains(number) {
+                    episodes.append(number)
+                }
+                previous = number
+            }
+            let subtitle = sequencePattern.firstMatch(in: basename, range: range).flatMap {
+                explicitLibraryEpisodeTitle(after: (basename as NSString).substring(from: NSMaxRange($0.range)))
+            }
+            return (parseDirectory(name: title), season, episodes, subtitle)
+        }
+        if let fields = matches(xEpisodeListPattern, in: basename).first,
+           let title = fields[1] ?? showHint, let season = fields[2].flatMap(Int.init),
+           let first = fields[3].flatMap(Int.init), let rest = fields[4] {
+            var episodes = [first]
+            for value in rest.lowercased().split(separator: "x").compactMap({ Int($0) }) where !episodes.contains(value) {
+                episodes.append(value)
+            }
+            return (parseDirectory(name: title), season, episodes, nil)
+        }
+        return nil
     }
 
     private static func explicitLibraryEpisodeTitle(after marker: String) -> String? {

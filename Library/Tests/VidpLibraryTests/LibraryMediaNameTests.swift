@@ -48,6 +48,35 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(MediaNameParser.parse(filename: "1x01x03.mkv", folders: folders).episodes, [1, 3])
     }
 
+    func testFolderEpisodeKeepsItsNumberAndAirDate() {
+        let result = MediaNameParser.parse(filename: "S01E03 - 2024-05-01.mkv",
+                                           folders: ["Example Show", "Season 01"])
+        XCTAssertEqual(result.title, "Example Show")
+        XCTAssertEqual(result.season, 1)
+        XCTAssertEqual(result.episodes, [3])
+        XCTAssertEqual(result.airDate, DateComponents(year: 2024, month: 5, day: 1))
+        let titleOnly = MediaNameParser.parse(filename: "Example Show - 2024-05-01.mkv", folders: [])
+        XCTAssertEqual(titleOnly.title, "Example Show")
+        XCTAssertTrue(titleOnly.episodes.isEmpty)
+    }
+
+    func testOpaqueFileRecoversSequencesFromReleaseFolder() {
+        for (release, expected) in [
+            ("Example.Show.S01E01-E03.1080p", [1, 2, 3]),
+            ("Example.Show.S01E01E03.1080p", [1, 3]),
+            ("Example.Show.1x01x03.1080p", [1, 3])
+        ] {
+            let result = MediaNameParser.parse(filename: "d34db33fd34db33fd34db33f.mkv", folders: [release])
+            XCTAssertEqual(result.title, "Example Show", release)
+            XCTAssertEqual(result.season, 1, release)
+            XCTAssertEqual(result.episodes, expected, release)
+        }
+        let explicit = MediaNameParser.parse(filename: "Different.Show.S02E04.mkv",
+                                             folders: ["Example.Show.S01E01-E03.1080p"])
+        XCTAssertEqual(explicit.episodes, [4])
+        XCTAssertEqual(explicit.season, 2)
+    }
+
     func testNumberRangesAndBracketedEpisodeMarkers() {
         let joined = MediaNameParser.parse(filename: "Show.S03E01-04 - Shared Story.mkv", folders: [])
         XCTAssertEqual(joined.episodes, [1, 2, 3, 4])
