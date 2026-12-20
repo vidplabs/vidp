@@ -60,6 +60,12 @@ extension MediaNameParser {
     private static let numberedHyphenatedShow = libraryRegex(#"^[\p{L}\p{M}]+-[0-9]{1,3}$"#)
     private static let releaseYear = libraryRegex(#"(?:[. _-]?)\(((?:19|20)[0-9]{2})\)(?=$|[. _-])"#)
     private static let websitePrefix = libraryRegex(#"(?i)^www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+[. _]+-[. _]+"#)
+    private static let leadingCodecPair = libraryRegex(
+        #"(?i)^(?:[hx]26[45])[. _]+-[. _]+(?:hevc|avc)[. _-]+(?=[\p{L}\p{N}])"#
+    )
+    private static let trailingAudioTechnical = libraryRegex(
+        #"(?i)(?:[. _-]+(?:aac|ac3|eac3|dts|flac|truehd)(?:[. _-]+(?:[257][. _][01]|[1-8]ch))?)+$"#
+    )
     private static let technicalBracket = libraryRegex(
         #"(?i)[\[(][^\]\)]*(?:\b(?:[0-9]{3,4}p|[0-9]{3,4}x[0-9]{3,4}|[xh]26[45]|hevc|bdrip|dvdrip|web[.-]?dl|flac)\b)[^\]\)]*[\])]"#
     )
@@ -153,8 +159,10 @@ extension MediaNameParser {
         let originalFilename = removeIdentifiers(filename)
         let withGroupVerified = removeConfirmedReleasePrefix(originalFilename, folder: folders.last)
         let withoutWebsite = replacing(websitePrefix, in: withGroupVerified)
-        let cleanedFilename = replacing(leadingReleaseGroup, in: withoutWebsite)
-        let hasReleaseGroup = withoutWebsite != cleanedFilename
+        let withoutCodecPair = replacing(leadingCodecPair, in: withoutWebsite)
+        let releaseFilename = matches(technicalBoundary, in: withoutCodecPair).isEmpty ? withoutWebsite : withoutCodecPair
+        let cleanedFilename = replacing(leadingReleaseGroup, in: releaseFilename)
+        let hasReleaseGroup = releaseFilename != cleanedFilename
         let verbose = verboseSeasonEpisode.stringByReplacingMatches(
             in: cleanedFilename, range: NSRange(cleanedFilename.startIndex..., in: cleanedFilename),
             withTemplate: "$2 S$1E$3 "
@@ -425,7 +433,8 @@ extension MediaNameParser {
         }.min { $0.range.location < $1.range.location }
         if !personalRecording, !isExtra, year == nil, season == nil, episodes.isEmpty, date == nil,
            let technical, let range = Range(technical.range, in: basename) {
-            let prefix = String(basename[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawPrefix = String(basename[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let prefix = replacing(trailingAudioTechnical, in: rawPrefix)
             let trailer = movieTechnicalTrailer.firstMatch(in: prefix, range: NSRange(prefix.startIndex..., in: prefix))
             let split = trailer.flatMap { Range($0.range, in: prefix) }
             let name = split.map { String(prefix[..<$0.lowerBound]) } ?? prefix

@@ -409,6 +409,19 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertTrue(readable.episodes.isEmpty)
     }
 
+    func testCodecPreamblesAndTaggedAudioTailsDoNotObscureMovieTitles() {
+        let edition = MediaNameParser.parse(filename: "h265 - HEVC A Movie Unrated Director Cut French 1080p DTS.mkv", folders: [])
+        XCTAssertEqual(edition.title, "A Movie")
+        XCTAssertEqual(edition.languages, ["French"])
+
+        let remaster = MediaNameParser.parse(filename: "A.Movie.Extended.HFR.48fps.ITA.ENG.AC3.BDRip.1080p.mkv", folders: [])
+        XCTAssertEqual(remaster.title, "A Movie")
+        XCTAssertEqual(remaster.edition, "Extended")
+
+        let readable = MediaNameParser.parse(filename: "The AAC.mkv", folders: [])
+        XCTAssertEqual(readable.title, MediaNameParser.parse(filename: "The AAC.mkv").title)
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")
