@@ -2273,5 +2273,1193 @@
     "source": "Wikimedia Commons / U.S. National Archives",
     "source_url": "https://commons.wikimedia.org/wiki/File:Deep_Sea_Fishing_in_Florida_(31-MP-611).webm",
     "kind": "recording"
+  },
+  {
+    "path": "Season 01/Gilligans.Island.S01E01.Two.on.a.Raft.mp4",
+    "title": "Gilligan's Island",
+    "season": 1,
+    "episodes": [
+      1
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/gilligans-island-complete-tv-series",
+    "label_source_url": "https://www.tvmaze.com/episodes/259175/gilligans-island-1x01-two-on-a-raft",
+    "kind": "episode"
+  },
+  {
+    "path": "Season 01/Gilligans.Island.S01E15.So.Sorry,.My.Island.Now.mp4",
+    "title": "Gilligan's Island",
+    "season": 1,
+    "episodes": [
+      15
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/gilligans-island-complete-tv-series",
+    "label_source_url": "https://www.tvmaze.com/episodes/259189/gilligans-island-1x15-so-sorry-my-island-now",
+    "kind": "episode"
+  },
+  {
+    "path": "Season 01/Gilligans.Island.S01E29.Three.to.Get.Ready.mp4",
+    "title": "Gilligan's Island",
+    "season": 1,
+    "episodes": [
+      29
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/gilligans-island-complete-tv-series",
+    "label_source_url": "https://www.tvmaze.com/episodes/259203/gilligans-island-1x29-three-to-get-ready",
+    "kind": "episode"
+  },
+  {
+    "path": "Season 02/Gilligans.Island.S02E07.Castaways.Pictures.Presents.mp4",
+    "title": "Gilligan's Island",
+    "season": 2,
+    "episodes": [
+      7
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/gilligans-island-complete-tv-series",
+    "label_source_url": "https://www.tvmaze.com/episodes/259217/gilligans-island-2x07-castaways-pictures-presents",
+    "kind": "episode"
+  },
+  {
+    "path": "Season 02/Gilligans.Island.S02E20.Love.Me,.Love.My.Skipper.mp4",
+    "title": "Gilligan's Island",
+    "season": 2,
+    "episodes": [
+      20
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/gilligans-island-complete-tv-series",
+    "label_source_url": "https://www.tvmaze.com/episodes/259230/gilligans-island-2x20-love-me-love-my-skipper",
+    "kind": "episode"
+  },
+  {
+    "path": "Season 03/Gilligans.Island.S03E02.Gilligan.vs..Gilligan.mp4",
+    "title": "Gilligan's Island",
+    "season": 3,
+    "episodes": [
+      2
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/gilligans-island-complete-tv-series",
+    "label_source_url": "https://www.tvmaze.com/episodes/259244/gilligans-island-3x02-gilligan-vs-gilligan",
+    "kind": "episode"
+  },
+  {
+    "path": "Season 03/Gilligans.Island.S03E16.Take.a.Dare.mp4",
+    "title": "Gilligan's Island",
+    "season": 3,
+    "episodes": [
+      16
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/gilligans-island-complete-tv-series",
+    "label_source_url": "https://www.tvmaze.com/episodes/259258/gilligans-island-3x16-take-a-dare",
+    "kind": "episode"
+  },
+  {
+    "path": "Season 03/Gilligans.Island.S03E30.Gilligan,.the.Goddess.mp4",
+    "title": "Gilligan's Island",
+    "season": 3,
+    "episodes": [
+      30
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/gilligans-island-complete-tv-series",
+    "label_source_url": "https://www.tvmaze.com/episodes/259272/gilligans-island-3x30-gilligan-the-goddess",
+    "kind": "episode"
+  },
+  {
+    "path": "Fawlty Towers S01E01 - A touch of class.mkv",
+    "title": "Fawlty Towers",
+    "season": 1,
+    "episodes": [
+      1
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/fawlty-towers-complete-series-1975",
+    "label_source_url": "https://www.tvmaze.com/episodes/54644/fawlty-towers-1x01-a-touch-of-class",
+    "kind": "episode"
+  },
+  {
+    "path": "Fawlty Towers S01E02 - The Builders.mkv",
+    "title": "Fawlty Towers",
+    "season": 1,
+    "episodes": [
+      2
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/fawlty-towers-complete-series-1975",
+    "label_source_url": "https://www.tvmaze.com/episodes/54645/fawlty-towers-1x02-the-builders",
+    "kind": "episode"
+  },
+  {
+    "path": "Fawlty Towers S01E04 - The Hotel inspectors.mkv",
+    "title": "Fawlty Towers",
+    "season": 1,
+    "episodes": [
+      4
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/fawlty-towers-complete-series-1975",
+    "label_source_url": "https://www.tvmaze.com/episodes/54647/fawlty-towers-1x04-the-hotel-inspectors",
+    "kind": "episode"
+  },
+  {
+    "path": "Fawlty Towers S01E06 - The Germans.mkv",
+    "title": "Fawlty Towers",
+    "season": 1,
+    "episodes": [
+      6
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/fawlty-towers-complete-series-1975",
+    "label_source_url": "https://www.tvmaze.com/episodes/54649/fawlty-towers-1x06-the-germans",
+    "kind": "episode"
+  },
+  {
+    "path": "Fawlty Towers S02E02 - The psychiatrist.mkv",
+    "title": "Fawlty Towers",
+    "season": 2,
+    "episodes": [
+      2
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/fawlty-towers-complete-series-1975",
+    "label_source_url": "https://www.tvmaze.com/episodes/54651/fawlty-towers-2x02-the-psychiatrist",
+    "kind": "episode"
+  },
+  {
+    "path": "Fawlty Towers S02E03 - Waldorf salad.mkv",
+    "title": "Fawlty Towers",
+    "season": 2,
+    "episodes": [
+      3
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/fawlty-towers-complete-series-1975",
+    "label_source_url": "https://www.tvmaze.com/episodes/54652/fawlty-towers-2x03-waldorf-salad",
+    "kind": "episode"
+  },
+  {
+    "path": "Fawlty Towers S02E05 - The anniversary.mkv",
+    "title": "Fawlty Towers",
+    "season": 2,
+    "episodes": [
+      5
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/fawlty-towers-complete-series-1975",
+    "label_source_url": "https://www.tvmaze.com/episodes/54654/fawlty-towers-2x05-the-anniversary",
+    "kind": "episode"
+  },
+  {
+    "path": "Blackadder.S02E01.Bells.1080p.BluRay.EAC3.2.0.1080p.x265-iVy.mkv",
+    "title": "Blackadder",
+    "season": 2,
+    "episodes": [
+      1
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/blackadder-s02",
+    "label_source_url": "https://www.tvmaze.com/episodes/102296/blackadder-2x01-bells",
+    "kind": "episode"
+  },
+  {
+    "path": "Blackadder.S02E02.Head.1080p.BluRay.EAC3.2.0.1080p.x265-iVy.mkv",
+    "title": "Blackadder",
+    "season": 2,
+    "episodes": [
+      2
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/blackadder-s02",
+    "label_source_url": "https://www.tvmaze.com/episodes/102297/blackadder-2x02-head",
+    "kind": "episode"
+  },
+  {
+    "path": "Blackadder.S02E03.Potato.1080p.BluRay.EAC3.2.0.1080p.x265-iVy.mkv",
+    "title": "Blackadder",
+    "season": 2,
+    "episodes": [
+      3
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/blackadder-s02",
+    "label_source_url": "https://www.tvmaze.com/episodes/102298/blackadder-2x03-potato",
+    "kind": "episode"
+  },
+  {
+    "path": "Blackadder.S02E04.Money.1080p.BluRay.EAC3.2.0.1080p.x265-iVy.mkv",
+    "title": "Blackadder",
+    "season": 2,
+    "episodes": [
+      4
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/blackadder-s02",
+    "label_source_url": "https://www.tvmaze.com/episodes/102299/blackadder-2x04-money",
+    "kind": "episode"
+  },
+  {
+    "path": "Blackadder.S02E05.Beer.1080p.BluRay.EAC3.2.0.1080p.x265-iVy.mkv",
+    "title": "Blackadder",
+    "season": 2,
+    "episodes": [
+      5
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/blackadder-s02",
+    "label_source_url": "https://www.tvmaze.com/episodes/102300/blackadder-2x05-beer",
+    "kind": "episode"
+  },
+  {
+    "path": "Blackadder.S02E06.Chains.1080p.BluRay.EAC3.2.0.1080p.x265-iVy.mkv",
+    "title": "Blackadder",
+    "season": 2,
+    "episodes": [
+      6
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/blackadder-s02",
+    "label_source_url": "https://www.tvmaze.com/episodes/102301/blackadder-2x06-chains",
+    "kind": "episode"
+  },
+  {
+    "path": "Red Dwarf S01E01 The End.mp4",
+    "title": "Red Dwarf",
+    "season": 1,
+    "episodes": [
+      1
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/red-dwarf-s-13-e-01-the-promised-land-pt-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/34259/red-dwarf-1x01-the-end",
+    "kind": "episode"
+  },
+  {
+    "path": "Red Dwarf S02E05 Queeg.mp4",
+    "title": "Red Dwarf",
+    "season": 2,
+    "episodes": [
+      5
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/red-dwarf-s-13-e-01-the-promised-land-pt-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/34269/red-dwarf-2x05-queeg",
+    "kind": "episode"
+  },
+  {
+    "path": "Red Dwarf S04E02 D.N.A..mp4",
+    "title": "Red Dwarf",
+    "season": 4,
+    "episodes": [
+      2
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/red-dwarf-s-13-e-01-the-promised-land-pt-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/34278/red-dwarf-4x02-dna",
+    "kind": "episode"
+  },
+  {
+    "path": "Red Dwarf S05E05 Demons & Angels.mp4",
+    "title": "Red Dwarf",
+    "season": 5,
+    "episodes": [
+      5
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/red-dwarf-s-13-e-01-the-promised-land-pt-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/34287/red-dwarf-5x05-demons-angels",
+    "kind": "episode"
+  },
+  {
+    "path": "Red Dwarf S07E01 Tikka to Ride.mp4",
+    "title": "Red Dwarf",
+    "season": 7,
+    "episodes": [
+      1
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/red-dwarf-s-13-e-01-the-promised-land-pt-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/34295/red-dwarf-7x01-tikka-to-ride",
+    "kind": "episode"
+  },
+  {
+    "path": "Red Dwarf S08E05 Krytie TV.mp4",
+    "title": "Red Dwarf",
+    "season": 8,
+    "episodes": [
+      5
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/red-dwarf-s-13-e-01-the-promised-land-pt-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/34307/red-dwarf-8x05-krytie-tv",
+    "kind": "episode"
+  },
+  {
+    "path": "Red Dwarf S11E02 Samsara.mp4",
+    "title": "Red Dwarf",
+    "season": 11,
+    "episodes": [
+      2
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/red-dwarf-s-13-e-01-the-promised-land-pt-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/886616/red-dwarf-11x02-samsara",
+    "kind": "episode"
+  },
+  {
+    "path": "Red Dwarf S12E06 Skipper.mp4",
+    "title": "Red Dwarf",
+    "season": 12,
+    "episodes": [
+      6
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/red-dwarf-s-13-e-01-the-promised-land-pt-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/1304406/red-dwarf-12x06-skipper",
+    "kind": "episode"
+  },
+  {
+    "path": "The Addams Family S1 E01 - The Addams Family Goes to School.ia.mp4",
+    "title": "The Addams Family",
+    "season": 1,
+    "episodes": [
+      1
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-addams-family-complete_202606",
+    "label_source_url": "https://www.tvmaze.com/episodes/259275/the-addams-family-1x01-the-addams-family-goes-to-school",
+    "kind": "episode"
+  },
+  {
+    "path": "The Addams Family S1 E08 - Green-Eyed Gomez.ia.mp4",
+    "title": "The Addams Family",
+    "season": 1,
+    "episodes": [
+      8
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-addams-family-complete_202606",
+    "label_source_url": "https://www.tvmaze.com/episodes/259282/the-addams-family-1x08-green-eyed-gomez",
+    "kind": "episode"
+  },
+  {
+    "path": "The Addams Family S1 E19 - The Addams Family Splurges.ia.mp4",
+    "title": "The Addams Family",
+    "season": 1,
+    "episodes": [
+      19
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-addams-family-complete_202606",
+    "label_source_url": "https://www.tvmaze.com/episodes/259293/the-addams-family-1x19-the-addams-family-splurges",
+    "kind": "episode"
+  },
+  {
+    "path": "The Addams Family S1 E28 - My Son the Chimp.ia.mp4",
+    "title": "The Addams Family",
+    "season": 1,
+    "episodes": [
+      28
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-addams-family-complete_202606",
+    "label_source_url": "https://www.tvmaze.com/episodes/259302/the-addams-family-1x28-my-son-the-chimp",
+    "kind": "episode"
+  },
+  {
+    "path": "The Addams Family S2 E05 - Gomez the Peoples Choice.ia.mp4",
+    "title": "The Addams Family",
+    "season": 2,
+    "episodes": [
+      5
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-addams-family-complete_202606",
+    "label_source_url": "https://www.tvmaze.com/episodes/259313/the-addams-family-2x05-gomez-the-peoples-choice",
+    "kind": "episode"
+  },
+  {
+    "path": "The Addams Family S2 E13 - Portrait of Gomez.ia.mp4",
+    "title": "The Addams Family",
+    "season": 2,
+    "episodes": [
+      13
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-addams-family-complete_202606",
+    "label_source_url": "https://www.tvmaze.com/episodes/259321/the-addams-family-2x13-portrait-of-gomez",
+    "kind": "episode"
+  },
+  {
+    "path": "The Addams Family S2 E23 - Morticia the Decorator.ia.mp4",
+    "title": "The Addams Family",
+    "season": 2,
+    "episodes": [
+      23
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-addams-family-complete_202606",
+    "label_source_url": "https://www.tvmaze.com/episodes/259331/the-addams-family-2x23-morticia-the-decorator",
+    "kind": "episode"
+  },
+  {
+    "path": "The Addams Family S2 E30 - Ophelias Career.ia.mp4",
+    "title": "The Addams Family",
+    "season": 2,
+    "episodes": [
+      30
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-addams-family-complete_202606",
+    "label_source_url": "https://www.tvmaze.com/episodes/259338/the-addams-family-2x30-ophelias-career",
+    "kind": "episode"
+  },
+  {
+    "path": "The Munsters S1 E01 - Munster Masquerade.ia.mp4",
+    "title": "The Munsters",
+    "season": 1,
+    "episodes": [
+      1
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-munsters-complete",
+    "label_source_url": "https://www.tvmaze.com/episodes/250656/the-munsters-1x01-munster-masquerade",
+    "kind": "episode"
+  },
+  {
+    "path": "The Munsters S1 E10 - Autumn Croakus.ia.mp4",
+    "title": "The Munsters",
+    "season": 1,
+    "episodes": [
+      10
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-munsters-complete",
+    "label_source_url": "https://www.tvmaze.com/episodes/250665/the-munsters-1x10-autumn-croakus",
+    "kind": "episode"
+  },
+  {
+    "path": "The Munsters S1 E19 - Eddies Nickname.ia.mp4",
+    "title": "The Munsters",
+    "season": 1,
+    "episodes": [
+      19
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-munsters-complete",
+    "label_source_url": "https://www.tvmaze.com/episodes/250674/the-munsters-1x19-eddies-nickname",
+    "kind": "episode"
+  },
+  {
+    "path": "The Munsters S1 E28 - Movie Star Munster.ia.mp4",
+    "title": "The Munsters",
+    "season": 1,
+    "episodes": [
+      28
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-munsters-complete",
+    "label_source_url": "https://www.tvmaze.com/episodes/250683/the-munsters-1x28-movie-star-munster",
+    "kind": "episode"
+  },
+  {
+    "path": "The Munsters S2 E01 - Hermans Child Psychology.ia.mp4",
+    "title": "The Munsters",
+    "season": 2,
+    "episodes": [
+      1
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-munsters-complete",
+    "label_source_url": "https://www.tvmaze.com/episodes/250694/the-munsters-2x01-hermans-child-psychology",
+    "kind": "episode"
+  },
+  {
+    "path": "The Munsters S2 E10 - A Man for Marilyn.ia.mp4",
+    "title": "The Munsters",
+    "season": 2,
+    "episodes": [
+      10
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-munsters-complete",
+    "label_source_url": "https://www.tvmaze.com/episodes/250703/the-munsters-2x10-a-man-for-marilyn",
+    "kind": "episode"
+  },
+  {
+    "path": "The Munsters S2 E22 - Zombo.ia.mp4",
+    "title": "The Munsters",
+    "season": 2,
+    "episodes": [
+      22
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-munsters-complete",
+    "label_source_url": "https://www.tvmaze.com/episodes/250715/the-munsters-2x22-zombo",
+    "kind": "episode"
+  },
+  {
+    "path": "The Munsters S2 E31 - Hermans Lawsuit.ia.mp4",
+    "title": "The Munsters",
+    "season": 2,
+    "episodes": [
+      31
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-munsters-complete",
+    "label_source_url": "https://www.tvmaze.com/episodes/250724/the-munsters-2x31-hermans-lawsuit",
+    "kind": "episode"
+  },
+  {
+    "path": "The-Outer-Limits-1963-S01E01/The-Outer-Limits-1963-S01E01.mp4",
+    "title": "The Outer Limits",
+    "season": 1,
+    "episodes": [
+      1
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-outer-limits-1963-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/177207/the-outer-limits-1x01-the-galaxy-being",
+    "kind": "episode",
+    "year": 1963
+  },
+  {
+    "path": "The-Outer-Limits-1963-S01E05/The-Outer-Limits-1963-S01E05.mp4",
+    "title": "The Outer Limits",
+    "season": 1,
+    "episodes": [
+      5
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-outer-limits-1963-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/177211/the-outer-limits-1x05-the-sixth-finger",
+    "kind": "episode",
+    "year": 1963
+  },
+  {
+    "path": "The-Outer-Limits-1963-S01E10/The-Outer-Limits-1963-S01E10.mp4",
+    "title": "The Outer Limits",
+    "season": 1,
+    "episodes": [
+      10
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-outer-limits-1963-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/177216/the-outer-limits-1x10-nightmare",
+    "kind": "episode",
+    "year": 1963
+  },
+  {
+    "path": "The-Outer-Limits-1963-S01E14/The-Outer-Limits-1963-S01E14.mp4",
+    "title": "The Outer Limits",
+    "season": 1,
+    "episodes": [
+      14
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-outer-limits-1963-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/177220/the-outer-limits-1x14-the-zanti-misfits",
+    "kind": "episode",
+    "year": 1963
+  },
+  {
+    "path": "The-Outer-Limits-1963-S01E19/The-Outer-Limits-1963-S01E19.mp4",
+    "title": "The Outer Limits",
+    "season": 1,
+    "episodes": [
+      19
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-outer-limits-1963-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/177225/the-outer-limits-1x19-the-invisibles",
+    "kind": "episode",
+    "year": 1963
+  },
+  {
+    "path": "The-Outer-Limits-1963-S01E23/The-Outer-Limits-1963-S01E23.mp4",
+    "title": "The Outer Limits",
+    "season": 1,
+    "episodes": [
+      23
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-outer-limits-1963-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/177229/the-outer-limits-1x23-second-chance",
+    "kind": "episode",
+    "year": 1963
+  },
+  {
+    "path": "The-Outer-Limits-1963-S01E28/The-Outer-Limits-1963-S01E28.mp4",
+    "title": "The Outer Limits",
+    "season": 1,
+    "episodes": [
+      28
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-outer-limits-1963-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/177234/the-outer-limits-1x28-the-special-one",
+    "kind": "episode",
+    "year": 1963
+  },
+  {
+    "path": "The-Outer-Limits-1963-S01E32/The-Outer-Limits-1963-S01E32.mp4",
+    "title": "The Outer Limits",
+    "season": 1,
+    "episodes": [
+      32
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-outer-limits-1963-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/177238/the-outer-limits-1x32-the-forms-of-things-unknown",
+    "kind": "episode",
+    "year": 1963
+  },
+  {
+    "path": "Bonanza -  (S02E02)  The Mission.mp4",
+    "title": "Bonanza",
+    "season": 2,
+    "episodes": [
+      2
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/bonanza-s-02-e-27-the-gift",
+    "label_source_url": "https://www.tvmaze.com/episodes/285956/bonanza-2x02-the-mission",
+    "kind": "episode"
+  },
+  {
+    "path": "Bonanza -  (S02E03)  Badge Without Honor.mp4",
+    "title": "Bonanza",
+    "season": 2,
+    "episodes": [
+      3
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/bonanza-s-02-e-27-the-gift",
+    "label_source_url": "https://www.tvmaze.com/episodes/285957/bonanza-2x03-badge-without-honor",
+    "kind": "episode"
+  },
+  {
+    "path": "Bonanza -  (S02E04)  The Mill.mp4",
+    "title": "Bonanza",
+    "season": 2,
+    "episodes": [
+      4
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/bonanza-s-02-e-27-the-gift",
+    "label_source_url": "https://www.tvmaze.com/episodes/285958/bonanza-2x04-the-mill",
+    "kind": "episode"
+  },
+  {
+    "path": "Bonanza -  (S02E05)  The Hopefuls.mp4",
+    "title": "Bonanza",
+    "season": 2,
+    "episodes": [
+      5
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/bonanza-s-02-e-27-the-gift",
+    "label_source_url": "https://www.tvmaze.com/episodes/285959/bonanza-2x05-the-hopefuls",
+    "kind": "episode"
+  },
+  {
+    "path": "Bonanza -  (S02E06)  Denver McKee.mp4",
+    "title": "Bonanza",
+    "season": 2,
+    "episodes": [
+      6
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/bonanza-s-02-e-27-the-gift",
+    "label_source_url": "https://www.tvmaze.com/episodes/285960/bonanza-2x06-denver-mckee",
+    "kind": "episode"
+  },
+  {
+    "path": "The Lone Ranger S01E01 (Enter the Lone Ranger).mp4",
+    "title": "The Lone Ranger",
+    "season": 1,
+    "episodes": [
+      1
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/lone-ranger-s01-1949",
+    "label_source_url": "https://www.tvmaze.com/episodes/176986/the-lone-ranger-1x01-enter-the-lone-ranger",
+    "kind": "episode"
+  },
+  {
+    "path": "The Lone Ranger S01E04 (Legion of Old Timers).mp4",
+    "title": "The Lone Ranger",
+    "season": 1,
+    "episodes": [
+      4
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/lone-ranger-s01-1949",
+    "label_source_url": "https://www.tvmaze.com/episodes/176989/the-lone-ranger-1x04-legion-of-old-timers",
+    "kind": "episode"
+  },
+  {
+    "path": "The Lone Ranger S01E08 (The Renegades).mp4",
+    "title": "The Lone Ranger",
+    "season": 1,
+    "episodes": [
+      8
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/lone-ranger-s01-1949",
+    "label_source_url": "https://www.tvmaze.com/episodes/176993/the-lone-ranger-1x08-the-renegades",
+    "kind": "episode"
+  },
+  {
+    "path": "The Lone Ranger S01E11 (Six Gun's Legacy).mp4",
+    "title": "The Lone Ranger",
+    "season": 1,
+    "episodes": [
+      11
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/lone-ranger-s01-1949",
+    "label_source_url": "https://www.tvmaze.com/episodes/176996/the-lone-ranger-1x11-six-guns-legacy",
+    "kind": "episode"
+  },
+  {
+    "path": "The Lone Ranger S01E16 (Cannonball McKay).mp4",
+    "title": "The Lone Ranger",
+    "season": 1,
+    "episodes": [
+      16
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/lone-ranger-s01-1949",
+    "label_source_url": "https://www.tvmaze.com/episodes/177001/the-lone-ranger-1x16-cannonball-mckay",
+    "kind": "episode"
+  },
+  {
+    "path": "The Lone Ranger S01E19 (Greed for Gold).mp4",
+    "title": "The Lone Ranger",
+    "season": 1,
+    "episodes": [
+      19
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/lone-ranger-s01-1949",
+    "label_source_url": "https://www.tvmaze.com/episodes/177004/the-lone-ranger-1x19-greed-for-gold",
+    "kind": "episode"
+  },
+  {
+    "path": "The Lone Ranger S01E26 (Troubled Waters).mp4",
+    "title": "The Lone Ranger",
+    "season": 1,
+    "episodes": [
+      26
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/lone-ranger-s01-1949",
+    "label_source_url": "https://www.tvmaze.com/episodes/177011/the-lone-ranger-1x26-troubled-waters",
+    "kind": "episode"
+  },
+  {
+    "path": "The Lone Ranger S01E30 (Never Say Die).mp4",
+    "title": "The Lone Ranger",
+    "season": 1,
+    "episodes": [
+      30
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/lone-ranger-s01-1949",
+    "label_source_url": "https://www.tvmaze.com/episodes/177015/the-lone-ranger-1x30-never-say-die",
+    "kind": "episode"
+  },
+  {
+    "path": "Space 1999 S01E01 Breakaway.mp4",
+    "title": "Space: 1999",
+    "season": 1,
+    "episodes": [
+      1
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/Space1999.Series1",
+    "label_source_url": "https://www.tvmaze.com/episodes/354594/space-1999-1x01-breakaway",
+    "kind": "episode",
+    "display_label_source_url": "https://www.itv.com/watch/space-1999/SPACE1999"
+  },
+  {
+    "path": "Space 1999 S01E04 War Games.mp4",
+    "title": "Space: 1999",
+    "season": 1,
+    "episodes": [
+      4
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/Space1999.Series1",
+    "label_source_url": "https://www.tvmaze.com/episodes/354610/space-1999-1x04-war-games",
+    "kind": "episode",
+    "display_label_source_url": "https://www.itv.com/watch/space-1999/SPACE1999"
+  },
+  {
+    "path": "Space 1999 S01E08 Dragon's Domain.mp4",
+    "title": "Space: 1999",
+    "season": 1,
+    "episodes": [
+      8
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/Space1999.Series1",
+    "label_source_url": "https://www.tvmaze.com/episodes/354616/space-1999-1x08-dragons-domain",
+    "kind": "episode",
+    "display_label_source_url": "https://www.itv.com/watch/space-1999/SPACE1999"
+  },
+  {
+    "path": "Space 1999 S01E11 Guardian of Piri.mp4",
+    "title": "Space: 1999",
+    "season": 1,
+    "episodes": [
+      11
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/Space1999.Series1",
+    "label_source_url": "https://www.tvmaze.com/episodes/354602/space-1999-1x11-guardian-of-piri",
+    "kind": "episode",
+    "display_label_source_url": "https://www.itv.com/watch/space-1999/SPACE1999"
+  },
+  {
+    "path": "Space 1999 S01E14 Earthbound.mp4",
+    "title": "Space: 1999",
+    "season": 1,
+    "episodes": [
+      14
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/Space1999.Series1",
+    "label_source_url": "https://www.tvmaze.com/episodes/354595/space-1999-1x14-earthbound",
+    "kind": "episode",
+    "display_label_source_url": "https://www.itv.com/watch/space-1999/SPACE1999"
+  },
+  {
+    "path": "Space 1999 S01E17 The Last Sunset.mp4",
+    "title": "Space: 1999",
+    "season": 1,
+    "episodes": [
+      17
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/Space1999.Series1",
+    "label_source_url": "https://www.tvmaze.com/episodes/354604/space-1999-1x17-the-last-sunset",
+    "kind": "episode",
+    "display_label_source_url": "https://www.itv.com/watch/space-1999/SPACE1999"
+  },
+  {
+    "path": "Space 1999 S01E21 Space Brain.mp4",
+    "title": "Space: 1999",
+    "season": 1,
+    "episodes": [
+      21
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/Space1999.Series1",
+    "label_source_url": "https://www.tvmaze.com/episodes/354613/space-1999-1x21-space-brain",
+    "kind": "episode",
+    "display_label_source_url": "https://www.itv.com/watch/space-1999/SPACE1999"
+  },
+  {
+    "path": "Space 1999 S01E24 The Last Enemy.mp4",
+    "title": "Space: 1999",
+    "season": 1,
+    "episodes": [
+      24
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/Space1999.Series1",
+    "label_source_url": "https://www.tvmaze.com/episodes/354611/space-1999-1x24-the-last-enemy",
+    "kind": "episode",
+    "display_label_source_url": "https://www.itv.com/watch/space-1999/SPACE1999"
+  },
+  {
+    "path": "Voyage to the Bottom of the Sea (1964)/Season 01/Voyage to the Bottom of the Sea - 1x01 - Eleven Days to Zero.mp4",
+    "title": "Voyage to the Bottom of the Sea",
+    "season": 1,
+    "episodes": [
+      1
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/voyage-to-the-bottom-of-the-sea-1x-01-eleven-days-to-zero",
+    "label_source_url": "https://www.tvmaze.com/episodes/237405/irwin-allens-voyage-to-the-bottom-of-the-sea-1x01-eleven-days-to-zero",
+    "kind": "episode",
+    "year": 1964,
+    "catalog_title": "Irwin Allen's Voyage to the Bottom of the Sea",
+    "display_label_source_url": "https://interviews.televisionacademy.com/shows/voyage-to-the-bottom-of-the-sea"
+  },
+  {
+    "path": "Voyage to the Bottom of the Sea (1964)/Season 01/Voyage to the Bottom of the Sea - 1x11 - The Magnus Beam.mp4",
+    "title": "Voyage to the Bottom of the Sea",
+    "season": 1,
+    "episodes": [
+      11
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/voyage-to-the-bottom-of-the-sea-1x-01-eleven-days-to-zero",
+    "label_source_url": "https://www.tvmaze.com/episodes/237415/irwin-allens-voyage-to-the-bottom-of-the-sea-1x11-the-magnus-beam",
+    "kind": "episode",
+    "year": 1964,
+    "catalog_title": "Irwin Allen's Voyage to the Bottom of the Sea",
+    "display_label_source_url": "https://interviews.televisionacademy.com/shows/voyage-to-the-bottom-of-the-sea"
+  },
+  {
+    "path": "Voyage to the Bottom of the Sea (1964)/Season 02/Voyage to the Bottom of the Sea - 2x05 - Escape from Venice.mp4",
+    "title": "Voyage to the Bottom of the Sea",
+    "season": 2,
+    "episodes": [
+      5
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/voyage-to-the-bottom-of-the-sea-1x-01-eleven-days-to-zero",
+    "label_source_url": "https://www.tvmaze.com/episodes/237441/irwin-allens-voyage-to-the-bottom-of-the-sea-2x05-escape-from-venice",
+    "kind": "episode",
+    "year": 1964,
+    "catalog_title": "Irwin Allen's Voyage to the Bottom of the Sea",
+    "display_label_source_url": "https://interviews.televisionacademy.com/shows/voyage-to-the-bottom-of-the-sea"
+  },
+  {
+    "path": "Voyage to the Bottom of the Sea (1964)/Season 02/Voyage to the Bottom of the Sea - 2x15 - Killers of the Deep.mp4",
+    "title": "Voyage to the Bottom of the Sea",
+    "season": 2,
+    "episodes": [
+      15
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/voyage-to-the-bottom-of-the-sea-1x-01-eleven-days-to-zero",
+    "label_source_url": "https://www.tvmaze.com/episodes/237451/irwin-allens-voyage-to-the-bottom-of-the-sea-2x15-killers-of-the-deep",
+    "kind": "episode",
+    "year": 1964,
+    "catalog_title": "Irwin Allen's Voyage to the Bottom of the Sea",
+    "display_label_source_url": "https://interviews.televisionacademy.com/shows/voyage-to-the-bottom-of-the-sea"
+  },
+  {
+    "path": "Voyage to the Bottom of the Sea (1964)/Season 03/Voyage to the Bottom of the Sea - 3x08 - Thing From Inner Space.mp4",
+    "title": "Voyage to the Bottom of the Sea",
+    "season": 3,
+    "episodes": [
+      8
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/voyage-to-the-bottom-of-the-sea-1x-01-eleven-days-to-zero",
+    "label_source_url": "https://www.tvmaze.com/episodes/237470/irwin-allens-voyage-to-the-bottom-of-the-sea-3x08-thing-from-inner-space",
+    "kind": "episode",
+    "year": 1964,
+    "catalog_title": "Irwin Allen's Voyage to the Bottom of the Sea",
+    "display_label_source_url": "https://interviews.televisionacademy.com/shows/voyage-to-the-bottom-of-the-sea"
+  },
+  {
+    "path": "Voyage to the Bottom of the Sea (1964)/Season 04/Voyage to the Bottom of the Sea - 4x01 - Fires of Death.mp4",
+    "title": "Voyage to the Bottom of the Sea",
+    "season": 4,
+    "episodes": [
+      1
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/voyage-to-the-bottom-of-the-sea-1x-01-eleven-days-to-zero",
+    "label_source_url": "https://www.tvmaze.com/episodes/237489/irwin-allens-voyage-to-the-bottom-of-the-sea-4x01-fires-of-death",
+    "kind": "episode",
+    "year": 1964,
+    "catalog_title": "Irwin Allen's Voyage to the Bottom of the Sea",
+    "display_label_source_url": "https://interviews.televisionacademy.com/shows/voyage-to-the-bottom-of-the-sea"
+  },
+  {
+    "path": "Voyage to the Bottom of the Sea (1964)/Season 04/Voyage to the Bottom of the Sea - 4x12 - Blow Up.mp4",
+    "title": "Voyage to the Bottom of the Sea",
+    "season": 4,
+    "episodes": [
+      12
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/voyage-to-the-bottom-of-the-sea-1x-01-eleven-days-to-zero",
+    "label_source_url": "https://www.tvmaze.com/episodes/237500/irwin-allens-voyage-to-the-bottom-of-the-sea-4x12-blow-up",
+    "kind": "episode",
+    "year": 1964,
+    "catalog_title": "Irwin Allen's Voyage to the Bottom of the Sea",
+    "display_label_source_url": "https://interviews.televisionacademy.com/shows/voyage-to-the-bottom-of-the-sea"
+  },
+  {
+    "path": "Voyage to the Bottom of the Sea (1964)/Season 04/Voyage to the Bottom of the Sea - 4x22 - Flaming Ice.mp4",
+    "title": "Voyage to the Bottom of the Sea",
+    "season": 4,
+    "episodes": [
+      22
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/voyage-to-the-bottom-of-the-sea-1x-01-eleven-days-to-zero",
+    "label_source_url": "https://www.tvmaze.com/episodes/237509/irwin-allens-voyage-to-the-bottom-of-the-sea-4x22-flaming-ice",
+    "kind": "episode",
+    "year": 1964,
+    "catalog_title": "Irwin Allen's Voyage to the Bottom of the Sea",
+    "display_label_source_url": "https://interviews.televisionacademy.com/shows/voyage-to-the-bottom-of-the-sea"
+  },
+  {
+    "path": "Rocky and Bullwinkle S01E01.mp4",
+    "title": "Rocky and Bullwinkle",
+    "season": 1,
+    "episodes": [
+      1
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/rocky-and-bullwinkle-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/340535/the-rocky-and-bullwinkle-show-1x01-rocky-bullwinkle-jet-fuel-1-jet-fuel-formula",
+    "kind": "episode",
+    "catalog_title": "The Rocky and Bullwinkle Show"
+  },
+  {
+    "path": "Rocky and Bullwinkle S01E05.mp4",
+    "title": "Rocky and Bullwinkle",
+    "season": 1,
+    "episodes": [
+      5
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/rocky-and-bullwinkle-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/340539/the-rocky-and-bullwinkle-show-1x05-rocky-bullwinkle-jet-fuel-2-bullwinkles-ride-or-goodbye-dollink",
+    "kind": "episode",
+    "catalog_title": "The Rocky and Bullwinkle Show"
+  },
+  {
+    "path": "Rocky and Bullwinkle S01E08.mp4",
+    "title": "Rocky and Bullwinkle",
+    "season": 1,
+    "episodes": [
+      8
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/rocky-and-bullwinkle-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/340542/the-rocky-and-bullwinkle-show-1x08-bullwinkles-corner-little-miss-muffett",
+    "kind": "episode",
+    "catalog_title": "The Rocky and Bullwinkle Show"
+  },
+  {
+    "path": "Rocky and Bullwinkle S01E12.mp4",
+    "title": "Rocky and Bullwinkle",
+    "season": 1,
+    "episodes": [
+      12
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/rocky-and-bullwinkle-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/340546/the-rocky-and-bullwinkle-show-1x12-fractured-fairy-tales-the-enchanted-fish",
+    "kind": "episode",
+    "catalog_title": "The Rocky and Bullwinkle Show"
+  },
+  {
+    "path": "Rocky and Bullwinkle S01E16.mp4",
+    "title": "Rocky and Bullwinkle",
+    "season": 1,
+    "episodes": [
+      16
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/rocky-and-bullwinkle-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/340550/the-rocky-and-bullwinkle-show-1x16-rocky-bullwinkle-jet-fuel-7-rockys-dilemma-or-squirrel-in-a-stew",
+    "kind": "episode",
+    "catalog_title": "The Rocky and Bullwinkle Show"
+  },
+  {
+    "path": "Rocky and Bullwinkle S01E20.mp4",
+    "title": "Rocky and Bullwinkle",
+    "season": 1,
+    "episodes": [
+      20
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/rocky-and-bullwinkle-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/340554/the-rocky-and-bullwinkle-show-1x20-rocky-bullwinkle-jet-fuel-8-the-submarine-squirrel-or-20000-leagues-beneath-the-sea",
+    "kind": "episode",
+    "catalog_title": "The Rocky and Bullwinkle Show"
+  },
+  {
+    "path": "Rocky and Bullwinkle S01E23.mp4",
+    "title": "Rocky and Bullwinkle",
+    "season": 1,
+    "episodes": [
+      23
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/rocky-and-bullwinkle-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/340557/the-rocky-and-bullwinkle-show-1x23-bullwinkles-corner-my-shadow",
+    "kind": "episode",
+    "catalog_title": "The Rocky and Bullwinkle Show"
+  },
+  {
+    "path": "Rocky and Bullwinkle S01E27.mp4",
+    "title": "Rocky and Bullwinkle",
+    "season": 1,
+    "episodes": [
+      27
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/rocky-and-bullwinkle-season-1",
+    "label_source_url": "https://www.tvmaze.com/episodes/340561/the-rocky-and-bullwinkle-show-1x27-fractured-fairy-tales-beauty-and-the-beast",
+    "kind": "episode",
+    "catalog_title": "The Rocky and Bullwinkle Show"
+  },
+  {
+    "path": "The Jetsons/Season 1/S1.E20 ∙ Miss Solar System.mp4",
+    "title": "The Jetsons",
+    "season": 1,
+    "episodes": [
+      20
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-jetsons-the-complete-first-season",
+    "label_source_url": "https://www.tvmaze.com/episodes/176926/the-jetsons-1x20-miss-solar-system",
+    "kind": "episode"
+  },
+  {
+    "path": "The Jetsons/Season 1/S1.E22 ∙ Dude Planet.mp4",
+    "title": "The Jetsons",
+    "season": 1,
+    "episodes": [
+      22
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-jetsons-the-complete-first-season",
+    "label_source_url": "https://www.tvmaze.com/episodes/176928/the-jetsons-1x22-dude-planet",
+    "kind": "episode"
+  },
+  {
+    "path": "The Jetsons/Season 1/S1.E23 ∙ TV or Not TV.mp4",
+    "title": "The Jetsons",
+    "season": 1,
+    "episodes": [
+      23
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-jetsons-the-complete-first-season",
+    "label_source_url": "https://www.tvmaze.com/episodes/176929/the-jetsons-1x23-tv-or-not-tv",
+    "kind": "episode"
+  },
+  {
+    "path": "The Jetsons/Season 1/S1.E24 ∙ Elroy's Mob.mp4",
+    "title": "The Jetsons",
+    "season": 1,
+    "episodes": [
+      24
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/the-jetsons-the-complete-first-season",
+    "label_source_url": "https://www.tvmaze.com/episodes/176930/the-jetsons-1x24-elroys-mob",
+    "kind": "episode"
+  },
+  {
+    "path": "85947-!!  The Flintstones Season 3 Episode 9 Baby Barney.mp4",
+    "title": "The Flintstones",
+    "season": 3,
+    "episodes": [
+      9
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/85947-the-flintstones-season-3-episode-9-baby-barney",
+    "label_source_url": "https://www.tvmaze.com/episodes/176722/the-flintstones-3x09-baby-barney",
+    "kind": "episode"
   }
 ]

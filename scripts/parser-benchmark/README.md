@@ -167,6 +167,19 @@ filenames and opaque archive labels. `Home Videos` is declared test
 context; the offline label should remain recognizable without a guessed
 movie year or episode. No private home videos or video contents are used.
 
+### Broader TV episode sampling
+
+Preselected 20 programs across decades and genres. Checked one public
+Archive listing per usable show against TVmaze’s exact show-and-premiere
+year and air-order episode records. After rejecting name/episode
+disagreements, recuts, credits-only entries, and unsupported originals,
+take at most eight distinct episodes, evenly spaced over the ordered
+valid candidates for each show. Preserve the supplied episode path.
+Jetsons files whose name has only a code and episode title use a
+declared show/season folder, not a rewritten filename. Use the
+recognizable show title present in the filename when it is a validated
+alias, and keep the catalog title in the manifest separately.
+
 ## Known differences between upstream labels and Vidp policy
 
 Do not remove these rows from the broad benchmark or count them as passes:
