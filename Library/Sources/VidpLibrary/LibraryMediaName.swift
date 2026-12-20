@@ -51,6 +51,13 @@ extension MediaNameParser {
     private static let bengaliFilmLabel = libraryRegex(
         #"^(.+?)[. _]+-[. _]+বাংলা[. _]+চলচ্চিত্র[. _]*\(([0-9০-৯]{4})\)$"#
     )
+    private static let titleSeasonReleaseFolder = libraryRegex(
+        #"(?i)^(.+?)[. _-]+(?:season|saison|staffel|temporada|stagione)[. _-]+[0-9]{1,2}(?=$|[. _-])"#
+    )
+    private static let invertedTitleArticle = libraryRegex(#"(?i)^(.+?),\s+(the|a|an)$"#)
+    private static let regionToken = libraryRegex(#"(?i)[. _-]+(?:US|UK|AU|CA|NZ)$"#)
+    private static let pairedReleaseGroup = libraryRegex(#"(?i)-(?:([a-z][a-z0-9]{1,19}))$"#)
+    private static let numberedHyphenatedShow = libraryRegex(#"^[\p{L}\p{M}]+-[0-9]{1,3}$"#)
     private static let releaseYear = libraryRegex(#"(?:[. _-]?)\(((?:19|20)[0-9]{2})\)(?=$|[. _-])"#)
     private static let websitePrefix = libraryRegex(#"(?i)^www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+[. _]+-[. _]+"#)
     private static let technicalBracket = libraryRegex(
@@ -135,7 +142,8 @@ extension MediaNameParser {
         let tmdbID = identifiers.lazy.compactMap { $0[1].flatMap(Int.init) }.first
         let imdbID = identifiers.lazy.compactMap { $0[2]?.lowercased() }.first
         let originalFilename = removeIdentifiers(filename)
-        let withoutWebsite = replacing(websitePrefix, in: originalFilename)
+        let withGroupVerified = removeConfirmedReleasePrefix(originalFilename, folder: folders.last)
+        let withoutWebsite = replacing(websitePrefix, in: withGroupVerified)
         let cleanedFilename = replacing(leadingReleaseGroup, in: withoutWebsite)
         let hasReleaseGroup = withoutWebsite != cleanedFilename
         let spaced = spacedEpisodePattern.stringByReplacingMatches(
@@ -317,10 +325,26 @@ extension MediaNameParser {
         }
         if season != nil {
             title = replacing(parenthesizedRegion, in: title)
-            if year == nil, let showFolder = meaningfulShowFolder {
+            if let match = matches(invertedTitleArticle, in: title).first,
+               let noun = match[1], let article = match[2] {
+                title = article + " " + noun
+            }
+            let releaseShow = nearby.flatMap { matches(titleSeasonReleaseFolder, in: $0).first?[1] }
+            if let showFolder = meaningfulShowFolder ?? releaseShow {
                 let show = parseDirectory(name: showFolder)
-                if show.title.compare(title, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame {
-                    year = show.year
+                let withoutRegion = replacing(regionToken, in: title)
+                let normalized = normalizedName(show.title)
+                if !normalized.isEmpty,
+                   normalized == normalizedName(title) || normalized == normalizedName(withoutRegion) {
+                    year = year ?? show.year
+                    // Preserve conventional numeric hyphens only when the
+                    // exact raw folder name confirms the identification.
+                    let label = explicitSeasonFolderTitle(showFolder, year: show.year)
+                    if !matches(numberedHyphenatedShow, in: label).isEmpty {
+                        title = label
+                    } else if normalizedName(title) != normalized {
+                        title = show.title
+                    }
                 }
             }
         }
@@ -482,6 +506,32 @@ extension MediaNameParser {
         let firstPart = String(marker.dropFirst(3)).components(separatedBy: " - ")[0]
         let title = parseDirectory(name: firstPart).title
         return title.isEmpty ? nil : title
+    }
+
+    private static func normalizedName(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map(String.init).joined()
+    }
+
+    private static func explicitSeasonFolderTitle(_ text: String, year: Int?) -> String {
+        guard let year, let range = text.range(of: #"(?i)[. _(-]+"# + String(year) + #"[)]?$"#, options: .regularExpression)
+        else { return text }
+        return String(text[..<range.lowerBound])
+    }
+
+    private static func removeConfirmedReleasePrefix(_ filename: String, folder: String?) -> String {
+        guard let folder, !matches(technicalBoundary, in: folder).isEmpty,
+              let group = matches(pairedReleaseGroup, in: folder).first?[1],
+              filename.count > group.count + 1,
+              String(filename.prefix(group.count)).caseInsensitiveCompare(group) == .orderedSame,
+              filename.dropFirst(group.count).first == "-" else { return filename }
+        let candidate = String(filename.dropFirst(group.count + 1))
+        let parsedFolder = parseDirectory(name: String(folder.dropLast(group.count + 1)))
+        let parsedCandidate = parse(filename: candidate)
+        guard let year = parsedFolder.year, year == parsedCandidate.year,
+              !parsedFolder.title.isEmpty,
+              normalizedName(parsedFolder.title) == normalizedName(parsedCandidate.title) else { return filename }
+        return candidate
     }
 
     private static func explicitDisc(in value: String) -> (range: NSRange, number: Int, total: Int?)? {
