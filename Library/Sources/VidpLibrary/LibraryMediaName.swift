@@ -20,11 +20,15 @@ public struct LibraryMediaName: Sendable {
 
 extension MediaNameParser {
     private static let identifierPattern = libraryRegex(#"(?i)\{(?:tmdb-([1-9][0-9]*)|imdb-(tt[0-9]{7,12}))\}"#)
-    private static let sequencePattern = libraryRegex(#"(?i)^(.+?)[. _-]+s([0-9]{1,2})e([0-9]{1,3})((?:[-.]?e[0-9]{1,3})+)(?![0-9A-Za-z])"#)
-    private static let endEpisodePattern = libraryRegex(#"(?i)([-.]?)e([0-9]{1,3})"#)
+    private static let sequencePattern = libraryRegex(#"(?i)^(.+?)[. _-]+s([0-9]{1,2})e([0-9]{1,3})((?:(?:[-+]e?|[.]?e)[0-9]{1,3})+)(?![0-9A-Za-z])"#)
+    private static let endEpisodePattern = libraryRegex(#"(?i)(?:([-+])e?|[.]?e)([0-9]{1,3})"#)
     private static let datePattern = libraryRegex(#"^(.+?)[. _-]+((?:19|20)[0-9]{2})[. _-](0[1-9]|1[0-2])[. _-](0[1-9]|[12][0-9]|3[01])(?:$|[. _-])"#)
     private static let seasonDirectoryPattern = libraryRegex(#"(?i)^(?:season[ ._-]*|s)([0-9]{1,2})$"#)
     private static let folderEpisodePattern = libraryRegex(#"(?i)^(?:episode[ ._-]*|ep[ ._-]*|e)?([0-9]{1,3})(?:$|[. _-])"#)
+    private static let spacedEpisodePattern = libraryRegex(
+        #"(?i)(?<![\p{L}\p{N}])s(?:eason[. _-]*)?([0-9]{1,2})(?:[. _-]+|x)e(?:pisode[. _-]*)?([0-9]{1,3})(?![0-9A-Za-z])"#
+    )
+    private static let bracketedEpisodePattern = libraryRegex(#"(?i)\[(s[0-9]{1,2}e[0-9]{1,3}|[0-9]{1,2}x[0-9]{1,3})\]"#)
     private static let leadingReleaseGroup = libraryRegex(#"^\[[^\[\]]+\][. _-]+(?=\p{L}|\p{N})"#)
     private static let parenthesizedRegion = libraryRegex(#"(?i)\s+\((?:US|UK|AU|CA|NZ)\)\s*$"#)
     private static let technicalBoundary = libraryRegex(
@@ -40,7 +44,14 @@ extension MediaNameParser {
         let identifiers = components.reversed().flatMap { matches(identifierPattern, in: $0) }
         let tmdbID = identifiers.lazy.compactMap { $0[1].flatMap(Int.init) }.first
         let imdbID = identifiers.lazy.compactMap { $0[2]?.lowercased() }.first
-        let untaggedFilename = replacing(leadingReleaseGroup, in: removeIdentifiers(filename))
+        let cleanedFilename = replacing(leadingReleaseGroup, in: removeIdentifiers(filename))
+        let spaced = spacedEpisodePattern.stringByReplacingMatches(
+            in: cleanedFilename, range: NSRange(cleanedFilename.startIndex..., in: cleanedFilename),
+            withTemplate: "S$1E$2"
+        )
+        let untaggedFilename = bracketedEpisodePattern.stringByReplacingMatches(
+            in: spaced, range: NSRange(spaced.startIndex..., in: spaced), withTemplate: "$1"
+        )
         let basename = (untaggedFilename as NSString).deletingPathExtension
         let legacy = parse(filename: untaggedFilename)
         let date = episodeDate(basename)
@@ -58,6 +69,7 @@ extension MediaNameParser {
         var year = legacy.year
         var season = legacy.season
         var episodes = legacy.episode.map { [$0] } ?? []
+        var episodeTitle = legacy.episodeTitle
         if let date {
             let show = parseDirectory(name: date.title)
             title = show.title
@@ -80,6 +92,9 @@ extension MediaNameParser {
                     episodes.append(number)
                 }
                 previous = number
+            }
+            if let firstMatch = sequencePattern.firstMatch(in: basename, range: NSRange(basename.startIndex..., in: basename)) {
+                episodeTitle = explicitLibraryEpisodeTitle(after: (basename as NSString).substring(from: NSMaxRange(firstMatch.range)))
             }
         } else if let contextualEpisode, let seasonFolder, let meaningfulShowFolder {
             let showName = parseDirectory(name: meaningfulShowFolder)
@@ -113,6 +128,18 @@ extension MediaNameParser {
             }
         }
 
+        // Without a year or episode marker, a known technical suffix still
+        // separates the movie title from release-group and codec labels.
+        if year == nil, season == nil, date == nil,
+           let technical = technicalBoundary.firstMatch(in: basename, range: NSRange(basename.startIndex..., in: basename)),
+           let range = Range(technical.range, in: basename) {
+            let prefix = String(basename[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidate = parseDirectory(name: prefix).title.trimmingCharacters(in: CharacterSet(charactersIn: " [({"))
+            if !candidate.isEmpty && candidate.unicodeScalars.contains(where: { CharacterSet.letters.contains($0) }) {
+                title = candidate
+            }
+        }
+
         // A year or episode marker makes following tags unambiguous. Otherwise
         // accept only bracketed annotations so "The English Patient" stays a title.
         let marker = libraryRegex(#"(?i)(?:^|[. _(-])(?:19|20)[0-9]{2}(?![0-9])|(?:^|[. _-])(?:s[0-9]{1,2}e[0-9]{1,3}|[0-9]{1,2}x[0-9]{1,3})(?![0-9])"#)
@@ -143,8 +170,15 @@ extension MediaNameParser {
             title = title.replacingOccurrences(of: tags, with: "", options: .regularExpression)
         }
         return LibraryMediaName(title: title, year: year, season: season, episodes: episodes, airDate: date?.components,
-                                episodeTitle: legacy.episodeTitle, tmdbID: tmdbID, imdbID: imdbID,
+                                episodeTitle: episodeTitle, tmdbID: tmdbID, imdbID: imdbID,
                                 edition: edition, languages: languages, dualAudio: dualAudio)
+    }
+
+    private static func explicitLibraryEpisodeTitle(after marker: String) -> String? {
+        guard marker.hasPrefix(" - ") else { return nil }
+        let firstPart = String(marker.dropFirst(3)).components(separatedBy: " - ")[0]
+        let title = parseDirectory(name: firstPart).title
+        return title.isEmpty ? nil : title
     }
 
     private static func episodeDate(_ basename: String) -> (title: String, components: DateComponents)? {

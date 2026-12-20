@@ -7,15 +7,21 @@ fields are read from a caller-provided checkout; no media files, personal
 libraries, or network services are read by Vidp.
 
 ```sh
-./scripts/benchmark-parser.sh /path/to/guessit
+./scripts/benchmark-parser.sh /path/to/guessit          # comparable initial subset
+./scripts/benchmark-parser.sh /path/to/guessit --full   # all eligible labeled video filenames
+./scripts/benchmark-parser.sh /path/to/guessit --gate   # nonzero below 300 cases or 95%
 ```
 
-The initial subset includes supported video extensions; movies with a labeled
-year in the path; and simple SxxEyy/NxM episodes with numeric labels. It does
-not select based on Vidp results. Title comparison ignores case, punctuation,
-and spacing; a supplied year and the season/first episode are checked numerically.
+The sample uses movies with a labeled year in the path and simple SxxEyy/NxM
+episodes. The full mode adds every distinct video path with a single title
+label from the upstream movies, episodes, and miscellaneous fixture files.
+Both modes ignore case, punctuation, and spacing in titles; full mode checks
+labeled episode lists and episode dates as well as numeric years and seasons.
+Neither mode filters cases using Vidp's results.
 
-Current result on the pinned checkout: 184/206 (89.32%), up from 175/206 (84.95%). This is an exploratory
-measurement, **not** the issue's 300+ filename, 95% CI gate. The corpus still
-needs additional regional, animation, and home-video coverage, and the
-mismatches must be reviewed in context.
+Current results: sample **184/206 (89.32%)**; full **262/466 (56.22%)**.
+The expanded scope includes conventions beyond the initial parser and is not
+directly comparable to the sample. The fixture authors include constructed
+regressions as well as real release names: scope and regional coverage still
+need review. The opt-in gate correctly fails; it is not yet wired into required
+CI and LIB-105 is not ready.

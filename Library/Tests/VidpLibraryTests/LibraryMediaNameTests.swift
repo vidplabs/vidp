@@ -37,6 +37,18 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(MediaNameParser.parse(filename: "Show.S01E03.mkv", folders: ["Show", "Season 02"]).season, 1)
     }
 
+    func testNumberRangesAndBracketedEpisodeMarkers() {
+        let joined = MediaNameParser.parse(filename: "Show.S03E01-04 - Shared Story.mkv", folders: [])
+        XCTAssertEqual(joined.episodes, [1, 2, 3, 4])
+        XCTAssertEqual(joined.episodeTitle, "Shared Story")
+        XCTAssertEqual(MediaNameParser.parse(filename: "Show.S03E01+03.mkv", folders: []).episodes, [1, 3])
+        let bracketed = MediaNameParser.parse(filename: "The Sopranos - [05x07] - In Camelot.mp4", folders: [])
+        XCTAssertEqual(bracketed.title, "The Sopranos")
+        XCTAssertEqual(bracketed.season, 5)
+        XCTAssertEqual(bracketed.episodes, [7])
+        XCTAssertEqual(bracketed.episodeTitle, "In Camelot")
+    }
+
     func testDateEpisodesValidateTheCalendar() {
         let date = MediaNameParser.parse(filename: "The Daily Show.2024.02.29.1080p.mkv", folders: [])
         XCTAssertEqual(date.title, "The Daily Show")
@@ -75,6 +87,16 @@ final class LibraryMediaNameTests: XCTestCase {
         let film = MediaNameParser.parse(filename: "Example Movie (Director's Cut) 2022.mkv", folders: [])
         XCTAssertEqual(film.title, "Example Movie")
         XCTAssertEqual(film.edition, "Director’s Cut")
+    }
+
+    func testSpacedEpisodeMarkersAndYearlessTechnicalSuffix() {
+        let episode = MediaNameParser.parse(filename: "Example.Show.Season 2 Episode 08.mkv", folders: [])
+        XCTAssertEqual(episode.title, "Example Show")
+        XCTAssertEqual(episode.season, 2)
+        XCTAssertEqual(episode.episodes, [8])
+        let movie = MediaNameParser.parse(filename: "Unknown Movie.1080p.WEB-DL.x265-Group.mkv", folders: [])
+        XCTAssertEqual(movie.title, "Unknown Movie")
+        XCTAssertNil(movie.year)
     }
 
     func testLegacyHUDPresentationStaysUnchanged() {
