@@ -167,7 +167,7 @@ enum LibraryScanIndex {
                   let known = previousByIdentity[incoming] else { return [] }
             let sources = known.map(\.1).filter { $0.absolutePath != current.absolutePath }
             guard Set(sources.map(\.absolutePath)).count == 1
-                    || uniqueEstablishedMoveSource(sources, fingerprint: current.file.fingerprint) != nil
+                    || preferredMoveSource(sources, fingerprint: current.file.fingerprint) != nil
             else { return [] }
             return sources.filter { $0.fingerprint == current.file.fingerprint }
         }
@@ -265,7 +265,7 @@ enum LibraryScanIndex {
             }
 
             var sourceAliases: [Entry] = []
-            var establishedSource: String?
+            var preferredSource: String?
             var ambiguousIdentity = false
             if let identity = entry.identity, foundIDs[identity]?.count == 1,
                let matches = byIdentity[identity] {
@@ -274,8 +274,9 @@ enum LibraryScanIndex {
                 if sourcePaths.count == 1 {
                     sourceAliases = verified
                 } else if sourcePaths.count > 1 {
-                    if let source = uniqueEstablishedMoveSource(verified, fingerprint: entry.file.fingerprint) {
-                        establishedSource = source
+                    if verified.allSatisfy(hasVacated),
+                       let source = preferredMoveSource(verified, fingerprint: entry.file.fingerprint) {
+                        preferredSource = source
                         sourceAliases = verified
                     } else {
                         ambiguousIdentity = true
@@ -300,10 +301,11 @@ enum LibraryScanIndex {
                 sourceAliases += siblings.filter { !knownIDs.contains($0.id) }
             }
             let verifiedMove = sourceAliases.min { left, right in
-                if let establishedSource {
-                    let leftIsOriginal = left.absolutePath == establishedSource && !left.provisional
-                    let rightIsOriginal = right.absolutePath == establishedSource && !right.provisional
+                if let preferredSource {
+                    let leftIsOriginal = left.absolutePath == preferredSource
+                    let rightIsOriginal = right.absolutePath == preferredSource
                     if leftIsOriginal != rightIsOriginal { return leftIsOriginal }
+                    if leftIsOriginal && left.provisional != right.provisional { return !left.provisional }
                 }
                 if left.hasPlayback != right.hasPlayback { return left.hasPlayback }
                 return left.id < right.id
@@ -433,12 +435,13 @@ enum LibraryScanIndex {
         return report
     }
 
-    // A destination-only scan can leave provisional rows at intermediate
-    // names of the same inode. Combine those aliases only when their
-    // content agrees and there is exactly one established source path.
-    private static func uniqueEstablishedMoveSource(_ sources: [Entry], fingerprint: Data?) -> String? {
+    // Multiple vacated paths can describe the same verified inode after
+    // partial scans. Prefer an established path, or the earliest record
+    // when an incomplete scan left every observation provisional.
+    private static func preferredMoveSource(_ sources: [Entry], fingerprint: Data?) -> String? {
         guard let fingerprint, sources.allSatisfy({ $0.fingerprint == fingerprint }) else { return nil }
         let established = Set(sources.lazy.filter { !$0.provisional }.map(\.absolutePath))
+        if established.isEmpty { return sources.min { $0.id < $1.id }?.absolutePath }
         return established.count == 1 ? established.first : nil
     }
 

@@ -823,6 +823,67 @@ final class LibraryScannerTests: XCTestCase {
         }
     }
 
+    func testRepeatedMovesKeepHistoryWithAnUnrelatedFolderOffline() async throws {
+        let (root, source) = try fixture()
+        let destination = root.appendingPathComponent("Destination")
+        let offline = root.appendingPathComponent("Offline")
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(source)
+        for folder in [destination, offline] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            try await index.add(folder)
+        }
+        let folders = try await index.folders()
+        let destinationID = try XCTUnwrap(folders.first { $0.path == destination.path }).id
+        let offlineID = try XCTUnwrap(folders.first { $0.path == offline.path }).id
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        let registry = try await pool.read { db -> [(Int64, String, Data, String?)] in
+            try Row.fetchAll(db, sql: "SELECT id, last_known_path, bookmark, volume_uuid FROM library_folder")
+                .map { ($0[0], $0[1], $0[2], $0[3]) }
+        }
+        func scanWithOfflineFolder() async throws {
+            let inputs = try registry.map { id, path, bookmark, volume in
+                let registered = LibraryScanRoot(id: id, url: URL(fileURLWithPath: path), volume: volume)
+                let result = id == offlineID
+                    ? LibraryScanWalk.Result(root: registered, reachable: false, complete: false, files: [])
+                    : try LibraryScanWalk.walk(registered, control: LibraryScanControl())
+                return LibraryScanIndex.Input(result: result, registeredPath: path, bookmark: bookmark)
+            }
+            let report = try await pool.write { db in try LibraryScanIndex.apply(inputs, in: db) }
+            XCTAssertEqual(report.unreachable, 1)
+        }
+
+        let a = source.appendingPathComponent("New.mp4")
+        let b = destination.appendingPathComponent("Moved.mp4")
+        let c = destination.appendingPathComponent("Renamed.mp4")
+        try video(a)
+        try await scanWithOfflineFolder()
+        let (original, _) = try history.bindPlayback(for: a.path)
+        try history.savePosition(for: a.path, position: 42, duration: 600, binding: original)
+        try history.saveTrack(for: a.path, track: .audio, id: 3, binding: original)
+
+        try FileManager.default.moveItem(at: a, to: b)
+        _ = try await index.scan(destinationID)
+        let (intermediate, _) = try history.bindPlayback(for: b.path)
+        XCTAssertNotEqual(intermediate.id, original.id)
+        try history.saveTrack(for: b.path, track: .subtitle, id: 2, binding: intermediate)
+        try FileManager.default.moveItem(at: b, to: c)
+        try await scanWithOfflineFolder()
+        XCTAssertEqual(try history.position(for: c.path)?.resumePosition, 42)
+        XCTAssertEqual(try history.position(for: c.path)?.audioTrackID, 3)
+        XCTAssertEqual(try history.position(for: c.path)?.subtitleTrackID, 2)
+
+        _ = try await index.scan()
+        XCTAssertEqual(try history.position(for: c.path)?.resumePosition, 42)
+        XCTAssertEqual(try history.position(for: c.path)?.audioTrackID, 3)
+        XCTAssertEqual(try history.position(for: c.path)?.subtitleTrackID, 2)
+        try await pool.read { db in
+            XCTAssertEqual(try Int64.fetchAll(db, sql: "SELECT id FROM media_file"), [original.id])
+        }
+    }
+
     func testRepeatedDestinationOnlyScansKeepTheOriginalHistoryAfterRename() async throws {
         let (root, source) = try fixture()
         let destination = root.appendingPathComponent("Other")
