@@ -68,6 +68,14 @@ extension MediaNameParser {
     )
     private static let opaqueEpisodeFile = libraryRegex(#"(?i)^(?:[0-9a-f]{16,}|[0-9]{6}_[0-9]{2})$"#)
     private static let compactFolderEpisode = libraryRegex(#"(?i)^[. _-]*\[([0-9]{1,2})([0-9]{2})\](?:$|[. _-])"#)
+    private static let styledXEpisode = libraryRegex(#"(?i)\b([0-9]{1,2})(?:[ \t]*×[ \t]*|[ \t]+x[ \t]*|x[ \t]+)([0-9]{1,3})(?![0-9A-Za-z])"#)
+    private static let cjkSeason = libraryRegex(
+        #"(?:第([0-9一二两兩三四五六七八九十百零〇]+)[季期]|シーズン[. _]*([0-9]{1,3})|([0-9]{1,3})期)"#
+    )
+    private static let cjkEpisode = libraryRegex(#"第([0-9一二两兩三四五六七八九十百零〇]+)[話话集]"#)
+    private static let calendarSeasonEpisode = libraryRegex(
+        #"(?i)^(.+?)[. _-]+s((?:19|20)[0-9]{2})e([0-9]{1,3})(?![0-9A-Za-z])"#
+    )
     private static let leadingReleaseGroup = libraryRegex(#"^(?:\[[^\[\]]+\][. _-]*)+(?=[\p{L}\p{N}])"#)
     private static let namedAbsoluteEpisode = libraryRegex(
         #"(?i)^(.+?)[. _-]+(?:episode[. _-]*|ep[. _-]*|e)([0-9]{1,3})(?:v[0-9]{1,2})?(?![0-9A-Za-z])"#
@@ -106,8 +114,11 @@ extension MediaNameParser {
         let bracketed = bracketedEpisodePattern.stringByReplacingMatches(
             in: spaced, range: NSRange(spaced.startIndex..., in: spaced), withTemplate: "$1"
         )
-        let untaggedFilename = joinedSeasonEpisode.stringByReplacingMatches(
+        let joined = joinedSeasonEpisode.stringByReplacingMatches(
             in: bracketed, range: NSRange(bracketed.startIndex..., in: bracketed), withTemplate: "$1E$2E$3"
+        )
+        let untaggedFilename = styledXEpisode.stringByReplacingMatches(
+            in: joined, range: NSRange(joined.startIndex..., in: joined), withTemplate: "S$1E$2"
         )
         let basename = (untaggedFilename as NSString).deletingPathExtension
         let legacy = parse(filename: untaggedFilename)
@@ -119,15 +130,18 @@ extension MediaNameParser {
         let fileDate = episodeDate(basename)
         let date = personalRecording ? nil : fileDate
         let xList = matches(xEpisodeListPattern, in: basename).first
+        let localized = localizedEpisode(in: basename)
+        let calendarSeason = matches(calendarSeasonEpisode, in: basename).first
         let sequence = matches(sequencePattern, in: basename).first
         let nearby = folders.last.map(removeIdentifiers)
-        let seasonFolder = nearby.flatMap { name -> Int? in
+        let namedSeasonFolder = nearby.flatMap(localizedEpisode).flatMap { $0.season == nil || $0.number != nil ? nil : $0 }
+        let seasonFolder = namedSeasonFolder?.season ?? nearby.flatMap { name -> Int? in
             if name.caseInsensitiveCompare("Specials") == .orderedSame { return 0 }
             return matches(seasonDirectoryPattern, in: name).first?[1].flatMap(Int.init)
         }
         let contextualEpisode = seasonFolder.flatMap { _ in matches(folderEpisodePattern, in: basename).first?[1].flatMap(Int.init) }
-        let meaningfulShowFolder = seasonFolder != nil && folders.count >= 2
-            ? folders.dropLast().last.map(removeIdentifiers) : nil
+        let meaningfulShowFolder = namedSeasonFolder?.title ?? (seasonFolder != nil && folders.count >= 2
+            ? folders.dropLast().last.map(removeIdentifiers) : nil)
         let compactNumber = seasonFolder.flatMap { number in
             meaningfulShowFolder.flatMap { compactEpisode(in: basename, show: $0, season: number) }
         }
@@ -147,12 +161,25 @@ extension MediaNameParser {
             year = nil
             season = nil
             episodes = []
-        } else if let date {
+        } else if let date, legacy.episode == nil, sequence == nil, xList == nil, localized == nil,
+                  calendarSeason == nil {
             let show = parseDirectory(name: date.title)
             title = show.title
             year = show.year
             season = nil
             episodes = []
+        } else if let localized {
+            let show = parseDirectory(name: localized.title)
+            title = show.title
+            year = show.year
+            season = localized.season ?? seasonFolder
+            episodes = localized.number.map { [$0] } ?? []
+        } else if let calendarSeason, let name = calendarSeason[1], let number = calendarSeason[3].flatMap(Int.init) {
+            let show = parseDirectory(name: name)
+            title = show.title
+            year = show.year
+            season = calendarSeason[2].flatMap(Int.init)
+            episodes = [number]
         } else if let sequence, let show = sequence[1], let seasonString = sequence[2],
                   let first = sequence[3].flatMap(Int.init), let rest = sequence[4] {
             let showName = parseDirectory(name: show)
@@ -349,6 +376,46 @@ extension MediaNameParser {
         let firstPart = String(marker.dropFirst(3)).components(separatedBy: " - ")[0]
         let title = parseDirectory(name: firstPart).title
         return title.isEmpty ? nil : title
+    }
+
+    private static func localizedEpisode(in value: String) -> (title: String, season: Int?, number: Int?)? {
+        let range = NSRange(value.startIndex..., in: value)
+        let seasonMatch = cjkSeason.firstMatch(in: value, range: range)
+        let episodeMatch = cjkEpisode.firstMatch(in: value, range: range)
+        let positions = [seasonMatch, episodeMatch].compactMap { $0?.range.location }
+        guard let start = positions.min(), start > 0 else { return nil }
+        let title = (value as NSString).substring(to: start)
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "._-")))
+        guard !title.isEmpty else { return nil }
+        let season = matches(cjkSeason, in: value).first
+            .flatMap { ($0[1] ?? $0[2] ?? $0[3]).flatMap(localizedNumber) }
+        let episode = matches(cjkEpisode, in: value).first?[1].flatMap(localizedNumber)
+        guard season != nil || episode != nil else { return nil }
+        return (title, season, episode)
+    }
+
+    private static func localizedNumber(_ text: String) -> Int? {
+        if let integer = Int(text) { return integer }
+        let digits: [Character: Int] = [
+            "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "兩": 2, "三": 3, "四": 4,
+            "五": 5, "六": 6, "七": 7, "八": 8, "九": 9
+        ]
+        var total = 0
+        var pending: Int?
+        var lastUnit = 1000
+        for character in text {
+            if let digit = digits[character] {
+                guard pending == nil || pending == 0 else { return nil }
+                pending = digit
+            } else {
+                let unit = character == "百" ? 100 : character == "十" ? 10 : 0
+                guard unit > 0, unit < lastUnit, pending != 0 else { return nil }
+                total += (pending ?? 1) * unit
+                pending = nil
+                lastUnit = unit
+            }
+        }
+        return total + (pending ?? 0)
     }
 
     private static func compactEpisode(in file: String, show: String, season: Int) -> Int? {

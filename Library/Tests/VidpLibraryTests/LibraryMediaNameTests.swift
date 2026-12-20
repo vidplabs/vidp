@@ -228,6 +228,45 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(broadcast.airDate?.day, 30)
     }
 
+    func testLocalizedEpisodeAndSeasonLabels() {
+        let japanese = MediaNameParser.parse(filename: "アニメ シーズン2 第3話.mkv", folders: [])
+        XCTAssertEqual(japanese.title, "アニメ")
+        XCTAssertEqual(japanese.season, 2)
+        XCTAssertEqual(japanese.episodes, [3])
+        let chinese = MediaNameParser.parse(filename: "庆余年第十一季 第二十三集.mkv", folders: [])
+        XCTAssertEqual(chinese.title, "庆余年")
+        XCTAssertEqual(chinese.season, 11)
+        XCTAssertEqual(chinese.episodes, [23])
+        let folder = MediaNameParser.parse(filename: "01.mp4", folders: ["Series", "庆余年第二季"])
+        XCTAssertEqual(folder.title, "庆余年")
+        XCTAssertEqual(folder.season, 2)
+        XCTAssertEqual(folder.episodes, [1])
+        let spanish = MediaNameParser.parse(filename: "La casa del dragón 2×7.mkv", folders: [])
+        XCTAssertEqual(spanish.season, 2)
+        XCTAssertEqual(spanish.episodes, [7])
+    }
+
+    func testCodecFollowingAudioChannelsIsNotASpacedEpisodeMarker() {
+        let movie = MediaNameParser.parse(filename: "Example.Movie.2009.BluRay.DD5.1.x264.mkv", folders: [])
+        XCTAssertEqual(movie.title, "Example Movie")
+        XCTAssertNil(movie.season)
+        XCTAssertTrue(movie.episodes.isEmpty)
+        let episode = MediaNameParser.parse(filename: "Example Show 1 x 03.mkv", folders: [])
+        XCTAssertEqual(episode.season, 1)
+        XCTAssertEqual(episode.episodes, [3])
+    }
+
+    func testDateDoesNotDiscardExplicitEpisodeNumber() {
+        let result = MediaNameParser.parse(filename: "The Soup - 11x41 - October 8, 2014.mp4", folders: [])
+        XCTAssertEqual(result.title, "The Soup")
+        XCTAssertEqual(result.season, 11)
+        XCTAssertEqual(result.episodes, [41])
+        XCTAssertEqual(result.airDate?.day, 8)
+        let calendar = MediaNameParser.parse(filename: "Show.Name.S2013E14.1080p.mkv", folders: [])
+        XCTAssertEqual(calendar.season, 2013)
+        XCTAssertEqual(calendar.episodes, [14])
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")
