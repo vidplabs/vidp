@@ -439,6 +439,44 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertTrue(titled.episodes.isEmpty)
     }
 
+    func testCompactEpisodeRequiresMatchingTaggedSeasonRelease() {
+        let filename = "Example.Show.0106.720p-GROUP.mkv"
+        let matched = MediaNameParser.parse(filename: filename, folders: ["Example.Show.S01.720p.HDTV-GROUP"])
+        XCTAssertEqual(matched.title, "Example Show")
+        XCTAssertEqual(matched.season, 1)
+        XCTAssertEqual(matched.episodes, [6])
+        let unrelated = MediaNameParser.parse(filename: filename, folders: ["Other.Show.S01.720p.HDTV-GROUP"])
+        XCTAssertTrue(unrelated.episodes.isEmpty)
+        let possibleYear = MediaNameParser.parse(filename: "Example.Show.2006.720p.mkv",
+                                                  folders: ["Example.Show.S20.720p.HDTV-GROUP"])
+        XCTAssertTrue(possibleYear.episodes.isEmpty)
+        XCTAssertEqual(possibleYear.year, 2006)
+    }
+
+    func testExplicitExtrasDoNotBecomeRegularEpisodes() {
+        let seasonExtra = MediaNameParser.parse(filename: "Example.Show.S01Extras.-.Bloopers.DVDRip.mkv", folders: [])
+        XCTAssertEqual(seasonExtra.title, "Example Show")
+        XCTAssertEqual(seasonExtra.season, 1)
+        XCTAssertTrue(seasonExtra.episodes.isEmpty)
+        XCTAssertTrue(seasonExtra.isExtra)
+        let ending = MediaNameParser.parse(filename: "[Group] Example Show [NCED_EP12][1080p].mkv", folders: [])
+        XCTAssertEqual(ending.title, "Example Show")
+        XCTAssertEqual(ending.episodes, [12])
+        XCTAssertTrue(ending.isExtra)
+    }
+
+    func testFansubEpisodeNeedsIndependentReleaseEvidence() {
+        let fansub = MediaNameParser.parse(filename: "[Group] Example Anime 603 VOSTFR (960x544).mp4", folders: [])
+        XCTAssertEqual(fansub.title, "Example Anime")
+        XCTAssertEqual(fansub.episodes, [603])
+        XCTAssertTrue(fansub.requiresEpisodeReview)
+        let titled = MediaNameParser.parse(filename: "[Group] Example Anime 34 - The Return [781219F1].mkv", folders: [])
+        XCTAssertEqual(titled.title, "Example Anime")
+        XCTAssertEqual(titled.episodes, [34])
+        let ambiguous = MediaNameParser.parse(filename: "[Group] Movie 34 - The Return.mkv", folders: [])
+        XCTAssertTrue(ambiguous.episodes.isEmpty)
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")
