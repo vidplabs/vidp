@@ -626,7 +626,6 @@ extension MediaNameParser {
     }
 
     private static let episodeNormalizations: [(NSRegularExpression, String)] = [
-        (verboseSeasonEpisode, "$2 S$1E$3 "),
         (paddedSeasonEpisode, "S$1E$2"),
         (spacedEpisodePattern, "S$1E$2"),
         (styledXEpisode, "S$1E$2")
@@ -641,7 +640,11 @@ extension MediaNameParser {
         let withoutWebsite = replacing(websitePrefix, in: withGroupVerified)
         let withoutCodecPair = replacing(leadingCodecPair, in: withoutWebsite)
         let release = matches(technicalBoundary, in: withoutCodecPair).isEmpty ? withoutWebsite : withoutCodecPair
-        let prepared = episodeNormalizations.reduce(release) { value, entry in
+        let verbose = replacingEpisodeTokens(verboseSeasonEpisode, in: release) { match, _ in
+            verboseSeasonEpisode.replacementString(for: match, in: release, offset: 0, template: "$2 S$1E$3")
+                .trimmingCharacters(in: .whitespaces)
+        }
+        let prepared = episodeNormalizations.reduce(verbose) { value, entry in
             entry.0.stringByReplacingMatches(in: value, range: NSRange(value.startIndex..., in: value),
                                              withTemplate: entry.1)
         }
@@ -655,18 +658,29 @@ extension MediaNameParser {
     }
 
     private static func unwrapBracketedEpisodes(in value: String) -> String {
+        replacingEpisodeTokens(bracketedEpisodePattern, in: value) { match, wrapped in
+            guard let inner = Range(match.range(at: 1), in: value),
+                  (value[wrapped.lowerBound] == "[") == (value[value.index(before: wrapped.upperBound)] == "]")
+            else { return nil }
+            return String(value[inner])
+        }
+    }
+
+    // Both normalizers replace a whole episode token, preserving existing
+    // separators so beginning-of-file and subtitle matching see the same boundaries.
+    private static func replacingEpisodeTokens(_ pattern: NSRegularExpression, in value: String,
+                                               replacement: (NSTextCheckingResult, Range<String.Index>) -> String?) -> String {
         let range = NSRange(value.startIndex..., in: value)
+        let matches = pattern.matches(in: value, range: range)
+        guard !matches.isEmpty else { return value }
         let result = NSMutableString(string: value)
         func separator(_ character: Character) -> Bool { character.isWhitespace || "._-".contains(character) }
-        for match in bracketedEpisodePattern.matches(in: value, range: range).reversed() {
-            guard let wrapped = Range(match.range, in: value), let inner = Range(match.range(at: 1), in: value),
-                  (value[wrapped.lowerBound] == "[") == (value[value.index(before: wrapped.upperBound)] == "]")
-            else { continue }
-            let before = wrapped.lowerBound != value.startIndex
-                && !separator(value[value.index(before: wrapped.lowerBound)])
-            let after = wrapped.upperBound != value.endIndex && !separator(value[wrapped.upperBound])
-            let token = (before ? " " : "") + value[inner] + (after ? " " : "")
-            result.replaceCharacters(in: match.range, with: token)
+        for match in matches.reversed() {
+            guard let found = Range(match.range, in: value), let token = replacement(match, found) else { continue }
+            let before = found.lowerBound != value.startIndex
+                && !separator(value[value.index(before: found.lowerBound)])
+            let after = found.upperBound != value.endIndex && !separator(value[found.upperBound])
+            result.replaceCharacters(in: match.range, with: (before ? " " : "") + token + (after ? " " : ""))
         }
         return result as String
     }

@@ -237,6 +237,29 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(bracketed.episodeTitle, "In Camelot")
     }
 
+    func testVerboseEpisodeMarkersPreserveTheirContextAndSubtitles() {
+        for (prefix, folders) in [
+            ("Example Show - ", []),
+            ("Example.Show.", []),
+            ("", ["Example Show", "Season 01"])
+        ] {
+            for marker in ["Season 1 Episode 3", "Saison 1 Épisode 3", "Season_1_Episode_3"] {
+                for (suffix, subtitle) in [(" - Pilot", "Pilot" as String?), (".1080p", nil)] {
+                    let file = prefix + marker + suffix + ".mkv"
+                    let result = MediaNameParser.parse(filename: file, folders: folders)
+                    XCTAssertEqual(result.title, "Example Show", file)
+                    XCTAssertEqual(result.season, 1, file)
+                    XCTAssertEqual(result.episodes, [3], file)
+                    XCTAssertEqual(result.episodeTitle, subtitle, file)
+                }
+            }
+        }
+        let datedShow = MediaNameParser.parse(filename: "Example Show Season 1 (2020) Episode 3 - Pilot.mkv", folders: [])
+        XCTAssertEqual(datedShow.title, "Example Show")
+        XCTAssertEqual(datedShow.year, 2020)
+        XCTAssertEqual(datedShow.episodeTitle, "Pilot")
+    }
+
     func testBracketedEpisodeMarkersKeepTheirTokenBoundaries() {
         let airDate = DateComponents(year: 2024, month: 5, day: 1)
         for (open, close) in [("[", "]"), ("(", ")")] {
