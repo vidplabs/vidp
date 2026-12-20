@@ -267,6 +267,29 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(calendar.episodes, [14])
     }
 
+    func testDiscMarkersDoNotCollapseMovieSequelNames() {
+        let release = MediaNameParser.parse(filename: "Example Movie (1985) CD2of3.avi", folders: [])
+        XCTAssertEqual(release.title, "Example Movie")
+        XCTAssertEqual(release.year, 1985)
+        XCTAssertEqual(release.discNumber, 2)
+        XCTAssertEqual(release.discCount, 3)
+        let sequel = MediaNameParser.parse(filename: "The Godfather Part III.mkv", folders: [])
+        XCTAssertEqual(sequel.title, "The Godfather Part III")
+        XCTAssertNil(sequel.discNumber)
+        let notADisc = MediaNameParser.parse(filename: "Disk 2 Is Missing.mov", folders: [])
+        XCTAssertEqual(notADisc.title, "Disk 2 Is Missing")
+        XCTAssertNil(notADisc.discNumber)
+    }
+
+    func testOnlyExplicitAlternateLabelsSplitTitles() {
+        let release = MediaNameParser.parse(filename: "Le.Prestige.a.k.a.The.Prestige.2006.mkv", folders: [])
+        XCTAssertEqual(release.title, "Le Prestige")
+        XCTAssertEqual(release.alternativeTitles, ["The Prestige"])
+        let subtitle = MediaNameParser.parse(filename: "A Film - A Subtitle (2024).mkv", folders: [])
+        XCTAssertEqual(subtitle.title, "A Film - A Subtitle")
+        XCTAssertTrue(subtitle.alternativeTitles.isEmpty)
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")

@@ -17,6 +17,11 @@ public struct LibraryMediaName: Sendable {
     public let languages: [String]
     public let dualAudio: Bool
     public let isExtra: Bool
+    /// Explicit disc marker only; this parser does not combine media files.
+    public let discNumber: Int?
+    public let discCount: Int?
+    /// Titles separated by an explicit AKA label; ordinary dashes are preserved.
+    public let alternativeTitles: [String]
 
     /// Absolute numbering does not identify a season. A matcher must verify
     /// the ordering rather than silently assigning these values to season 1.
@@ -57,6 +62,10 @@ extension MediaNameParser {
     private static let animeExtra = libraryRegex(
         #"(?i)^(.+?)[. _-]+(?:creditless[. _-]+)?(?:nc)?(?:op|ed)(?:[0-9]{1,2}[a-z]?(?:v[0-9]+)?)?(?![0-9A-Za-z])"#
     )
+    private static let discMarker = libraryRegex(
+        #"(?i)(?<![\p{L}\p{N}])(?:[\[(][. _-]*)?(?:cd|disc|disk)[. _-]*([1-9][0-9]?)(?:[. _-]*of[. _-]*([1-9][0-9]?))?(?:[. _-]*[\])])?(?![\p{L}\p{N}])"#
+    )
+    private static let alternateTitleMarker = libraryRegex(#"(?i)[. _-]+a[. _]*k[. _]*a[. _-]+"#)
     private static let seasonDirectoryPattern = libraryRegex(#"(?i)^(?:(?:season|saison|stagione|temporada|staffel)[ ._-]*|s)([0-9]{1,2})(?:[ ._-]+(?:français|french|english|hindi|bengali))?$"#)
     private static let folderEpisodePattern = libraryRegex(#"(?i)^(?:episode[ ._-]*|ep[ ._-]*|e)?([0-9]{1,3})(?:$|[. _-])"#)
     private static let spacedEpisodePattern = libraryRegex(
@@ -117,9 +126,15 @@ extension MediaNameParser {
         let joined = joinedSeasonEpisode.stringByReplacingMatches(
             in: bracketed, range: NSRange(bracketed.startIndex..., in: bracketed), withTemplate: "$1E$2E$3"
         )
-        let untaggedFilename = styledXEpisode.stringByReplacingMatches(
+        let numberedFilename = styledXEpisode.stringByReplacingMatches(
             in: joined, range: NSRange(joined.startIndex..., in: joined), withTemplate: "S$1E$2"
         )
+        let rawBasename = (numberedFilename as NSString).deletingPathExtension
+        let disc = explicitDisc(in: rawBasename)
+        let untaggedFilename = disc.map { marker in
+            (rawBasename as NSString).replacingCharacters(in: marker.range, with: " ")
+                + "." + (numberedFilename as NSString).pathExtension
+        } ?? numberedFilename
         let basename = (untaggedFilename as NSString).deletingPathExtension
         let legacy = parse(filename: untaggedFilename)
         let captureFolders: Set<String> = ["home video", "home videos", "personal videos", "camera roll"]
@@ -360,6 +375,17 @@ extension MediaNameParser {
             let cleanedTitle = replacing(formatSuffix, in: title)
             if !cleanedTitle.isEmpty { title = cleanedTitle }
         }
+        var alternativeTitles: [String] = []
+        if let marker = alternateTitleMarker.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
+           let range = Range(marker.range, in: title) {
+            let primary = title[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            let alternate = title[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !primary.isEmpty, !alternate.isEmpty,
+               primary.caseInsensitiveCompare(alternate) != .orderedSame {
+                title = primary
+                alternativeTitles = [alternate]
+            }
+        }
         let supplementalDate = !episodes.isEmpty ? matches(rightHandDate, in: basename).compactMap { fields -> DateComponents? in
             guard let day = fields[1].flatMap(Int.init), let month = fields[2].flatMap(Int.init),
                   let year = fields[3].flatMap(Int.init), day > 12 else { return nil }
@@ -368,7 +394,8 @@ extension MediaNameParser {
         return LibraryMediaName(title: title, year: year, season: season, episodes: episodes,
                                 airDate: date?.components ?? folderAirDate ?? supplementalDate,
                                 episodeTitle: episodeTitle, tmdbID: tmdbID, imdbID: imdbID,
-                                edition: edition, languages: languages, dualAudio: dualAudio, isExtra: isExtra)
+                                edition: edition, languages: languages, dualAudio: dualAudio, isExtra: isExtra,
+                                discNumber: disc?.number, discCount: disc?.total, alternativeTitles: alternativeTitles)
     }
 
     private static func explicitLibraryEpisodeTitle(after marker: String) -> String? {
@@ -376,6 +403,24 @@ extension MediaNameParser {
         let firstPart = String(marker.dropFirst(3)).components(separatedBy: " - ")[0]
         let title = parseDirectory(name: firstPart).title
         return title.isEmpty ? nil : title
+    }
+
+    private static func explicitDisc(in value: String) -> (range: NSRange, number: Int, total: Int?)? {
+        let ns = value as NSString
+        for match in discMarker.matches(in: value, range: NSRange(location: 0, length: ns.length)) {
+            guard let number = Int(ns.substring(with: match.range(at: 1))) else { continue }
+            let totalRange = match.range(at: 2)
+            let total = totalRange.location == NSNotFound ? nil : Int(ns.substring(with: totalRange))
+            if let total, number > total { continue }
+            let tail = ns.substring(from: NSMaxRange(match.range))
+            let suffix = tail.trimmingCharacters(in: CharacterSet(charactersIn: " ._-"))
+            let marked = ns.substring(with: match.range).contains("(") || ns.substring(with: match.range).contains("[")
+            // Without brackets or an explicit total, only treat a terminal
+            // token as a disc marker. Do not eat words in an ordinary title.
+            guard marked || total != nil || suffix.isEmpty else { continue }
+            return (match.range, number, total)
+        }
+        return nil
     }
 
     private static func localizedEpisode(in value: String) -> (title: String, season: Int?, number: Int?)? {
