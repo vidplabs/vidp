@@ -150,7 +150,17 @@ struct LibraryPlaybackStore {
         let fingerprint: Data?
     }
 
+    /// Reserve observation order before touching the filesystem, so a slow
+    /// scan/open cannot publish an older observation after a newer one.
+    static func nextObservationRevision(in db: Database) throws -> Int64 {
+        guard let revision = try Int64.fetchOne(db, sql: """
+            UPDATE playback_observation_clock SET revision = revision + 1 WHERE singleton = 1 RETURNING revision
+            """) else { throw CocoaError(.fileReadCorruptFile) }
+        return revision
+    }
+
     func bindPlayback(for path: String) throws -> (Binding, State?) {
+        let revision = try pool.write { try Self.nextObservationRevision(in: $0) }
         let fingerprint = LibraryScanWalk.playbackFingerprint(at: path)
         return try pool.write { db in
             let id = try Self.boundMediaFile(path: path, fingerprint: fingerprint,
@@ -159,10 +169,10 @@ struct LibraryPlaybackStore {
                 // Only opening or scanning can establish what is on disk at
                 // this path. A checkpoint from an already-open stream cannot.
                 try db.execute(sql: """
-                    INSERT INTO playback_path_identity(path, fingerprint) VALUES (?, ?)
-                    ON CONFLICT(path) DO UPDATE SET fingerprint = excluded.fingerprint
-                    WHERE playback_path_identity.fingerprint != excluded.fingerprint
-                    """, arguments: [path, fingerprint])
+                    INSERT INTO playback_path_identity(path, fingerprint, revision) VALUES (?, ?, ?)
+                    ON CONFLICT(path) DO UPDATE SET fingerprint = excluded.fingerprint, revision = excluded.revision
+                    WHERE excluded.revision > playback_path_identity.revision
+                    """, arguments: [path, fingerprint, revision])
             }
             let row = try Row.fetchOne(db, sql: """
                 SELECT position, duration, watched, aid, sid FROM playback_state WHERE media_file_id = ?
@@ -209,9 +219,7 @@ struct LibraryPlaybackStore {
                 replaced = fresh != fingerprint
             } else {
                 replaced = try Bool.fetchOne(db, sql: """
-                    SELECT EXISTS(SELECT 1 FROM media_file
-                        WHERE folder_id IS NULL AND playback_detached = 0
-                          AND rel_path = ? AND fingerprint != ?)
+                    SELECT EXISTS(SELECT 1 FROM playback_path_identity WHERE path = ? AND fingerprint != ?)
                     """, arguments: [oldPath, fingerprint]) == true
             }
             if replaced {

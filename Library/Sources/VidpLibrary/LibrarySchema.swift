@@ -144,6 +144,16 @@ enum LibrarySchema {
                 ) WITHOUT ROWID
                 """)
         }
+        migrator.registerMigration("library-v6-observation-revision") { db in
+            try db.execute(sql: """
+                ALTER TABLE playback_path_identity ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+                CREATE TABLE playback_observation_clock (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                    revision INTEGER NOT NULL
+                );
+                INSERT INTO playback_observation_clock (singleton, revision) VALUES (1, 0);
+                """)
+        }
         return migrator
     }
 

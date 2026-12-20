@@ -69,7 +69,9 @@ enum LibraryScanIndex {
         }
     }
 
-    static func apply(_ inputs: [Input], at now: Date = Date(), in db: Database) throws -> Report {
+    static func apply(_ inputs: [Input], at now: Date = Date(),
+                      observationRevision: Int64? = nil, in db: Database) throws -> Report {
+        let revision = try observationRevision ?? LibraryPlaybackStore.nextObservationRevision(in: db)
         let timestamp = now.timeIntervalSince1970
         var report = Report()
         var available: [Input] = []
@@ -91,19 +93,35 @@ enum LibraryScanIndex {
                 try db.execute(sql: """
                     UPDATE media_file SET state = 'offline'
                     WHERE folder_id = ? AND state = 'present'
-                    """, arguments: [id])
+                      AND NOT EXISTS (SELECT 1 FROM playback_path_identity
+                        WHERE path = rtrim(?, '/') || '/' || media_file.rel_path AND revision > ?)
+                    """, arguments: [id, input.registeredPath, revision])
             }
         }
 
+        let roots = Dictionary(uniqueKeysWithValues: available.map { ($0.result.root.id, $0.registeredPath) })
+        let newer = try Row.fetchAll(db, sql: """
+            SELECT path, fingerprint FROM playback_path_identity WHERE revision > ?
+            """, arguments: [revision])
+        let newerByPath: [String: Data] = Dictionary(uniqueKeysWithValues: newer.map { ($0["path"], $0["fingerprint"]) })
         let discoveries = available.flatMap { input in
             input.result.files.map { Discovery(root: input.result.root, file: $0) }
+        }.filter { entry in
+            guard let later = newerByPath[entry.absolutePath] else { return true }
+            return entry.file.fingerprint == later
+        }
+        func hasNewerObservation(_ path: Path) -> Bool {
+            guard let root = roots[path.folder] else { return false }
+            let absolute = URL(fileURLWithPath: root, isDirectory: true)
+                .appendingPathComponent(path.relative).standardizedFileURL.path
+            return newerByPath[absolute] != nil
         }
         let previouslyObserved = Set(try String.fetchAll(db, sql: "SELECT path FROM playback_path_identity"))
         for entry in discoveries where !previouslyObserved.isEmpty && previouslyObserved.contains(entry.absolutePath) {
             if let fingerprint = entry.file.fingerprint {
                 try db.execute(sql: """
-                    UPDATE playback_path_identity SET fingerprint = ? WHERE path = ? AND fingerprint != ?
-                    """, arguments: [fingerprint, entry.absolutePath, fingerprint])
+                    UPDATE playback_path_identity SET fingerprint = ?, revision = ? WHERE path = ? AND revision <= ?
+                    """, arguments: [fingerprint, revision, entry.absolutePath, revision])
             }
         }
         let discovered = Set(discoveries.map(\.path))
@@ -125,6 +143,7 @@ enum LibraryScanIndex {
                 // file has moved elsewhere in this same scan.
                 return !sameOccupant(old, current)
             }
+            guard !hasNewerObservation(old.path) else { return false }
             return scanned.contains(old.path.folder) || old.state == "missing" || old.state == "ignored"
         }
         let byIdentity = Dictionary(grouping: candidates.compactMap { row in row.identity.map { ($0, row) } }, by: { $0.0 })
@@ -268,7 +287,8 @@ enum LibraryScanIndex {
         }
 
         for old in previous where scanned.contains(old.path.folder)
-            && !discovered.contains(old.path) && !reused.contains(old.id) && old.state != "ignored" {
+            && !discovered.contains(old.path) && !reused.contains(old.id) && old.state != "ignored"
+            && !hasNewerObservation(old.path) {
             try db.execute(sql: """
                 UPDATE media_file SET state = 'missing', missing_since = coalesce(missing_since, ?)
                 WHERE id = ?

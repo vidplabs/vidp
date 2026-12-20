@@ -469,6 +469,68 @@ final class LibraryScannerTests: XCTestCase {
         }
     }
 
+    func testStaleScanDoesNotReplaceNewerQueueObservation() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(folder)
+        let a = folder.appendingPathComponent("A.mp4")
+        try video(a)
+        _ = try await index.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        let (original, _) = try history.bindPlayback(for: a.path)
+        try history.savePosition(for: a.path, position: 42, duration: 600, binding: original)
+        let row = try await pool.read { db -> (Int64, String, Data) in
+            let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT id, last_known_path, bookmark FROM library_folder"))
+            return (row[0], row[1], row[2])
+        }
+        let scanRevision = try await pool.write { try LibraryPlaybackStore.nextObservationRevision(in: $0) }
+        let captured = try LibraryScanWalk.walk(.init(id: row.0, url: folder, volume: nil), control: LibraryScanControl())
+        try FileManager.default.moveItem(at: a, to: root.appendingPathComponent("Original.mp4"))
+        try video(a, size: 1_200_000)
+        let (replacement, _) = try history.bindPlayback(for: a.path)
+        try history.savePosition(for: a.path, position: 82, duration: 600, binding: replacement)
+        XCTAssertEqual(try history.positions(for: [a.path])[a.path]?.resumePosition, 82)
+        try await pool.write { db in
+            _ = try LibraryScanIndex.apply([.init(result: captured, registeredPath: row.1, bookmark: row.2)],
+                                           observationRevision: scanRevision, in: db)
+        }
+        XCTAssertEqual(try history.positions(for: [a.path])[a.path]?.resumePosition, 82)
+    }
+
+    func testRestoredOriginalDoesNotDonateHistoryToADuplicate() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(folder)
+        let folders = try await index.folders()
+        let folderID = try XCTUnwrap(folders.first?.id)
+        let a = folder.appendingPathComponent("A.mp4")
+        let b = folder.appendingPathComponent("B.mp4")
+        let saved = root.appendingPathComponent("Original.mp4")
+        try video(a)
+        _ = try await index.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        let (original, _) = try history.bindPlayback(for: a.path)
+        try history.savePosition(for: a.path, position: 42, duration: 600, binding: original)
+        try await index.remove(folderID)
+        try FileManager.default.moveItem(at: a, to: saved)
+        try video(a, size: 1_200_000)
+        let (replacement, _) = try history.bindPlayback(for: a.path)
+        try history.savePosition(for: a.path, position: 82, duration: 600, binding: replacement)
+        try FileManager.default.removeItem(at: a)
+        try FileManager.default.moveItem(at: saved, to: a)
+        let (_, restored) = try history.bindPlayback(for: a.path)
+        XCTAssertEqual(restored?.resumePosition, 42)
+        try FileManager.default.copyItem(at: a, to: b)
+        let (_, duplicate) = try history.bindPlayback(for: b.path)
+        XCTAssertNil(duplicate)
+        let (_, reopened) = try history.bindPlayback(for: a.path)
+        XCTAssertEqual(reopened?.resumePosition, 42)
+    }
+
     func testOfflineDoesNotStartMissingClockAndGraceDoesNotDeletePlayback() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")

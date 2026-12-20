@@ -232,6 +232,7 @@ public actor LibraryFolderStore {
         defer { scanActive = false }
         _ = try folders()
         let pool = try pool()
+        let revision = try await pool.write { try LibraryPlaybackStore.nextObservationRevision(in: $0) }
         let inputs = try await pool.read { db -> [ScanInput] in
             let rows = try Row.fetchAll(db, sql: """
                 SELECT id, last_known_path, volume_uuid, bookmark, is_security_scoped
@@ -263,7 +264,7 @@ public actor LibraryFolderStore {
         }
         let discoveries = try await withTaskCancellationHandler { try await walk.value } onCancel: { walk.cancel() }
         try Task.checkCancellation()
-        let report = try await pool.write { try LibraryScanIndex.apply(discoveries, in: $0) }
+        let report = try await pool.write { try LibraryScanIndex.apply(discoveries, observationRevision: revision, in: $0) }
         return ScanReport(indexedFiles: report.indexed, unavailableFolders: report.unreachable)
     }
 
