@@ -520,6 +520,20 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(actualTitle.title, "Example Show (The Complete Series)")
     }
 
+    func testTrailerModifiersAndHomeRecordingYearLabels() {
+        for tag in ["Official Trailer", "Theatrical Trailer", "Officiel Trailer"] {
+            let trailer = MediaNameParser.parse(filename: "Example Film " + tag + " (1953).webm", folders: ["Trailers"])
+            XCTAssertEqual(trailer.title, "Example Film")
+            XCTAssertEqual(trailer.year, 1953)
+            XCTAssertTrue(trailer.isExtra)
+        }
+        let name = "Family Trip in 1939, Toronto - Home Movie (1939)"
+        let recording = MediaNameParser.parse(filename: name + ".webm", folders: ["Home Videos"])
+        XCTAssertEqual(recording.title, name)
+        XCTAssertNil(recording.year)
+        XCTAssertNil(recording.airDate)
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")

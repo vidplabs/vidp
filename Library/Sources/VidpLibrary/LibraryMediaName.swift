@@ -66,7 +66,7 @@ extension MediaNameParser {
         #"(?i)^(0[1-9])[. _-]+.+?[. _-]+s[0-9]{1,2}e\1(?![0-9A-Za-z])"#
     )
     private static let trailerSuffix = libraryRegex(
-        #"(?i)[. _-]+(?:trailer|tv[. _-]+spot)$"#
+        #"(?i)[. _-]+(?:(?:(?:official|officiel|theatrical|original)[. _-]+)?trailer|tv[. _-]+spot)$"#
     )
     private static let websitePrefix = libraryRegex(#"(?i)^www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+[. _]+-[. _]+"#)
     private static let leadingCodecPair = libraryRegex(
@@ -266,11 +266,15 @@ extension MediaNameParser {
         var episodes = legacy.episode.map { [$0] } ?? []
         var episodeTitle = legacy.episodeTitle
         var isExtra = false
-        if personalRecording, let capture = fileDate {
-            title = parseDirectory(name: capture.title).title
+        if personalRecording {
+            // An event year inside a home-video label is not a movie's
+            // release year. Preserve the label instead of truncating it.
+            title = fileDate.map { parseDirectory(name: $0.title).title } ??
+                basename.replacingOccurrences(of: "_", with: " ")
             year = nil
             season = nil
             episodes = []
+            episodeTitle = nil
         } else if let date, legacy.episode == nil, sequence == nil, xList == nil, localized == nil,
                   calendarSeason == nil {
             let show = parseDirectory(name: date.title)
@@ -547,11 +551,11 @@ extension MediaNameParser {
             let tags = #"(?i)\s*[\[(]\s*"# + compact + #"\s*[\])]\s*$"#
             title = title.replacingOccurrences(of: tags, with: "", options: .regularExpression)
         }
-        if year != nil || technical != nil {
+        if !personalRecording, year != nil || technical != nil {
             let cleanedTitle = replacing(formatSuffix, in: title)
             if !cleanedTitle.isEmpty { title = cleanedTitle }
         }
-        if season == nil, episodes.isEmpty, !isExtra,
+        if !personalRecording, season == nil, episodes.isEmpty, !isExtra,
            let suffix = explicitEditionSuffix.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
            let matchRange = Range(suffix.range, in: title), let editionRange = Range(suffix.range(at: 1), in: title) {
             let editionText = title[editionRange].replacingOccurrences(of: #"[. _-]+"#, with: " ", options: .regularExpression)
