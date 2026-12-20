@@ -1,0 +1,154 @@
+// SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+
+public struct LibraryMediaName: Sendable {
+    public let title: String
+    public let year: Int?
+    public let season: Int?
+    public let episodes: [Int]
+    public let airDate: DateComponents?
+    public let episodeTitle: String?
+    public let tmdbID: Int?
+    public let imdbID: String?
+    public let edition: String?
+    /// Language names in English, as tagged in the filename; never inferred from the media.
+    public let languages: [String]
+    public let dualAudio: Bool
+}
+
+extension MediaNameParser {
+    private static let identifierPattern = libraryRegex(#"(?i)\{(?:tmdb-([1-9][0-9]*)|imdb-(tt[0-9]{7,12}))\}"#)
+    private static let sequencePattern = libraryRegex(#"(?i)^(.+?)[. _-]+s([0-9]{1,2})e([0-9]{1,3})((?:[-.]?e[0-9]{1,3})+)(?![0-9A-Za-z])"#)
+    private static let endEpisodePattern = libraryRegex(#"(?i)([-.]?)e([0-9]{1,3})"#)
+    private static let datePattern = libraryRegex(#"^(.+?)[. _-]+((?:19|20)[0-9]{2})[. _-](0[1-9]|1[0-2])[. _-](0[1-9]|[12][0-9]|3[01])(?:$|[. _-])"#)
+    private static let seasonDirectoryPattern = libraryRegex(#"(?i)^(?:season[ ._-]*|s)([0-9]{1,2})$"#)
+    private static let folderEpisodePattern = libraryRegex(#"(?i)^(?:episode[ ._-]*|ep[ ._-]*|e)?([0-9]{1,3})(?:$|[. _-])"#)
+    private static let folderYearPattern = libraryRegex(#"(?:^|[ ._-])(?:\((?:19|20)[0-9]{2}\)|\[(?:19|20)[0-9]{2}\])$"#)
+    private static let metadataPattern = libraryRegex(#"(?i)(?<![\p{L}\p{N}])((?:director['’]?s|final)[. _-]+cut|extended(?:[. _-]+edition)?|theatrical(?:[. _-]+cut)?|dual[. _-]+audio|hindi|bengali|bangla|english|japanese|korean|tamil|telugu|malayalam|kannada|marathi|punjabi|mandarin|cantonese|french|spanish|german)(?![\p{L}\p{N}])"#)
+
+    /// Parses a filename with caller-provided folders ordered from outermost to nearest.
+    /// Folder context is used only when it supplies a recognizable movie or season name.
+    public static func parse(filename: String, folders: [String]) -> LibraryMediaName {
+        let components = folders + [filename]
+        let identifiers = components.reversed().flatMap { matches(identifierPattern, in: $0) }
+        let tmdbID = identifiers.lazy.compactMap { $0[1].flatMap(Int.init) }.first
+        let imdbID = identifiers.lazy.compactMap { $0[2]?.lowercased() }.first
+        let untaggedFilename = removeIdentifiers(filename)
+        let basename = (untaggedFilename as NSString).deletingPathExtension
+        let legacy = parse(filename: untaggedFilename)
+        let date = episodeDate(basename)
+        let sequence = matches(sequencePattern, in: basename).first
+        let nearby = folders.last.map(removeIdentifiers)
+        let seasonFolder = nearby.flatMap { name -> Int? in
+            if name.caseInsensitiveCompare("Specials") == .orderedSame { return 0 }
+            return matches(seasonDirectoryPattern, in: name).first?[1].flatMap(Int.init)
+        }
+        let contextualEpisode = seasonFolder.flatMap { _ in matches(folderEpisodePattern, in: basename).first?[1].flatMap(Int.init) }
+        let meaningfulShowFolder = seasonFolder != nil && folders.count >= 2
+            ? folders.dropLast().last.map(removeIdentifiers) : nil
+
+        var title = legacy.title
+        var year = legacy.year
+        var season = legacy.season
+        var episodes = legacy.episode.map { [$0] } ?? []
+        if let date {
+            let show = parseDirectory(name: date.title)
+            title = show.title
+            year = show.year
+            season = nil
+            episodes = []
+        } else if let sequence, let show = sequence[1], let seasonString = sequence[2],
+                  let first = sequence[3].flatMap(Int.init), let rest = sequence[4] {
+            let showName = parseDirectory(name: show)
+            title = showName.title
+            year = showName.year
+            season = Int(seasonString)
+            episodes = [first]
+            var previous = first
+            for token in matches(endEpisodePattern, in: rest) {
+                guard let number = token[2].flatMap(Int.init) else { continue }
+                if token[1] == "-", number > previous {
+                    episodes += ((previous + 1)...number).filter { !episodes.contains($0) }
+                } else if !episodes.contains(number) {
+                    episodes.append(number)
+                }
+                previous = number
+            }
+        } else if let contextualEpisode, let seasonFolder, let meaningfulShowFolder {
+            let showName = parseDirectory(name: meaningfulShowFolder)
+            title = showName.title
+            year = showName.year
+            season = seasonFolder
+            episodes = [contextualEpisode]
+        } else if legacy.season == nil, let nearby, !matches(folderYearPattern, in: nearby).isEmpty {
+            let movie = parseDirectory(name: nearby)
+            title = movie.title
+            year = movie.year ?? legacy.year
+        }
+
+        // A year or episode marker makes following tags unambiguous. Otherwise
+        // accept only bracketed annotations so "The English Patient" stays a title.
+        let marker = libraryRegex(#"(?i)(?:^|[. _(-])(?:19|20)[0-9]{2}(?![0-9])|(?:^|[. _-])(?:s[0-9]{1,2}e[0-9]{1,3}|[0-9]{1,2}x[0-9]{1,3})(?![0-9])"#)
+        let cut = marker.firstMatch(in: basename, range: NSRange(basename.startIndex..., in: basename))
+        let suffix = cut.map { (basename as NSString).substring(from: NSMaxRange($0.range)) } ?? ""
+        let brackets = libraryRegex(#"\[([^\]]+)\]|\(([^)]+)\)"#)
+        let metadata = matches(metadataPattern, in: suffix)
+            + matches(brackets, in: basename).flatMap { group in
+                matches(metadataPattern, in: group[1] ?? group[2] ?? "")
+            }
+        var languages: [String] = []
+        var edition: String?
+        var dualAudio = false
+        for tag in metadata.compactMap({ $0[1] }) {
+            let value = tag.replacingOccurrences(of: #"[. _-]+"#, with: " ", options: .regularExpression).lowercased()
+            if value == "dual audio" { dualAudio = true }
+            else if value.contains("cut") || value.hasPrefix("extended") { edition = edition ?? value.capitalized }
+            else {
+                let language = value == "bangla" ? "Bengali" : value.capitalized
+                if !languages.contains(language) { languages.append(language) }
+            }
+        }
+        if let edition {
+            let compact = edition.replacingOccurrences(of: " ", with: #"[. _-]+"#)
+            let tags = #"(?i)\s*[\[(]\s*"# + compact + #"\s*[\])]\s*$"#
+            title = title.replacingOccurrences(of: tags, with: "", options: .regularExpression)
+        }
+        return LibraryMediaName(title: title, year: year, season: season, episodes: episodes, airDate: date?.components,
+                                episodeTitle: legacy.episodeTitle, tmdbID: tmdbID, imdbID: imdbID,
+                                edition: edition, languages: languages, dualAudio: dualAudio)
+    }
+
+    private static func episodeDate(_ basename: String) -> (title: String, components: DateComponents)? {
+        guard let match = matches(datePattern, in: basename).first, let title = match[1],
+              let year = match[2].flatMap(Int.init), let month = match[3].flatMap(Int.init),
+              let day = match[4].flatMap(Int.init) else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let components = DateComponents(year: year, month: month, day: day)
+        guard components.isValidDate(in: calendar) else { return nil }
+        return (title, components)
+    }
+
+    private static func parseDirectory(name: String) -> ParsedMedia { parse(filename: name + ".mkv") }
+
+    private static func removeIdentifiers(_ value: String) -> String {
+        identifierPattern.stringByReplacingMatches(in: value, range: NSRange(value.startIndex..., in: value),
+                                                   withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func libraryRegex(_ pattern: String) -> NSRegularExpression {
+        try! NSRegularExpression(pattern: pattern)
+    }
+
+    private static func matches(_ regex: NSRegularExpression, in value: String) -> [[String?]] {
+        regex.matches(in: value, range: NSRange(value.startIndex..., in: value)).map { match in
+            (0..<match.numberOfRanges).map { index in
+                guard let range = Range(match.range(at: index), in: value) else { return nil }
+                return String(value[range])
+            }
+        }
+    }
+}
