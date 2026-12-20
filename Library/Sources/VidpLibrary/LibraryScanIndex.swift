@@ -160,13 +160,32 @@ enum LibraryScanIndex {
         let foundIDs = Dictionary(grouping: discoveries.compactMap { entry in
             entry.identity.map { ($0, entry.absolutePath) }
         }, by: { $0.0 }).mapValues { Set($0.map { $0.1 }) }
+        let previousByIdentity = Dictionary(grouping: previous.compactMap { entry in
+            entry.identity.map { ($0, entry) }
+        }, by: { $0.0 })
         func occupiesPreviousPath(_ old: Entry, _ current: Discovery) -> Bool {
             guard sameOccupant(old, current) else { return false }
+            guard conflictingFileIdentity(old, current) else { return true }
+
+            // The incoming inode can prove a move from a vanished path even
+            // when the file that previously occupied this name is out of scope.
+            if let incoming = current.identity, foundIDs[incoming]?.count == 1,
+               let known = previousByIdentity[incoming],
+               Set(known.map(\.1.absolutePath)).count == 1,
+               known.contains(where: { _, source in
+                   source.absolutePath != current.absolutePath
+                       && source.fingerprint == current.file.fingerprint
+                       && !listedAbsolutePaths.contains(source.absolutePath)
+                       && !hasNewerObservation(source.path)
+                       && (scanned.contains(source.path.folder) || source.state == "missing" || source.state == "ignored")
+               }) {
+                return false
+            }
+
             // A byte-identical replacement is ordinarily a valid restore.
             // But if the original inode is uniquely observed at another
             // path with the same contents, its history belongs there.
-            if conflictingFileIdentity(old, current),
-               let identity = old.identity, let paths = foundIDs[identity], paths.count == 1,
+            if let identity = old.identity, let paths = foundIDs[identity], paths.count == 1,
                let movedPath = paths.first, movedPath != old.absolutePath,
                let digest = old.fingerprint,
                currentByAbsolute[movedPath]?.contains(where: {

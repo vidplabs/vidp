@@ -969,14 +969,19 @@ final class LibraryScannerTests: XCTestCase {
         try await assertIdenticalCopiesKeepPlayback(swappingNames: true)
     }
 
-    private func assertIdenticalCopiesKeepPlayback(swappingNames: Bool) async throws {
+    func testIdenticalCopyKeepsPlaybackWhenOriginalLeavesLibrary() async throws {
+        try await assertIdenticalCopiesKeepPlayback(swappingNames: false, originalLeavesLibrary: true)
+    }
+
+    private func assertIdenticalCopiesKeepPlayback(swappingNames: Bool,
+                                                   originalLeavesLibrary: Bool = false) async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")
         let index = LibraryFolderStore(databaseURL: database)
         try await index.add(folder)
         let a = folder.appendingPathComponent("A.mp4")
         let b = folder.appendingPathComponent("B.mp4")
-        let c = folder.appendingPathComponent("C.mp4")
+        let c = (originalLeavesLibrary ? root : folder).appendingPathComponent("C.mp4")
         try video(a)
         try FileManager.default.copyItem(at: a, to: b)
         _ = try await index.scan()
@@ -993,6 +998,21 @@ final class LibraryScannerTests: XCTestCase {
         try FileManager.default.moveItem(at: b, to: a)
         if swappingNames { try FileManager.default.moveItem(at: c, to: b) }
         _ = try await index.scan()
+
+        if originalLeavesLibrary {
+            let (incoming, state) = try history.bindPlayback(for: a.path)
+            XCTAssertEqual(incoming.id, second.id)
+            XCTAssertEqual(state?.resumePosition, 82)
+            XCTAssertEqual(state?.audioTrackID, 4)
+            let restored = folder.appendingPathComponent("Restored.mp4")
+            try FileManager.default.moveItem(at: c, to: restored)
+            _ = try await index.scan()
+            let (returned, originalState) = try history.bindPlayback(for: restored.path)
+            XCTAssertEqual(returned.id, first.id)
+            XCTAssertEqual(originalState?.resumePosition, 42)
+            XCTAssertEqual(originalState?.audioTrackID, 3)
+            return
+        }
 
         let (movedFirst, firstState) = try history.bindPlayback(for: (swappingNames ? b : c).path)
         let (movedSecond, secondState) = try history.bindPlayback(for: a.path)
