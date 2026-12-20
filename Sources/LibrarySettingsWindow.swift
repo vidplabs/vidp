@@ -1,0 +1,229 @@
+// SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import AppKit
+import SwiftUI
+import VidpLibrary
+
+@MainActor
+final class LibrarySettingsWindow: NSWindowController {
+    init() {
+        let host = NSHostingController(rootView: LibrarySettingsView())
+        let window = NSWindow(contentViewController: host)
+        window.title = "Settings"
+        window.styleMask = [.titled, .closable, .resizable]
+        window.setContentSize(NSSize(width: 570, height: 520))
+        window.contentMinSize = NSSize(width: 485, height: 340)
+        window.isReleasedWhenClosed = false
+        window.center()
+        super.init(window: window)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func show() {
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+private struct LibrarySettingsView: View {
+    @State private var store = LibraryFolderStore()
+    @State private var folders: [LibraryFolderStore.Folder] = []
+    @State private var suggestions: [URL] = []
+    @State private var counts: [String: Int] = [:]
+    @State private var counting: Set<String> = []
+    @State private var errorMessage = ""
+    @State private var showsError = false
+    @State private var pendingRemoval: LibraryFolderStore.Folder?
+    @State private var dropTarget = false
+    @State private var busy = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Label("Library", systemImage: "film.stack")
+                    .font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text("Vidp only looks in folders you add. Removing a folder doesn’t delete its files or playback history.")
+                    .foregroundStyle(.secondary)
+
+                GroupBox("Folders") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if folders.isEmpty {
+                            Text("No folders added").foregroundStyle(.secondary)
+                        }
+                        ForEach(folders) { folder in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(folder.name).fontWeight(.medium)
+                                    Text(detail(for: folder))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                        .lineLimit(1).truncationMode(.middle)
+                                }
+                                Spacer(minLength: 8)
+                                Picker("Contains", selection: Binding(
+                                    get: { folder.hint },
+                                    set: { hint in update { try await store.setHint(hint, for: folder.id) } }
+                                )) {
+                                    ForEach(LibraryFolderStore.Hint.allCases, id: \.self) { hint in
+                                        Text(hint.title).tag(hint)
+                                    }
+                                }
+                                .labelsHidden()
+                                .accessibilityLabel("Content type for \(folder.name)")
+                                .fixedSize()
+                                Button { pendingRemoval = folder } label: {
+                                    Image(systemName: "minus.circle")
+                                }
+                                .accessibilityLabel("Remove \(folder.name)")
+                                .help("Remove \(folder.name)")
+                            }
+                        }
+                        Divider()
+                        HStack {
+                            Button("Add Folder…") { chooseFolders() }
+                            Text("or drop folders here").foregroundStyle(.secondary)
+                            Spacer()
+                            if busy { ProgressView().controlSize(.small) }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(4)
+                .background(dropTarget ? Color.accentColor.opacity(0.13) : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .dropDestination(for: URL.self) { items, _ in
+                    let files = items.filter(\.isFileURL)
+                    guard !files.isEmpty, !busy else { return false }
+                    add(files)
+                    return true
+                } isTargeted: { dropTarget = $0 }
+
+                let paths = Set(folders.map(\.path))
+                let remaining = suggestions.filter { !paths.contains($0.path) }
+                if !remaining.isEmpty {
+                    GroupBox("Suggested Places") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(remaining, id: \.path) { url in
+                                HStack {
+                                    Label(url.lastPathComponent, systemImage: "folder")
+                                    Spacer()
+                                    Button("Add") { add([url]) }
+                                        .accessibilityLabel("Add \(url.lastPathComponent)")
+                                }
+                            }
+                            Text("Vidp counts videos after you choose a folder.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 4)
+                }
+            }
+            .padding(22)
+        }
+        .task {
+            suggestions = Self.suggestedPlaces()
+            await refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            guard let window = note.object as? NSWindow,
+                  window.contentViewController is NSHostingController<LibrarySettingsView>, !busy else { return }
+            suggestions = Self.suggestedPlaces()
+            Task { await refresh() }
+        }
+        .alert("Library Folders", isPresented: $showsError) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(errorMessage) }
+        .confirmationDialog("Remove folder from Library?", isPresented: Binding(
+            get: { pendingRemoval != nil },
+            set: { if !$0 { pendingRemoval = nil } }
+        ), titleVisibility: .visible, presenting: pendingRemoval) { folder in
+            Button("Remove \(folder.name)", role: .destructive) {
+                update { try await store.remove(folder.id) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("The files and your playback history stay on your Mac.")
+        }
+    }
+
+    private func detail(for folder: LibraryFolderStore.Folder) -> String {
+        guard folder.isAvailable else { return "Unavailable · " + folder.path }
+        if let count = counts[folder.path] {
+            return "\(count) \(count == 1 ? "video" : "videos") · " + folder.path
+        }
+        if counting.contains(folder.path) { return "Counting videos… · " + folder.path }
+        return folder.path
+    }
+
+    @MainActor private func chooseFolders() {
+        guard let window = NSApp.keyWindow else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Add"
+        panel.beginSheetModal(for: window) { response in
+            if response == .OK { add(panel.urls) }
+        }
+    }
+
+    @MainActor private func add(_ urls: [URL]) {
+        update {
+            var errors: [String] = []
+            for url in urls {
+                do { try await store.add(url) }
+                catch { errors.append(url.lastPathComponent + ": " + error.localizedDescription) }
+            }
+            if !errors.isEmpty {
+                errorMessage = errors.joined(separator: "\n")
+                showsError = true
+            }
+        }
+    }
+
+    @MainActor private func update(_ operation: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do { try await operation() }
+            catch { report(error) }
+            await refresh()
+        }
+    }
+
+    @MainActor private func refresh() async {
+        do {
+            folders = try await store.folders()
+            let visiblePaths = Set(folders.map(\.path))
+            counts = counts.filter { visiblePaths.contains($0.key) }
+            for folder in folders where folder.isAvailable && counts[folder.path] == nil && !counting.contains(folder.path) {
+                counting.insert(folder.path)
+                Task {
+                    let count = try? await store.videoCount(for: folder.id)
+                    counting.remove(folder.path)
+                    if folders.contains(where: { $0.id == folder.id && $0.path == folder.path }) {
+                        counts[folder.path] = count
+                    }
+                }
+            }
+        } catch { report(error) }
+    }
+
+    private func report(_ error: Error) {
+        errorMessage = error.localizedDescription
+        showsError = true
+    }
+
+    private static func suggestedPlaces() -> [URL] {
+        let manager = FileManager.default
+        let places = [.moviesDirectory, .downloadsDirectory, .desktopDirectory] as [FileManager.SearchPathDirectory]
+        let home = places.compactMap { manager.urls(for: $0, in: .userDomainMask).first }
+        let drives = manager.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeIsInternalKey],
+                                                options: [.skipHiddenVolumes]) ?? []
+        return home + drives.filter { (try? $0.resourceValues(forKeys: [.volumeIsInternalKey]))?.volumeIsInternal == false }
+    }
+}

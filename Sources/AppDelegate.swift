@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var playerContainer: NSVisualEffectView!
     private var homepageView: HomepageView!
     private var hudOverlay: HUDOverlayView!
+    private lazy var librarySettingsWindow = LibrarySettingsWindow()
     private var isSettingsOpen: Bool { hudOverlay?.isSettingsPopoverOpen == true }
     private var playbackShortcutMonitor: Any?
     private var fullscreenClickMonitor: Any?
@@ -257,6 +258,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let settingsItem = appMenu.addItem(withTitle: "Settings\u{2026}", action: #selector(showSettings), keyEquivalent: ",")
         settingsItem.target = self
         settingsItem.image = menuIcon("gear")
+        let librarySettings = appMenu.addItem(withTitle: "Library Settings…", action: #selector(showLibrarySettings), keyEquivalent: "")
+        librarySettings.target = self
+        librarySettings.image = menuIcon("film.stack")
         let removeItem = appMenu.addItem(withTitle: "Remove Vidp\u{2026}", action: #selector(uninstallApp), keyEquivalent: "")
         removeItem.target = self
         removeItem.image = menuIcon("trash")
@@ -434,7 +438,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     @objc private func showSettings() {
-        hudOverlay.toggleSettingsPopover()
+        if hudOverlay?.isFileLoaded == true, NSApp.keyWindow === window {
+            hudOverlay.toggleSettingsPopover()
+        } else {
+            showLibrarySettings()
+        }
+    }
+
+    @objc private func showLibrarySettings() {
+        librarySettingsWindow.show()
     }
 
     private func installPlaybackShortcutMonitor() {
@@ -760,8 +772,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         default:
             break
         }
-        if menuItem.action == #selector(showSettings) {
-            return window != nil && (hudOverlay?.isFileLoaded ?? false) && NSApp.modalWindow == nil
+        if menuItem.action == #selector(showSettings) || menuItem.action == #selector(showLibrarySettings) {
+            return window != nil && window.attachedSheet == nil && NSApp.modalWindow == nil
         }
         if menuItem.action == #selector(toggleMute) {
             menuItem.title = (playerView?.boolProperty("mute") ?? false) ? "Unmute" : "Mute"

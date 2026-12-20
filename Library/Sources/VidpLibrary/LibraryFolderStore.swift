@@ -1,0 +1,250 @@
+// SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+import GRDB
+
+public actor LibraryFolderStore {
+    public enum Hint: String, CaseIterable, Sendable {
+        case mixed, movies, tv, other
+
+        public var title: String {
+            switch self {
+            case .mixed: "Mixed"
+            case .movies: "Movies"
+            case .tv: "TV Shows"
+            case .other: "Other Videos"
+            }
+        }
+    }
+
+    public struct Folder: Identifiable, Sendable {
+        public let id: Int64
+        public let name: String
+        public let path: String
+        public let hint: Hint
+        public let isAvailable: Bool
+    }
+
+    public enum FolderError: LocalizedError {
+        case notFolder
+
+        public var errorDescription: String? { "Choose a folder Vidp can read." }
+    }
+
+    private let databaseURL: URL?
+    private var database: LibraryDatabase?
+
+    public init(databaseURL: URL? = nil) {
+        self.databaseURL = databaseURL
+    }
+
+    private func pool() throws -> DatabasePool {
+        if let database { return database.pool }
+        let url = try databaseURL ?? LibraryDatabase.defaultURL()
+        try LibraryDatabase.requireNoPendingRecovery(at: url)
+        let opened = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator)
+        database = opened
+        return opened.pool
+    }
+
+    private struct Grant: Sendable {
+        let data: Data
+        let scoped: Bool
+
+        init(data: Data, scoped: Bool) {
+            self.data = data
+            self.scoped = scoped
+        }
+
+        init(url: URL) throws {
+            if let data = try? url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+                                                includingResourceValuesForKeys: nil, relativeTo: nil) {
+                self.init(data: data, scoped: true)
+            } else {
+                self.init(data: try url.bookmarkData(options: [], includingResourceValuesForKeys: nil,
+                                                     relativeTo: nil), scoped: false)
+            }
+        }
+
+        func resolve() throws -> (URL, Bool) {
+            var stale = false
+            var options: URL.BookmarkResolutionOptions = [.withoutUI, .withoutMounting]
+            if scoped { options.insert(.withSecurityScope) }
+            let url = try URL(resolvingBookmarkData: data, options: options, relativeTo: nil,
+                              bookmarkDataIsStale: &stale)
+            return (url, stale)
+        }
+    }
+
+    public func folders() throws -> [Folder] {
+        let pool = try pool()
+        let stored = try pool.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT id, display_name, last_known_path, content_hint, bookmark, is_security_scoped
+                FROM library_folder WHERE enabled = 1 ORDER BY added_at, id
+                """)
+        }
+        return try stored.map { row in
+            let id: Int64 = row["id"]
+            let path: String = row["last_known_path"]
+            let name: String = row["display_name"]
+            let hint = Hint(rawValue: row["content_hint"]) ?? .mixed
+            let grant = Grant(data: row["bookmark"], scoped: row["is_security_scoped"])
+            guard let (url, stale) = try? grant.resolve() else {
+                return Folder(id: id, name: name, path: path, hint: hint, isAvailable: false)
+            }
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .volumeUUIDStringKey])
+            guard values?.isDirectory == true else {
+                return Folder(id: id, name: name, path: path, hint: hint, isAvailable: false)
+            }
+
+            let current = url.standardizedFileURL.path
+            let currentName = url.lastPathComponent.isEmpty ? name : url.lastPathComponent
+            if stale || current != path {
+                let candidate = stale ? try? Grant(url: url) : nil
+                let renewal = candidate.flatMap { grant.scoped && !$0.scoped ? nil : $0 }
+                try pool.write { db in
+                    try db.execute(sql: """
+                        UPDATE library_folder SET last_known_path = ?, display_name = ?, volume_uuid = ?,
+                            bookmark = ?, is_security_scoped = ? WHERE id = ?
+                        """, arguments: [current, currentName, values?.volumeUUIDString,
+                                          renewal?.data ?? grant.data, renewal?.scoped ?? grant.scoped, id])
+                }
+            }
+            return Folder(id: id, name: currentName, path: current, hint: hint, isAvailable: true)
+        }
+    }
+
+    public func add(_ selection: URL) throws {
+        guard selection.isFileURL else { throw FolderError.notFolder }
+        let accessing = selection.startAccessingSecurityScopedResource()
+        defer { if accessing { selection.stopAccessingSecurityScopedResource() } }
+        let url = selection.standardizedFileURL.resolvingSymlinksInPath()
+        let values = try url.resourceValues(forKeys: [.isDirectoryKey, .volumeUUIDStringKey])
+        guard values.isDirectory == true, FileManager.default.isReadableFile(atPath: url.path) else {
+            throw FolderError.notFolder
+        }
+        // Resolve previous grants first so re-adding a renamed folder does not duplicate it.
+        _ = try folders()
+        let grant = try Grant(url: selection)
+        let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+        try pool().write { db in
+            if let id = try Int64.fetchOne(db, sql: "SELECT id FROM library_folder WHERE last_known_path = ?",
+                                          arguments: [url.path]) {
+                try db.execute(sql: """
+                    UPDATE library_folder SET bookmark = ?, is_security_scoped = ?, display_name = ?,
+                        volume_uuid = ?, enabled = 1 WHERE id = ?
+                    """, arguments: [grant.data, grant.scoped, name, values.volumeUUIDString, id])
+            } else {
+                try db.execute(sql: """
+                    INSERT INTO library_folder (bookmark, is_security_scoped, last_known_path, display_name,
+                        volume_uuid, added_at) VALUES (?, ?, ?, ?, ?, ?)
+                    """, arguments: [grant.data, grant.scoped, url.path, name, values.volumeUUIDString,
+                                    Date().timeIntervalSince1970])
+            }
+        }
+    }
+
+    public func videoCount(for id: Int64) async throws -> Int {
+        let grant = try await pool().read { db -> Grant? in
+            guard let row = try Row.fetchOne(db, sql: "SELECT bookmark, is_security_scoped FROM library_folder WHERE id = ?",
+                                             arguments: [id]) else { return nil }
+            return Grant(data: row["bookmark"], scoped: row["is_security_scoped"])
+        }
+        guard let grant else { return 0 }
+        let (url, _) = try grant.resolve()
+        return try await Task.detached(priority: .utility) { try Self.countVideos(at: url) }.value
+    }
+
+    private static func countVideos(at url: URL) throws -> Int {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        let extensions: Set<String> = ["mp4", "m4v", "mov", "mkv", "webm", "avi"]
+        guard let entries = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys),
+                                                           options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
+            throw FolderError.notFolder
+        }
+        var count = 0
+        for case let file as URL in entries {
+            guard extensions.contains(file.pathExtension.lowercased()),
+                  let info = try? file.resourceValues(forKeys: keys),
+                  info.isRegularFile == true, info.isSymbolicLink != true else { continue }
+            count += 1
+        }
+        return count
+    }
+
+    public func setHint(_ hint: Hint, for id: Int64) throws {
+        try pool().write { db in
+            try db.execute(sql: "UPDATE library_folder SET content_hint = ? WHERE id = ?",
+                           arguments: [hint.rawValue, id])
+        }
+    }
+
+    public func remove(_ id: Int64) throws {
+        _ = try folders() // Persist any rename before converting relative history paths.
+        try pool().write { db in
+            guard let root = try String.fetchOne(db, sql: "SELECT last_known_path FROM library_folder WHERE id = ?",
+                                                arguments: [id]) else { return }
+            let files = try Row.fetchAll(db, sql: """
+                SELECT m.id, m.rel_path, p.media_file_id AS history_id
+                FROM media_file m LEFT JOIN playback_state p ON p.media_file_id = m.id WHERE m.folder_id = ?
+                """, arguments: [id])
+            let shows = try Int64.fetchAll(db, sql: """
+                SELECT DISTINCT i.show_id FROM item i JOIN media_file m ON m.item_id = i.id
+                WHERE m.folder_id = ? AND i.show_id IS NOT NULL
+                """, arguments: [id])
+            let affected = try Int64.fetchAll(db, sql: """
+                SELECT DISTINCT item_id FROM media_file WHERE folder_id = ? AND item_id IS NOT NULL
+                """, arguments: [id])
+            for file in files {
+                let fileID: Int64 = file["id"]
+                let historyID: Int64? = file["history_id"]
+                guard historyID != nil else {
+                    try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
+                    continue
+                }
+                let relative: String = file["rel_path"]
+                let absolute = URL(fileURLWithPath: root, isDirectory: true)
+                    .appendingPathComponent(relative).standardizedFileURL.path
+                if let standalone = try Int64.fetchOne(db, sql: """
+                    SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? ORDER BY id LIMIT 1
+                    """, arguments: [absolute]) {
+                    try db.execute(sql: """
+                        INSERT INTO playback_state (media_file_id, position, duration, watched, play_count,
+                            last_played_at, aid, sid, speed, updated_at)
+                        SELECT ?, position, duration, watched, play_count, last_played_at, aid, sid, speed, updated_at
+                            FROM playback_state WHERE media_file_id = ?
+                        ON CONFLICT(media_file_id) DO UPDATE SET position = excluded.position,
+                            duration = excluded.duration, watched = excluded.watched,
+                            play_count = excluded.play_count, last_played_at = excluded.last_played_at,
+                            aid = excluded.aid, sid = excluded.sid, speed = excluded.speed, updated_at = excluded.updated_at
+                        WHERE excluded.updated_at > playback_state.updated_at
+                        """, arguments: [standalone, fileID])
+                    try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
+                } else {
+                    try db.execute(sql: """
+                        UPDATE media_file SET folder_id = NULL, item_id = NULL, rel_path = ?, state = 'present',
+                            missing_since = NULL WHERE id = ?
+                        """, arguments: [absolute, fileID])
+                }
+            }
+            for item in affected {
+                try db.execute(sql: "DELETE FROM item WHERE id = ? AND NOT EXISTS (SELECT 1 FROM media_file WHERE item_id = ?)",
+                               arguments: [item, item])
+            }
+            try db.execute(sql: "DELETE FROM library_folder WHERE id = ?", arguments: [id])
+            if !affected.isEmpty {
+                for show in shows {
+                    try db.execute(sql: "DELETE FROM show WHERE id = ? AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = ?)",
+                                   arguments: [show, show])
+                }
+                try LibrarySchema.rebuildSearchIndex(in: db)
+            }
+        }
+    }
+}
