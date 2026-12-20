@@ -310,17 +310,7 @@ public actor LibraryFolderStore {
                 if let standalone = try Int64.fetchOne(db, sql: """
                     SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? ORDER BY id LIMIT 1
                     """, arguments: [absolute]) {
-                    try db.execute(sql: """
-                        INSERT INTO playback_state (media_file_id, position, duration, watched, play_count,
-                            last_played_at, aid, sid, speed, updated_at)
-                        SELECT ?, position, duration, watched, play_count, last_played_at, aid, sid, speed, updated_at
-                            FROM playback_state WHERE media_file_id = ?
-                        ON CONFLICT(media_file_id) DO UPDATE SET position = excluded.position,
-                            duration = excluded.duration, watched = excluded.watched,
-                            play_count = excluded.play_count, last_played_at = excluded.last_played_at,
-                            aid = excluded.aid, sid = excluded.sid, speed = excluded.speed, updated_at = excluded.updated_at
-                        WHERE excluded.updated_at > playback_state.updated_at
-                        """, arguments: [standalone, fileID])
+                    try LibraryPlaybackStore.mergePlayback(from: fileID, into: standalone, in: db)
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                 } else {
                     try db.execute(sql: """

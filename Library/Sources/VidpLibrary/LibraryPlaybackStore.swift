@@ -33,9 +33,12 @@ struct LibraryPlaybackStore {
             for entry in snapshot().entries {
                 let id = try Self.ensureMediaFile(path: entry.path, timestamp: timestamp, in: db)
                 try db.execute(sql: """
-                    INSERT INTO playback_state (media_file_id, position, aid, sid, updated_at)
-                    VALUES (?, ?, ?, ?, ?) ON CONFLICT(media_file_id) DO NOTHING
-                    """, arguments: [id, entry.position ?? 0, entry.audioTrackID, entry.subtitleTrackID, timestamp])
+                    INSERT INTO playback_state (media_file_id, position, aid, sid, updated_at,
+                        position_updated_at, aid_updated_at, sid_updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_file_id) DO NOTHING
+                    """, arguments: [id, entry.position ?? 0, entry.audioTrackID, entry.subtitleTrackID, timestamp,
+                        entry.position.map { _ in timestamp }, entry.audioTrackID.map { _ in timestamp },
+                        entry.subtitleTrackID.map { _ in timestamp }])
                 cleanup.append(contentsOf: entry.sourceKeys)
             }
             let receipt = try JSONEncoder().encode(cleanup)
@@ -77,11 +80,12 @@ struct LibraryPlaybackStore {
         try pool.write { db in
             let mediaID = try Self.ensureMediaFile(path: path, timestamp: timestamp, in: db)
             try db.execute(sql: """
-                INSERT INTO playback_state (media_file_id, position, \(column), updated_at)
-                VALUES (?, 0, ?, ?)
+                INSERT INTO playback_state (media_file_id, position, \(column), updated_at, \(column)_updated_at)
+                VALUES (?, 0, ?, ?, ?)
                 ON CONFLICT(media_file_id) DO UPDATE SET
-                    \(column) = excluded.\(column), updated_at = excluded.updated_at
-                """, arguments: [mediaID, id, timestamp])
+                    \(column) = excluded.\(column),
+                    \(column)_updated_at = excluded.\(column)_updated_at, updated_at = excluded.updated_at
+                """, arguments: [mediaID, id, timestamp, timestamp])
         }
     }
 
@@ -93,13 +97,47 @@ struct LibraryPlaybackStore {
         try pool.write { db in
             let id = try Self.ensureMediaFile(path: path, timestamp: timestamp, in: db)
             try db.execute(sql: """
-                INSERT INTO playback_state (media_file_id, position, duration, watched, last_played_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO playback_state (media_file_id, position, duration, watched, last_played_at,
+                    updated_at, position_updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(media_file_id) DO UPDATE SET
                     position = excluded.position, duration = excluded.duration, watched = excluded.watched,
-                    last_played_at = excluded.last_played_at, updated_at = excluded.updated_at
-                """, arguments: [id, position, duration, watched, timestamp, timestamp])
+                    last_played_at = excluded.last_played_at, updated_at = excluded.updated_at,
+                    position_updated_at = excluded.position_updated_at
+                """, arguments: [id, position, duration, watched, timestamp, timestamp, timestamp])
         }
+    }
+
+
+    /// Merge only fields that were actually written, each by its own timestamp.
+    /// An audio selection never stands in for a position or subtitle update.
+    static func mergePlayback(from source: Int64, into target: Int64, in db: Database) throws {
+        guard source != target else { return }
+        let groups = [
+            ("position_updated_at", ["position", "duration", "watched", "play_count", "last_played_at"]),
+            ("aid_updated_at", ["aid"]),
+            ("sid_updated_at", ["sid"])
+        ]
+        let updates = groups.flatMap { clock, fields in
+            let newer = "excluded.\(clock) IS NOT NULL AND (playback_state.\(clock) IS NULL OR excluded.\(clock) > playback_state.\(clock))"
+            return (fields + [clock]).map { field in
+                "\(field) = CASE WHEN \(newer) THEN excluded.\(field) ELSE playback_state.\(field) END"
+            }
+        }
+        try db.execute(sql: """
+            INSERT INTO playback_state (media_file_id, position, duration, watched, play_count,
+                last_played_at, aid, sid, speed, updated_at, position_updated_at, aid_updated_at, sid_updated_at)
+            SELECT ?, position, duration, watched, play_count, last_played_at, aid, sid, speed, updated_at,
+                coalesce(position_updated_at, last_played_at,
+                    CASE WHEN position != 0 OR duration IS NOT NULL OR watched != 0 OR play_count != 0 THEN updated_at END),
+                coalesce(aid_updated_at, CASE WHEN aid IS NOT NULL THEN updated_at END),
+                coalesce(sid_updated_at, CASE WHEN sid IS NOT NULL THEN updated_at END)
+            FROM playback_state WHERE media_file_id = ?
+            ON CONFLICT(media_file_id) DO UPDATE SET
+                \(updates.joined(separator: ", ")),
+                speed = coalesce(playback_state.speed, excluded.speed),
+                updated_at = max(playback_state.updated_at, excluded.updated_at)
+            """, arguments: [target, source])
     }
 
     private static func mediaFileID(path: String, in db: Database) throws -> Int64? {

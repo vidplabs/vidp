@@ -118,6 +118,18 @@ enum LibrarySchema {
                     CHECK(scan_provisional IN (0,1))
                 """)
         }
+        migrator.registerMigration("library-v3-playback-field-clocks") { db in
+            try db.execute(sql: """
+                ALTER TABLE playback_state ADD COLUMN position_updated_at REAL;
+                ALTER TABLE playback_state ADD COLUMN aid_updated_at REAL;
+                ALTER TABLE playback_state ADD COLUMN sid_updated_at REAL;
+                UPDATE playback_state SET
+                    position_updated_at = coalesce(last_played_at,
+                        CASE WHEN position != 0 OR duration IS NOT NULL OR watched != 0 OR play_count != 0 THEN updated_at END),
+                    aid_updated_at = CASE WHEN aid IS NOT NULL THEN updated_at END,
+                    sid_updated_at = CASE WHEN sid IS NOT NULL THEN updated_at END;
+                """)
+        }
         return migrator
     }
 

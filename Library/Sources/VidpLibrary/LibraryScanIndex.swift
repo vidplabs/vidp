@@ -177,15 +177,22 @@ enum LibraryScanIndex {
             try Task.checkCancellation()
             let file = entry.file
             var matchID = assigned[entry.path]
-            if matchID == nil && exact[entry.path] == nil {
+            let isVerifiedMove = matchID != nil && matchID != exact[entry.path]?.id
+            if isVerifiedMove || (matchID == nil && exact[entry.path] == nil) {
                 let absolute = entry.root.url.appendingPathComponent(file.path).standardizedFileURL.path
-                matchID = try Int64.fetchOne(db, sql: """
+                if let standalone = try Int64.fetchOne(db, sql: """
                     SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? ORDER BY id LIMIT 1
-                    """, arguments: [absolute])
+                    """, arguments: [absolute]) {
+                    if let verified = matchID {
+                        try absorbPlayback(from: standalone, into: verified, in: db)
+                        try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [standalone])
+                    } else {
+                        matchID = standalone
+                    }
+                }
             }
 
             if let id = matchID {
-                let isVerifiedMove = assigned[entry.path] == id && id != exact[entry.path]?.id
                 let provisional = !fullyObserved && !isVerifiedMove
                     && (exact[entry.path]?.provisional ?? (assigned[entry.path] == nil))
                 try db.execute(sql: """
@@ -250,15 +257,6 @@ enum LibraryScanIndex {
             UPDATE media_file SET item_id = coalesce(item_id, (SELECT item_id FROM media_file WHERE id = ?))
             WHERE id = ?
             """, arguments: [provisional, original])
-        try db.execute(sql: """
-            INSERT INTO playback_state (media_file_id, position, duration, watched, play_count,
-                                        last_played_at, aid, sid, speed, updated_at)
-            SELECT ?, position, duration, watched, play_count, last_played_at, aid, sid, speed, updated_at
-            FROM playback_state WHERE media_file_id = ?
-            ON CONFLICT(media_file_id) DO UPDATE SET position = excluded.position, duration = excluded.duration,
-                watched = excluded.watched, play_count = excluded.play_count, last_played_at = excluded.last_played_at,
-                aid = excluded.aid, sid = excluded.sid, speed = excluded.speed, updated_at = excluded.updated_at
-            WHERE excluded.updated_at > playback_state.updated_at
-            """, arguments: [original, provisional])
+        try LibraryPlaybackStore.mergePlayback(from: provisional, into: original, in: db)
     }
 }
