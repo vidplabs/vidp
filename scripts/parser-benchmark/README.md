@@ -127,6 +127,19 @@ episode titles, promos, or no original episode video were excluded.
 Parenthesized Doctor Who episode numbers use a declared show/season folder
 context; the archive paths of other records are unmodified.
 
+### Trailer and home-movie metadata batch
+
+The file-name-sorted Commons samples used every fifth video in **Film
+trailer videos**, every third in **Film trailers in the public domain**,
+every second in **Animated film trailer videos**, and all videos in
+**Home movies**, after MIME filtering the initial 100 catalog results per
+category. Verify clip kind and title against the source description; prefer
+one trailer per work, and omit original/cropped duplicates, title or
+date conflicts, clips not confirmed as trailers, and names without a
+clear enough label. `Trailers` and `Home Videos` are declared local
+contexts, not part of the source filename. An event date in a home
+recording belongs to its label rather than the film release-year field.
+
 ## Known differences between upstream labels and Vidp policy
 
 Do not remove these rows from the broad benchmark or count them as passes:
