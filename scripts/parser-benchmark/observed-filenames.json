@@ -50,5 +50,311 @@
     "source": "Wikimedia Commons",
     "source_url": "https://commons.wikimedia.org/wiki/File:Home_Movie_98646_Denver.webm",
     "kind": "recording"
+  },
+  {
+    "path": "1. Tiger Cage [1988 DUBBED].mp4",
+    "title": "Tiger Cage",
+    "year": 1988,
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/0.-tiger-cage-1988-trailer-english",
+    "label_source_url": "https://www.miramax.com/movie/tiger-cage/",
+    "kind": "movie"
+  },
+  {
+    "path": "03-That Gang of Mine.mpg",
+    "title": "That Gang of Mine",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/03ThatGangOfMine",
+    "label_source_url": "https://catalog.afi.com/Film/4634-THAT-GANG-OF-MINE",
+    "kind": "movie"
+  },
+  {
+    "path": "07-Spooks Run Wild.mpg",
+    "title": "Spooks Run Wild",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/07SpooksRunWild",
+    "label_source_url": "https://catalog.afi.com/Film/26938-SPOOKS-RUN-WILD",
+    "kind": "movie"
+  },
+  {
+    "path": "12 to the Moon.mp4",
+    "title": "12 to the Moon",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/12-to-the-moon",
+    "label_source_url": "https://catalog.afi.com/Film/53331-12-TO-THE-MOON",
+    "kind": "movie"
+  },
+  {
+    "path": "01-Rumpole of the Bailey - S01E01 - Rumpole and the Younger Generation  1.mp4",
+    "title": "Rumpole of the Bailey",
+    "season": 1,
+    "episodes": [
+      1
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/01-rumpole-of-the-bailey-s-01-e-01-rumpole-and-the-younger-generation-1",
+    "label_source_url": "https://www.itv.com/watch/rumpole-of-the-bailey/10a3664/10a3664a0001",
+    "kind": "episode"
+  },
+  {
+    "path": "02-Rumpole of the Bailey - S01E02 - Rumpole and the  Alternative Society 1.mp4",
+    "title": "Rumpole of the Bailey",
+    "season": 1,
+    "episodes": [
+      2
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/01-rumpole-of-the-bailey-s-01-e-01-rumpole-and-the-younger-generation-1",
+    "label_source_url": "https://www.itv.com/watch/rumpole-of-the-bailey/10a3664/10a3664a0002",
+    "kind": "episode"
+  },
+  {
+    "path": "03-Rumpole of the Bailey - S01E03 - Rumpole and the Honourable Member 1.mp4",
+    "title": "Rumpole of the Bailey",
+    "season": 1,
+    "episodes": [
+      3
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/01-rumpole-of-the-bailey-s-01-e-01-rumpole-and-the-younger-generation-1",
+    "label_source_url": "https://www.itv.com/watch/rumpole-of-the-bailey/10a3664/10a3664a0003",
+    "kind": "episode"
+  },
+  {
+    "path": "The Monkees/Season 1/01 - The Royal Flush.mp4",
+    "title": "The Monkees",
+    "season": 1,
+    "episodes": [
+      1
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/01TheRoyalFlush",
+    "label_source_url": "https://media.rhino.com/press-release/made-tv-favorite-episodes-and-biggest-hits-season-1-monkees",
+    "kind": "episode"
+  },
+  {
+    "path": "The Monkees/Season 1/03 - Monkee Versus Machine.mp4",
+    "title": "The Monkees",
+    "season": 1,
+    "episodes": [
+      3
+    ],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/01TheRoyalFlush",
+    "label_source_url": "https://media.rhino.com/press-release/made-tv-favorite-episodes-and-biggest-hits-season-1-monkees",
+    "kind": "episode"
+  },
+  {
+    "path": "Home Videos/000402.m4v",
+    "title": "000402",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/000402_202005",
+    "catalog_title": "Home movie: 000401: San Francisco, Brisbane, wartime family, car wrecks",
+    "label_policy": "preserve opaque file label",
+    "kind": "recording"
+  },
+  {
+    "path": "Home Videos/000409_BW.m4v",
+    "title": "000409_BW",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/000409-bw",
+    "catalog_title": "Home movie: 000409_B&W: 1965 Villareal patio restaurant",
+    "label_policy": "preserve opaque file label",
+    "kind": "recording"
+  },
+  {
+    "path": "Home Videos/000413c.m4v",
+    "title": "000413c",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/000413c",
+    "catalog_title": "Home movie: 000413c: 1960 Villareal patio restaurant, Baja fishing",
+    "label_policy": "preserve opaque file label",
+    "kind": "recording"
+  },
+  {
+    "path": "Home Videos/000419.m4v",
+    "title": "000419",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/000419_202005",
+    "catalog_title": "Home movie: 000419: 1960s Pennsylvania farm",
+    "label_policy": "preserve opaque file label",
+    "kind": "recording"
+  },
+  {
+    "path": "Home Videos/000427.m4v",
+    "title": "000427",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/000427_202005",
+    "catalog_title": "Home movie: 000427: 1944 Fairview Poultry Farm, IL",
+    "label_policy": "preserve opaque file label",
+    "kind": "recording"
+  },
+  {
+    "path": "Home Videos/000433.m4v",
+    "title": "000433",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/000433_202005",
+    "catalog_title": "Home movie: 000433: 1959 San Francisco tourist reel",
+    "label_policy": "preserve opaque file label",
+    "kind": "recording"
+  },
+  {
+    "path": "Home Videos/000443.m4v",
+    "title": "000443",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/000443_202005",
+    "catalog_title": "Home movie: 000443: 1950s Detroit Jewish family",
+    "label_policy": "preserve opaque file label",
+    "kind": "recording"
+  },
+  {
+    "path": "Home Videos/000452_sound.m4v",
+    "title": "000452_sound",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/000452-sound",
+    "catalog_title": "Home movie: 000452_sound: 1930s Massachusetts family with two daughters",
+    "label_policy": "preserve opaque file label",
+    "kind": "recording"
+  },
+  {
+    "path": "Home Videos/000460.m4v",
+    "title": "000460",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/000460",
+    "catalog_title": "Home movie: 000460: 1930s Arizona tourism",
+    "label_policy": "preserve opaque file label",
+    "kind": "recording"
+  },
+  {
+    "path": "Home Videos/000470.2.m4v",
+    "title": "000470.2",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/000470.2",
+    "catalog_title": "Home movie: 000470_2: 1964 San Francisco",
+    "label_policy": "preserve opaque file label",
+    "kind": "recording"
+  },
+  {
+    "path": "Home Videos/000473.m4v",
+    "title": "000473",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/000473_20200521",
+    "catalog_title": "Home movie: 000473: Alaska Matanuska Valley",
+    "label_policy": "preserve opaque file label",
+    "kind": "recording"
+  },
+  {
+    "path": "Trailers/01 Alien Abduction.mp4",
+    "title": "Alien Abduction II: Incident In Lake County",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/01-alien-abduction",
+    "kind": "extra"
+  },
+  {
+    "path": "Trailers/01 Golden Ninja Warrior.avi",
+    "title": "Golden Ninja Warrior",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/01-golden-ninja-warrior",
+    "kind": "extra"
+  },
+  {
+    "path": "Trailers/01 The Big Store.mpg",
+    "title": "The Big Store",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/01-the-big-store",
+    "kind": "extra"
+  },
+  {
+    "path": "Trailers/02 CatchTheHeat.avi",
+    "title": "Catch the Heat",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/02-catch-the-heat",
+    "kind": "extra"
+  },
+  {
+    "path": "Trailers/02 Glen and Randa (1971) Trailer.AVI",
+    "title": "Glen and Randa",
+    "year": 1971,
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/02-glen-and-randa-1971-trailer",
+    "kind": "extra"
+  },
+  {
+    "path": "Trailers/02 Night Eyes 1990.mp4",
+    "title": "Night Eyes",
+    "year": 1990,
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/02-night-eyes-1990",
+    "kind": "extra"
+  },
+  {
+    "path": "Trailers/02 The Bastard (Akutaro).mp4",
+    "title": "The Bastard (Akutaro)",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/02-the-bastard-akutaro",
+    "kind": "extra"
+  },
+  {
+    "path": "Trailers/03 2nd Best Secret Agent.avi",
+    "title": "The 2nd Best Secret Agent in the Whole Wide World",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/03-2nd-best-secret-agent",
+    "kind": "extra"
+  },
+  {
+    "path": "Trailers/03 CC Company.avi",
+    "title": "C.C. & Company",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/03-cc-company",
+    "kind": "extra"
+  },
+  {
+    "path": "Trailers/03 Elliot Boy Trailer.avi",
+    "title": "I'm Going to Get You... Elliot Boy",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/03-elliot-boy-trailer",
+    "kind": "extra"
+  },
+  {
+    "path": "Trailers/03 Knight Errant.avi",
+    "title": "Knight Errant",
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/03-knight-errant",
+    "kind": "extra"
+  },
+  {
+    "path": "Trailers/03 One Magic Christmas (1985) TV Spot.mp4",
+    "title": "One Magic Christmas",
+    "year": 1985,
+    "episodes": [],
+    "source": "Internet Archive",
+    "source_url": "https://archive.org/metadata/03-one-magic-christmas-1985-tv-spot",
+    "kind": "extra"
   }
 ]

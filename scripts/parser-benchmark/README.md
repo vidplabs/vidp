@@ -43,8 +43,8 @@ the source metadata and the media rights notices.
 ## Real-filename corpus and separate CI gate
 
 `scripts/benchmark-observed-parser.sh` runs the checked-in, source-linked
-manifest offline. The six archive cases above are its **seed**, not a
-representative score. For these labeled records, missing fields are
+manifest offline. The six archive cases above are the original seed; the
+first metadata batch is also preliminary, not a representative score. For these labeled records, missing fields are
 assertions that the parser should not invent a value. In particular, an
 absolute episode without an identified season must not become season 1.
 
@@ -72,6 +72,29 @@ item, collect private files, or download any video.
 minimums are met and at least 95% of cases pass. Adopt it in CI when the
 independently collected manifest reaches those coverage minimums. Keep the
 original 466-case stress benchmark unchanged and report it separately.
+
+### First archive metadata batch
+
+The first batch sampled positions 0, 7, 14, …, 77 from the first 80
+identifier-sorted movie records in Internet Archive’s `feature_films`,
+`classic_tv`, `prelinger`, and `movie_trailers` collections. The manifest
+links to each item’s metadata and uses an explicitly listed original
+video name, not a catalog-generated filename. The public record verifies
+the archival or trailer labels; AFI, Miramax, ITV and Rhino also corroborate
+the selected film and episode identities. Short episode runs sample at
+most three episodes per series. Files without independent labels were left
+out, including obscured TV records, unrelated clips, and collections of
+different films without an unambiguous item label.
+
+`Home Videos`, `Trailers`, and the two Monkees cases’ show/season folders
+are declared test context, not part of the source filename. The archival
+identifier rows test retaining the file label and not inventing metadata;
+their catalog titles are kept separately. A catalog release date is not
+an expected parser year when the file and folder names do not contain it.
+Verified parsing misses stay in the manifest. This batch is deliberately
+not the final mix: most of its recordings and extras come from single
+collections, so expand source and format coverage before using the gate
+in CI.
 
 ## Known differences between upstream labels and Vidp policy
 
