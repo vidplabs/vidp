@@ -1437,5 +1437,510 @@
     "source": "Wikimedia Commons",
     "source_url": "https://commons.wikimedia.org/wiki/File:Royal_Tour_of_Canada_in_1939,_Toronto_-_Home_Movie_(1939).webm",
     "kind": "recording"
+  },
+  {
+    "path": "Amar Jyoti.webm",
+    "title": "Amar Jyoti",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Amar_Jyoti.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Hindi"
+  },
+  {
+    "path": "Devdas 1936.webm",
+    "title": "Devdas",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Devdas_1936.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Hindi",
+    "year": 1936
+  },
+  {
+    "path": "Janmabhoomi, 1936.webm",
+    "title": "Janmabhoomi",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Janmabhoomi,_1936.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Hindi",
+    "year": 1936
+  },
+  {
+    "path": "Jeevan Naiya (1936) by Franz Osten.webm",
+    "title": "Jeevan Naiya",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Jeevan_Naiya_(1936)_by_Franz_Osten.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Hindi",
+    "year": 1936
+  },
+  {
+    "path": "Miss Frontier Mail (1936).webm",
+    "title": "Miss Frontier Mail",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Miss_Frontier_Mail_(1936).webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Hindi",
+    "year": 1936
+  },
+  {
+    "path": "Rajput Ramani, 1936.webm",
+    "title": "Rajput Ramani",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Rajput_Ramani,_1936.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Hindi",
+    "year": 1936
+  },
+  {
+    "path": "Duniya Na Mane, 1937.webm",
+    "title": "Duniya Na Mane",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Duniya_Na_Mane,_1937.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Hindi",
+    "year": 1937
+  },
+  {
+    "path": "Izzat (1937) - Full Movie.webm",
+    "title": "Izzat",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Izzat_(1937)_-_Full_Movie.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Hindi",
+    "year": 1937
+  },
+  {
+    "path": "Kisan Kanya (1937) by Moti B. Gidwani.webm",
+    "title": "Kisan Kanya",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Kisan_Kanya_(1937)_by_Moti_B._Gidwani.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Hindi",
+    "year": 1937
+  },
+  {
+    "path": "Prem Kahani (1937) by Franz Osten.webm",
+    "title": "Prem Kahani",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Prem_Kahani_(1937)_by_Franz_Osten.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Hindi",
+    "year": 1937
+  },
+  {
+    "path": "Toofani Tarzan.webm",
+    "title": "Toofani Tarzan",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Toofani_Tarzan.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Hindi"
+  },
+  {
+    "path": "Bhabhi - 1938.webm",
+    "title": "Bhabhi",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Bhabhi_-_1938.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Hindi",
+    "year": 1938
+  },
+  {
+    "path": "Nirmala (1938) by Franz Osten.webm",
+    "title": "Nirmala",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Nirmala_(1938)_by_Franz_Osten.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Hindi",
+    "year": 1938
+  },
+  {
+    "path": "Dushman (Hindi movie, 1939).webm",
+    "title": "Dushman",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Dushman_(Hindi_movie,_1939).webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Hindi",
+    "year": 1939
+  },
+  {
+    "path": "Azad, 1940.webm",
+    "title": "Azad",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Azad,_1940.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Hindi",
+    "year": 1940
+  },
+  {
+    "path": "Diamond Queen, 1940.webm",
+    "title": "Diamond Queen",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Diamond_Queen,_1940.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Hindi",
+    "year": 1940
+  },
+  {
+    "path": "学生ロマンス 若き日 (1929).webm",
+    "title": "学生ロマンス 若き日",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:%E5%AD%A6%E7%94%9F%E3%83%AD%E3%83%9E%E3%83%B3%E3%82%B9_%E8%8B%A5%E3%81%8D%E6%97%A5_(1929).webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Japanese",
+    "year": 1929
+  },
+  {
+    "path": "The Bride Talks in Her Sleep (1933) by Heinosuke Gosho.webm",
+    "title": "The Bride Talks in Her Sleep",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:The_Bride_Talks_in_Her_Sleep_(1933)_by_Heinosuke_Gosho.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Japanese",
+    "year": 1933
+  },
+  {
+    "path": "The Dancing Girl of Izu (1933) by Gosho Heinosuke.webm",
+    "title": "The Dancing Girl of Izu",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:The_Dancing_Girl_of_Izu_(1933)_by_Gosho_Heinosuke.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Japanese",
+    "year": 1933
+  },
+  {
+    "path": "1934 Чапаев.webm",
+    "title": "Чапаев",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:1934_%D0%A7%D0%B0%D0%BF%D0%B0%D0%B5%D0%B2.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Russian",
+    "year": 1934
+  },
+  {
+    "path": "Serdtse Turtsii (1934).webm",
+    "title": "Serdtse Turtsii",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Serdtse_Turtsii_(1934).webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Russian",
+    "year": 1934
+  },
+  {
+    "path": "Веселые ребята - Jolly Fellows.webm",
+    "title": "Веселые ребята - Jolly Fellows",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:%D0%92%D0%B5%D1%81%D0%B5%D0%BB%D1%8B%D0%B5_%D1%80%D0%B5%D0%B1%D1%8F%D1%82%D0%B0_-_Jolly_Fellows.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Russian"
+  },
+  {
+    "path": "1936 Том Сойер.webm",
+    "title": "Том Сойер",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:1936_%D0%A2%D0%BE%D0%BC_%D0%A1%D0%BE%D0%B9%D0%B5%D1%80.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Russian",
+    "year": 1936
+  },
+  {
+    "path": "1936. Цирк.webm",
+    "title": "Цирк",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:1936._%D0%A6%D0%B8%D1%80%D0%BA.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Russian",
+    "year": 1936
+  },
+  {
+    "path": "1938 Болотные солдаты.webm",
+    "title": "Болотные солдаты",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:1938_%D0%91%D0%BE%D0%BB%D0%BE%D1%82%D0%BD%D1%8B%D0%B5_%D1%81%D0%BE%D0%BB%D0%B4%D0%B0%D1%82%D1%8B.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Russian",
+    "year": 1938
+  },
+  {
+    "path": "1938 Новая Москва.webm",
+    "title": "Новая Москва",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:1938_%D0%9D%D0%BE%D0%B2%D0%B0%D1%8F_%D0%9C%D0%BE%D1%81%D0%BA%D0%B2%D0%B0.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Russian",
+    "year": 1938
+  },
+  {
+    "path": "1938. Александр Невский.webm",
+    "title": "Александр Невский",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:1938._%D0%90%D0%BB%D0%B5%D0%BA%D1%81%D0%B0%D0%BD%D0%B4%D1%80_%D0%9D%D0%B5%D0%B2%D1%81%D0%BA%D0%B8%D0%B9.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Russian",
+    "year": 1938
+  },
+  {
+    "path": "1938. Руслан и Людмила.webm",
+    "title": "Руслан и Людмила",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:1938._%D0%A0%D1%83%D1%81%D0%BB%D0%B0%D0%BD_%D0%B8_%D0%9B%D1%8E%D0%B4%D0%BC%D0%B8%D0%BB%D0%B0.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Russian",
+    "year": 1938
+  },
+  {
+    "path": "Волга-Волга. (1938).webm",
+    "title": "Волга-Волга",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:%D0%92%D0%BE%D0%BB%D0%B3%D0%B0-%D0%92%D0%BE%D0%BB%D0%B3%D0%B0._(1938).webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Russian",
+    "year": 1938
+  },
+  {
+    "path": "Если завтра война (1938).webm",
+    "title": "Если завтра война",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:%D0%95%D1%81%D0%BB%D0%B8_%D0%B7%D0%B0%D0%B2%D1%82%D1%80%D0%B0_%D0%B2%D0%BE%D0%B9%D0%BD%D0%B0_(1938).webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Russian",
+    "year": 1938
+  },
+  {
+    "path": "1940. Освобождение.webm",
+    "title": "Освобождение",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:1940._%D0%9E%D1%81%D0%B2%D0%BE%D0%B1%D0%BE%D0%B6%D0%B4%D0%B5%D0%BD%D0%B8%D0%B5.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Russian",
+    "year": 1940
+  },
+  {
+    "path": "Bible for Girls - 女儿经.webm",
+    "title": "Bible for Girls - 女儿经",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Bible_for_Girls_-_%E5%A5%B3%E5%84%BF%E7%BB%8F.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese"
+  },
+  {
+    "path": "桃李劫.webm",
+    "title": "桃李劫",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:%E6%A1%83%E6%9D%8E%E5%8A%AB.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese"
+  },
+  {
+    "path": "Queen of Sports - 体育皇后.webm",
+    "title": "Queen of Sports - 体育皇后",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Queen_of_Sports_-_%E4%BD%93%E8%82%B2%E7%9A%87%E5%90%8E.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese"
+  },
+  {
+    "path": "Song of the Fishermen.webm",
+    "title": "Song of the Fishermen",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Song_of_the_Fishermen.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese"
+  },
+  {
+    "path": "The Goddess 神女 (1934) .webm",
+    "title": "The Goddess 神女",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:The_Goddess_%E7%A5%9E%E5%A5%B3_(1934)_.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese",
+    "year": 1934
+  },
+  {
+    "path": "Children of Troubled Times.webm",
+    "title": "Children of Troubled Times",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Children_of_Troubled_Times.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese"
+  },
+  {
+    "path": "National Customs - 国风.webm",
+    "title": "National Customs - 国风",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:National_Customs_-_%E5%9B%BD%E9%A3%8E.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese"
+  },
+  {
+    "path": "New Women.webm",
+    "title": "New Women",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:New_Women.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese"
+  },
+  {
+    "path": "The Boatman's Daughter - 船家女.webm",
+    "title": "The Boatman's Daughter - 船家女",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:The_Boatman's_Daughter_-_%E8%88%B9%E5%AE%B6%E5%A5%B3.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese"
+  },
+  {
+    "path": "迷途的羔羊 1935.webm",
+    "title": "迷途的羔羊",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:%E8%BF%B7%E9%80%94%E7%9A%84%E7%BE%94%E7%BE%8A_1935.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese",
+    "year": 1935
+  },
+  {
+    "path": "Crossroads (1937).webm",
+    "title": "Crossroads",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Crossroads_(1937).webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese",
+    "year": 1937
+  },
+  {
+    "path": "Lianhua Symphony (1937).webm",
+    "title": "Lianhua Symphony",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Lianhua_Symphony_(1937).webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese",
+    "year": 1937
+  },
+  {
+    "path": "Street Angel (1937).webm",
+    "title": "Street Angel",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Street_Angel_(1937).webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese",
+    "year": 1937
+  },
+  {
+    "path": "Youth on the March - 青年進行曲.webm",
+    "title": "Youth on the March - 青年進行曲",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Youth_on_the_March_-_%E9%9D%92%E5%B9%B4%E9%80%B2%E8%A1%8C%E6%9B%B2.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese"
+  },
+  {
+    "path": "夜半歌聲 1937.webm",
+    "title": "夜半歌聲",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:%E5%A4%9C%E5%8D%8A%E6%AD%8C%E8%81%B2_1937.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese",
+    "year": 1937
+  },
+  {
+    "path": "自由天地 1937.webm",
+    "title": "自由天地",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:%E8%87%AA%E7%94%B1%E5%A4%A9%E5%9C%B0_1937.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese",
+    "year": 1937
+  },
+  {
+    "path": "Diary of the Homecoming - 还乡日记.webm",
+    "title": "Diary of the Homecoming - 还乡日记",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Diary_of_the_Homecoming_-_%E8%BF%98%E4%B9%A1%E6%97%A5%E8%AE%B0.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese"
+  },
+  {
+    "path": "The Bridge (1949) (桥) dir. Wang Bin.webm",
+    "title": "The Bridge",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:The_Bridge_(1949)_(%E6%A1%A5)_dir._Wang_Bin.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese",
+    "year": 1949
+  },
+  {
+    "path": "Three Girls - 丽人行.webm",
+    "title": "Three Girls - 丽人行",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Three_Girls_-_%E4%B8%BD%E4%BA%BA%E8%A1%8C.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese"
+  },
+  {
+    "path": "三毛流浪記 1949.webm",
+    "title": "三毛流浪記",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:%E4%B8%89%E6%AF%9B%E6%B5%81%E6%B5%AA%E8%A8%98_1949.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese",
+    "year": 1949
+  },
+  {
+    "path": "新中國的誕生.webm",
+    "title": "新中國的誕生",
+    "episodes": [],
+    "source": "Wikimedia Commons",
+    "source_url": "https://commons.wikimedia.org/wiki/File:%E6%96%B0%E4%B8%AD%E5%9C%8B%E7%9A%84%E8%AA%95%E7%94%9F.webm",
+    "kind": "movie",
+    "catalog_language_bucket": "Chinese"
   }
 ]

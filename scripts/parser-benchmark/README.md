@@ -140,6 +140,18 @@ clear enough label. `Trailers` and `Home Videos` are declared local
 contexts, not part of the source filename. An event date in a home
 recording belongs to its label rather than the film release-year field.
 
+### Wider multilingual film batch
+
+Selected the Commons full-film lists for Bengali 1941–1948, Hindi
+1935–1940, Japanese 1927/1929/1933/1935/1950/1953, Russian
+1934/1936/1938/1940/1960, and Chinese 1934/1935/1937/1947/1949 before
+testing. Complete records from the Hindi, Japanese, Russian and Chinese
+lists could be verified. The checked Soviet catalog-style, Hindi
+release-tagged and bilingual Chinese names preserve distinct naming
+conventions. Duplicate edits and dubs, clips or surviving fragments, and
+inconsistent or unverifiable release years were excluded; files remaining
+after provenance checks are retained regardless of score.
+
 ## Known differences between upstream labels and Vidp policy
 
 Do not remove these rows from the broad benchmark or count them as passes:
