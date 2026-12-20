@@ -139,6 +139,34 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(list.episodes, [44, 45, 46])
     }
 
+    func testFilmYearsAndTechnicalLabelsDoNotBecomePartOfTheTitle() {
+        let future = MediaNameParser.parse(filename: "Paris 2054, Renaissance (2005).mkv", folders: [])
+        XCTAssertEqual(future.title, "Paris 2054, Renaissance")
+        XCTAssertEqual(future.year, 2005)
+        let yearless = MediaNameParser.parse(filename: "Redline (BD 1080p FLAC) [Group].mkv", folders: [])
+        XCTAssertEqual(yearless.title, "Redline")
+        let format = MediaNameParser.parse(filename: "Pacific.Rim.3D.2013.1080p.mkv", folders: [])
+        XCTAssertEqual(format.title, "Pacific Rim")
+    }
+
+    func testExplicitMovieFolderStillBeatsReleaseNameVariations() {
+        let movie = MediaNameParser.parse(filename: "Battle.Royale.(Batoru.Rowaiaru).(2000).mkv",
+                                          folders: ["Movies", "Battle Royale (2000)"])
+        XCTAssertEqual(movie.title, "Battle Royale")
+        XCTAssertEqual(movie.year, 2000)
+    }
+
+    func testNamedDateEpisodesAndAnimeExtras() {
+        let dated = MediaNameParser.parse(filename: "Show.Name.July.30.2021.1080p.mkv", folders: [])
+        XCTAssertEqual(dated.title, "Show Name")
+        XCTAssertEqual(dated.airDate?.month, 7)
+        XCTAssertEqual(dated.airDate?.day, 30)
+        let extra = MediaNameParser.parse(filename: "[Subs] Example Anime - NCED01 [BD 1080p].mkv", folders: [])
+        XCTAssertEqual(extra.title, "Example Anime")
+        XCTAssertTrue(extra.isExtra)
+        XCTAssertTrue(extra.episodes.isEmpty)
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")
