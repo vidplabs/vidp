@@ -55,7 +55,7 @@ final class LibraryDatabaseTests: XCTestCase {
 }
 
 extension LibraryDatabaseTests {
-    func testV1MigrationFromExistingFixtureCreatesAllTablesAndIsIdempotent() throws {
+    func testMigrationFromExistingFixtureCreatesAllTablesAndIsIdempotent() throws {
         let url = try fixtureDirectory().appendingPathComponent("Library.sqlite")
         do {
             let fixture = try DatabaseQueue(path: url.path)
@@ -70,8 +70,25 @@ extension LibraryDatabaseTests {
             try opened.pool.read { db in
                 for name in names { XCTAssertTrue(try db.tableExists(name), name) }
                 XCTAssertEqual(try String.fetchOne(db, sql: "SELECT value FROM fixture"), "keep")
-                XCTAssertEqual(try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations"), ["library-v1"])
+                XCTAssertEqual(try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations"), ["library-v1", "library-v2-scan-identity", "library-v3-playback-field-clocks", "library-v4-detached-playback", "library-v5-observed-playback-paths", "library-v6-observation-revision", "library-v7-playback-bindings"])
             }
+        }
+    }
+
+    func testV2PreservesV1MediaAndPlaybackDuringMigration() throws {
+        let url = try fixtureDirectory().appendingPathComponent("Library.sqlite")
+        let v1 = try DatabaseQueue(path: url.path)
+        try LibrarySchema.migrator.migrate(v1, upTo: "library-v1")
+        try v1.write { db in
+            try db.execute(sql: """
+                INSERT INTO media_file(id, rel_path, added_at) VALUES (7, '/film.mp4', 1);
+                INSERT INTO playback_state(media_file_id, position, updated_at) VALUES (7, 42, 1);
+                """)
+        }
+        let migrated = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator)
+        try migrated.pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT scan_provisional FROM media_file WHERE id = 7"), 0)
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id = 7"), 42)
         }
     }
 

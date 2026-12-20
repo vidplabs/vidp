@@ -40,5 +40,5 @@ check(MediaNameParser.parse(filename: "Some Random Video.mkv").metaLine ?? "nil"
 if failures > 0 { print("\(failures) FAILURES"); exit(1) }
 print("ALL PASS")
 EOF
-swiftc Sources/MediaNameParser.swift "$TMP_WORK/main.swift" -o "$TMP_WORK/test_parser"
+swiftc Library/Sources/VidpLibrary/MediaNameParser.swift "$TMP_WORK/main.swift" -o "$TMP_WORK/test_parser"
 "$TMP_WORK/test_parser"

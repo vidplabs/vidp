@@ -19,6 +19,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var playerContainer: NSVisualEffectView!
     private var homepageView: HomepageView!
     private var hudOverlay: HUDOverlayView!
+    private let libraryScanner = LibraryScanActions()
+    private lazy var librarySettingsWindow = LibrarySettingsWindow(scanner: libraryScanner)
     private var isSettingsOpen: Bool { hudOverlay?.isSettingsPopoverOpen == true }
     private var playbackShortcutMonitor: Any?
     private var fullscreenClickMonitor: Any?
@@ -93,6 +95,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
         setupMainMenu()
         playbackLibrary.prepare()
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(self, selector: #selector(libraryVolumeChanged(_:)),
+                              name: NSWorkspace.didMountNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(libraryVolumeChanged(_:)),
+                              name: NSWorkspace.didUnmountNotification, object: nil)
+        libraryScanner.scan()
 
         playerView = PlayerView(frame: .zero)
 
@@ -257,6 +265,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let settingsItem = appMenu.addItem(withTitle: "Settings\u{2026}", action: #selector(showSettings), keyEquivalent: ",")
         settingsItem.target = self
         settingsItem.image = menuIcon("gear")
+        let librarySettings = appMenu.addItem(withTitle: "Library Settings…", action: #selector(showLibrarySettings), keyEquivalent: "")
+        librarySettings.target = self
+        librarySettings.image = menuIcon("film.stack")
         let removeItem = appMenu.addItem(withTitle: "Remove Vidp\u{2026}", action: #selector(uninstallApp), keyEquivalent: "")
         removeItem.target = self
         removeItem.image = menuIcon("trash")
@@ -268,6 +279,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let fileMenuItem = NSMenuItem()
         let fileMenu = NSMenu(title: "File")
         fileMenu.addItem(withTitle: "Open\u{2026}", action: #selector(openDocument), keyEquivalent: "o")
+        let rescan = fileMenu.addItem(withTitle: "Rescan Library", action: #selector(rescanLibrary), keyEquivalent: "r")
+        rescan.target = self
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Make Default Player\u{2026}", action: #selector(makeDefaultPlayer), keyEquivalent: "")
         fileMenuItem.submenu = fileMenu
@@ -434,7 +447,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     @objc private func showSettings() {
-        hudOverlay.toggleSettingsPopover()
+        if hudOverlay?.isFileLoaded == true, NSApp.keyWindow === window {
+            hudOverlay.toggleSettingsPopover()
+        } else {
+            showLibrarySettings()
+        }
+    }
+
+    @objc private func libraryVolumeChanged(_ notification: Notification) {
+        libraryScanner.scan()
+    }
+
+    @objc private func rescanLibrary() {
+        showLibrarySettings()
+        libraryScanner.scan()
+    }
+
+    @objc private func showLibrarySettings() {
+        librarySettingsWindow.show()
     }
 
     private func installPlaybackShortcutMonitor() {
@@ -760,8 +790,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         default:
             break
         }
-        if menuItem.action == #selector(showSettings) {
-            return window != nil && (hudOverlay?.isFileLoaded ?? false) && NSApp.modalWindow == nil
+        if menuItem.action == #selector(showSettings) || menuItem.action == #selector(showLibrarySettings) {
+            return window != nil && window.attachedSheet == nil && NSApp.modalWindow == nil
         }
         if menuItem.action == #selector(toggleMute) {
             menuItem.title = (playerView?.boolProperty("mute") ?? false) ? "Unmute" : "Mute"
@@ -1131,7 +1161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         // Playback proceeds immediately. Never apply a stale resume if storage
         // is slow, a newer file has opened, or the viewer already sought.
         let deadline = DispatchTime.now() + 1
-        playbackLibrary.load(paths: [path]) { [weak self] states in
+        playbackLibrary.beginPlayback(path: path) { [weak self] states in
             guard let self, self.playbackLoad == load, self.loadedQueuePath == path,
                   self.playerView.actualPlaybackPath == path else { return }
             let state = states?[path]

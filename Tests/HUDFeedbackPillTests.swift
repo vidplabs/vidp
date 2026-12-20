@@ -7,18 +7,25 @@ import XCTest
 
 final class HUDFeedbackPillTests: XCTestCase {
     @MainActor
-    func testRepeatedUpdatesReuseThePillAndRestartItsTimer() async throws {
+    func testRepeatedUpdatesReuseThePillAndRestartItsTimer() throws {
         _ = NSApplication.shared
-        let pill = HUDFeedbackPill(displayTime: 0.3)
+        var scheduled: [Timer] = []
+        let pill = HUDFeedbackPill(displayTime: 0.3, scheduleTimer: { scheduled.append($0) })
         XCTAssertTrue(pill.isHidden)
         pill.present("Volume · 41%", symbol: "speaker.wave.2")
-        try await Task.sleep(nanoseconds: 150_000_000)
+        let first = try XCTUnwrap(scheduled.first)
+        XCTAssertTrue(first.isValid)
         pill.present("Volume · 42%", symbol: "speaker.wave.2")
-        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(scheduled.count, 2)
+        let latest = try XCTUnwrap(scheduled.last)
+        XCTAssertFalse(first === latest)
+        XCTAssertFalse(first.isValid)
+        XCTAssertTrue(latest.isValid)
+        first.fire()
         XCTAssertEqual(pill.displayedText, "Volume · 42%")
         XCTAssertFalse(pill.isHidden, "The first display deadline must not dismiss the update")
         XCTAssertNil(pill.hitTest(.zero))
-        try await Task.sleep(nanoseconds: 180_000_000)
+        latest.fire()
         XCTAssertTrue(pill.isHidden)
     }
 
