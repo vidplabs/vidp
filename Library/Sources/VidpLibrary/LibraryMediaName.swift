@@ -32,7 +32,13 @@ extension MediaNameParser {
     private static let identifierPattern = libraryRegex(#"(?i)\{(?:tmdb-([1-9][0-9]*)|imdb-(tt[0-9]{7,12}))\}"#)
     private static let sequencePattern = libraryRegex(#"(?i)^(?:(.+?)[. _-]+)??s([0-9]{1,2})e([0-9]{1,3})((?:(?:[-+]e?|[.]?e)[0-9]{1,3})+)(?![0-9A-Za-z])"#)
     private static let endEpisodePattern = libraryRegex(#"(?i)(?:([-+])e?|[.]?e)([0-9]{1,3})"#)
-    private static let datePattern = libraryRegex(#"^(.+?)[. _-]+((?:19|20)[0-9]{2})[. _-](0[1-9]|1[0-2])[. _-](0[1-9]|[12][0-9]|3[01])(?:$|[. _-])"#)
+    // Dates can be adjacent to quality tags; the same validated token
+    // determines both the episode prefix and the stored air date.
+    private static let airDatePrefix = #"^(.+?)(?:[. _-]+[\[(]?|[\[(])"#
+    private static let airDateEnd = #"(?=$|[. _\-\[\]()])"#
+    private static let datePattern = libraryRegex(
+        airDatePrefix + #"((?:19|20)[0-9]{2})[. _-](0[1-9]|1[0-2])[. _-](0[1-9]|[12][0-9]|3[01])"# + airDateEnd
+    )
     private static let xEpisodeListPattern = libraryRegex(
         #"(?i)^(?:(.+?)[. _-]+)??([0-9]{1,2})x([0-9]{1,3})((?:x[0-9]{1,3})+)(?![0-9A-Za-z])"#
     )
@@ -42,11 +48,8 @@ extension MediaNameParser {
     private static let seasonPackPatternV2 = libraryRegex(
         #"(?i)^(.+?)[. _-]+(?:season|saison)[. _-]*([0-9]{1,2})(?![0-9A-Za-z]|[. _-]*[+&][. _-]*[0-9]|-[0-9])"#
     )
-    private static let rightHandDate = libraryRegex(
-        #"(?<![0-9])([0-9]{1,2})[. _-]([0-9]{1,2})[. _-]((?:19|20)[0-9]{2})(?![0-9])"#
-    )
     private static let namedDatePattern = libraryRegex(
-        #"(?i)^(.+?)[. _-]+(January|February|March|April|May|June|July|August|September|October|November|December)[. _-]+([0-9]{1,2})[, ._-]+((?:19|20)[0-9]{2})(?:$|[. _-])"#
+        "(?i)" + airDatePrefix + #"(January|February|March|April|May|June|July|August|September|October|November|December)[. _-]+([0-9]{1,2})[, ._-]+((?:19|20)[0-9]{2})"# + airDateEnd
     )
     private static let yearLedCatalogTitle = libraryRegex(
         #"^((?:19|20)[0-9]{2})\.[ \t]+([\p{L}\p{M}].*)$"#
@@ -120,7 +123,7 @@ extension MediaNameParser {
     )
     private static let bracketedEpisodePattern = libraryRegex(#"(?i)(?:\[|\()(s[0-9]{1,2}e[0-9]{1,3}|[0-9]{1,2}x[0-9]{1,3})(?:\]|\))"#)
     private static let joinedSeasonEpisode = libraryRegex(
-        #"(?i)\b(s[0-9]{1,2})e([0-9]{1,3})[. _-]+(?:and|&)[. _-]+\1e([0-9]{1,3})\b"#
+        #"(?i)(?<![\p{L}\p{N}])(s[0-9]{1,2})e([0-9]{1,3})[. _-]+(?:and|&)[. _-]+\1e([0-9]{1,3})(?![\p{L}\p{N}])"#
     )
     private static let opaqueEpisodeFile = libraryRegex(#"(?i)^(?:[0-9a-f]{16,}|[0-9]{6}_[0-9]{2})$"#)
     private static let opaqueMixedCaseFile = libraryRegex(
@@ -136,7 +139,7 @@ extension MediaNameParser {
         #"(?i)^(.+?)[. _-]*\[(?:ncop|nced)[. _-]+(?:ep|e)([0-9]{1,3})\]"#
     )
     private static let compactFolderEpisode = libraryRegex(#"(?i)^[. _-]*\[([0-9]{1,2})([0-9]{2})\](?:$|[. _-])"#)
-    private static let styledXEpisode = libraryRegex(#"(?i)\b([0-9]{1,2})(?:[ \t]*×[ \t]*|[ \t]+x[ \t]+|x[ \t]+)([0-9]{1,3})(?![0-9A-Za-z])"#)
+    private static let styledXEpisode = libraryRegex(#"(?i)(?<![\p{L}\p{N}])([0-9]{1,2})(?:[ \t]*×[ \t]*|[ \t]+x[ \t]+|x[ \t]+)([0-9]{1,3})(?![\p{L}\p{N}])"#)
     private static let animeDatedAbsolute = libraryRegex(
         #"(?i)^(.+?)[. _]+-[. _]+([0-9]{1,4})(?:v[0-9]+)?(?=$|[. _]+(?:[xhv]26[45]|(?:[0-9]{3,4}[px]|BD|VOSTFR|OAD|OAV|OVA)|-|[\[(])|[\[(])"#
     )
@@ -147,7 +150,7 @@ extension MediaNameParser {
         #"(?i)^(.+?)[. _-]+(?:s|season[. _-]+|saison[. _-]+)([0-9]{1,2})$"#
     )
     private static let dayFirstEpisodeDate = libraryRegex(
-        #"^(.+?)[. _-]+(1[3-9]|2[0-9]|3[01])[. _-](0?[1-9]|1[0-2])[. _-]((?:19|20)[0-9]{2})(?:$|[. _-])"#
+        airDatePrefix + #"(1[3-9]|2[0-9]|3[01])[. _-](0?[1-9]|1[0-2])[. _-]((?:19|20)[0-9]{2})"# + airDateEnd
     )
     private static let cjkSeason = libraryRegex(
         #"(?:第([0-9一二两兩三四五六七八九十百零〇]+)[季期]|シーズン[. _]*([0-9]{1,3})|([0-9]{1,3})期)"#
@@ -608,12 +611,7 @@ extension MediaNameParser {
            alternate.unicodeScalars.contains(where: { CharacterSet.letters.contains($0) }) {
             alternativeTitles = [parseDirectory(name: alternate).title].filter { !$0.isEmpty }
         }
-        let supplementalDate = !episodes.isEmpty ? matches(rightHandDate, in: basename).compactMap { fields -> DateComponents? in
-            guard let day = fields[1].flatMap(Int.init), let month = fields[2].flatMap(Int.init),
-                  let year = fields[3].flatMap(Int.init), day > 12 else { return nil }
-            return validDate(year: year, month: month, day: day)
-        }.first : nil
-        let airDate = date?.components ?? folderAirDate ?? supplementalDate
+        let airDate = date?.components ?? folderAirDate
         if let airDate, let subtitle = episodeTitle,
            episodeDate("Episode " + subtitle)?.components == airDate {
             episodeTitle = nil

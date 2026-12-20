@@ -154,6 +154,35 @@ final class LibraryMediaNameTests: XCTestCase {
         }
     }
 
+    func testEpisodeTokenBoundariesWithDatesAndQualityTags() {
+        let date = DateComponents(year: 2024, month: 5, day: 17)
+        for (dateText, dateSeparator) in [
+            ("17-05-2024", "-"), ("2024-05-17", "_"), ("May 17, 2024", " - ")
+        ] {
+            for quality in ["", "[1080p]", "(1080p)", "_1080p", ".1080p", " [1080p]"] {
+                for (marker, expected) in [("S01E03", [3]), ("S01E03-E05", [3, 4, 5])] {
+                    let file = "Example.Show." + marker + dateSeparator + dateText + quality + ".mkv"
+                    let parsed = MediaNameParser.parse(filename: file, folders: [])
+                    XCTAssertEqual(parsed.title, "Example Show", file)
+                    XCTAssertEqual(parsed.season, 1, file)
+                    XCTAssertEqual(parsed.episodes, expected, file)
+                    XCTAssertEqual(parsed.airDate, date, file)
+                }
+            }
+        }
+        for spacer in ["_", ".", " ", "-"] {
+            for join in ["and", "&"] {
+                let prefix = ["Example", "Show", "S01E03", join].joined(separator: spacer)
+                for (marker, expected) in [("S01E05", [3, 5]), ("S02E05", [3])] {
+                    let file = [prefix, marker, "1080p"].joined(separator: spacer) + ".mkv"
+                    let parsed = MediaNameParser.parse(filename: file, folders: [])
+                    XCTAssertEqual(parsed.season, 1, file)
+                    XCTAssertEqual(parsed.episodes, expected, file)
+                }
+            }
+        }
+    }
+
     func testOpaqueFilePreservesAllDatedReleaseFolderEpisodeFields() {
         let date = DateComponents(year: 2024, month: 5, day: 1)
         for (marker, season, episodes) in [
