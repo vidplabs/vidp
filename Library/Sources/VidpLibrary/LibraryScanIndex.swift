@@ -104,11 +104,16 @@ enum LibraryScanIndex {
             SELECT path, fingerprint FROM playback_path_identity WHERE revision > ?
             """, arguments: [revision])
         let newerByPath: [String: Data] = Dictionary(uniqueKeysWithValues: newer.map { ($0["path"], $0["fingerprint"]) })
-        let discoveries = available.flatMap { input in
+        let listed = available.flatMap { input in
             input.result.files.map { Discovery(root: input.result.root, file: $0) }
-        }.filter { entry in
+        }
+        let listedPaths = Set(listed.map(\.path))
+        let discoveries = listed.filter { entry in
+            // An unreadable file is still present in the directory listing,
+            // but it cannot replace verified identity or prove a move.
+            guard let fingerprint = entry.file.fingerprint else { return false }
             guard let later = newerByPath[entry.absolutePath] else { return true }
-            return entry.file.fingerprint == later
+            return fingerprint == later
         }
         func hasNewerObservation(_ path: Path) -> Bool {
             guard let root = roots[path.folder] else { return false }
@@ -124,7 +129,6 @@ enum LibraryScanIndex {
                     """, arguments: [fingerprint, revision, entry.absolutePath, revision])
             }
         }
-        let discovered = Set(discoveries.map(\.path))
         let previous = try Row.fetchAll(db, sql: """
             SELECT m.id, m.folder_id, m.rel_path, m.file_resource_id, m.fingerprint,
                    m.size, m.mtime, m.state, m.scan_provisional, f.volume_uuid
@@ -143,7 +147,7 @@ enum LibraryScanIndex {
                 // file has moved elsewhere in this same scan.
                 return !sameOccupant(old, current)
             }
-            guard !hasNewerObservation(old.path) else { return false }
+            guard !listedPaths.contains(old.path), !hasNewerObservation(old.path) else { return false }
             return scanned.contains(old.path.folder) || old.state == "missing" || old.state == "ignored"
         }
         let byIdentity = Dictionary(grouping: candidates.compactMap { row in row.identity.map { ($0, row) } }, by: { $0.0 })
@@ -287,7 +291,7 @@ enum LibraryScanIndex {
         }
 
         for old in previous where scanned.contains(old.path.folder)
-            && !discovered.contains(old.path) && !reused.contains(old.id) && old.state != "ignored"
+            && !listedPaths.contains(old.path) && !reused.contains(old.id) && old.state != "ignored"
             && !hasNewerObservation(old.path) {
             try db.execute(sql: """
                 UPDATE media_file SET state = 'missing', missing_since = coalesce(missing_since, ?)

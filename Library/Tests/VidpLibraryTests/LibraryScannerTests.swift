@@ -531,6 +531,76 @@ final class LibraryScannerTests: XCTestCase {
         XCTAssertEqual(reopened?.resumePosition, 42)
     }
 
+    func testTemporaryReadFailureKeepsFingerprintAndTheNextPlaybackCheckpoint() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        let clip = folder.appendingPathComponent("Film.mp4")
+        try video(clip)
+        _ = try await store.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        let (original, _) = try history.bindPlayback(for: clip.path)
+        try history.savePosition(for: clip.path, position: 42, duration: 600, binding: original)
+        let row = try await pool.read { db -> (Int64, String, Data) in
+            let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT id, last_known_path, bookmark FROM library_folder"))
+            return (row[0], row[1], row[2])
+        }
+        let scan = try LibraryScanWalk.walk(.init(id: row.0, url: folder, volume: nil), control: LibraryScanControl())
+        let proof = try XCTUnwrap(scan.files.first)
+        let unavailable = LibraryScanWalk.File(path: proof.path, size: proof.size, mtime: proof.mtime,
+                                               resourceID: proof.resourceID, fingerprint: nil)
+        let transient = LibraryScanWalk.Result(root: scan.root, reachable: true, complete: true, files: [unavailable])
+        try await pool.write { db in
+            _ = try LibraryScanIndex.apply([.init(result: transient, registeredPath: row.1, bookmark: row.2)], in: db)
+        }
+        let fingerprint = try await pool.read { db in
+            try Data.fetchOne(db, sql: "SELECT fingerprint FROM media_file WHERE id = ?", arguments: [original.id])
+        }
+        XCTAssertEqual(fingerprint, proof.fingerprint)
+
+        let (reopened, resumed) = try history.bindPlayback(for: clip.path)
+        XCTAssertEqual(reopened.id, original.id)
+        XCTAssertEqual(resumed?.resumePosition, 42)
+        try history.savePosition(for: clip.path, position: 82, duration: 600, binding: reopened)
+        _ = try await store.scan()
+        XCTAssertEqual(try history.position(for: clip.path)?.resumePosition, 82)
+        try await pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file"), 1)
+        }
+    }
+
+    func testAnUnreadableOriginalIsNotTreatedAsAMoveToAReadableCopy() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        let original = folder.appendingPathComponent("Original.mp4")
+        let copy = folder.appendingPathComponent("Copy.mp4")
+        try video(original)
+        _ = try await store.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        try history.savePosition(for: original.path, position: 42, duration: 600)
+        try FileManager.default.copyItem(at: original, to: copy)
+        let row = try await pool.read { db -> (Int64, String, Data) in
+            let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT id, last_known_path, bookmark FROM library_folder"))
+            return (row[0], row[1], row[2])
+        }
+        let scan = try LibraryScanWalk.walk(.init(id: row.0, url: folder, volume: nil), control: LibraryScanControl())
+        let files = scan.files.map { file in
+            file.path == "Original.mp4" ? LibraryScanWalk.File(path: file.path, size: file.size, mtime: file.mtime,
+                                                                resourceID: file.resourceID, fingerprint: nil) : file
+        }
+        let transient = LibraryScanWalk.Result(root: scan.root, reachable: true, complete: true, files: files)
+        try await pool.write { db in
+            _ = try LibraryScanIndex.apply([.init(result: transient, registeredPath: row.1, bookmark: row.2)], in: db)
+        }
+        XCTAssertEqual(try history.position(for: original.path)?.resumePosition, 42)
+        XCTAssertNil(try history.position(for: copy.path))
+    }
+
     func testOfflineDoesNotStartMissingClockAndGraceDoesNotDeletePlayback() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")
