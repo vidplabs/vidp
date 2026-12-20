@@ -167,6 +167,37 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertTrue(extra.episodes.isEmpty)
     }
 
+    func testFolderContextForOpaqueEpisodesAndCompactNumbers() {
+        let opaque = MediaNameParser.parse(filename: "d34db33fd34db33fd34db33fd34db33f.mkv",
+            folders: ["Example.Show.2024.S02E06.1080p"])
+        XCTAssertEqual(opaque.title, "Example Show")
+        XCTAssertEqual(opaque.year, 2024)
+        XCTAssertEqual(opaque.season, 2)
+        XCTAssertEqual(opaque.episodes, [6])
+        let explicit = MediaNameParser.parse(filename: "Example.Show.S01E03.mkv",
+            folders: ["Example.Show.2024.S02E06.1080p"])
+        XCTAssertEqual(explicit.episodes, [3])
+        let compact = MediaNameParser.parse(filename: "The.Office [401] Fun Run.mkv",
+            folders: ["The Office", "Saison 4 Français"])
+        XCTAssertEqual(compact.season, 4)
+        XCTAssertEqual(compact.episodes, [1])
+        let mismatch = MediaNameParser.parse(filename: "The.Office [401] Fun Run.mkv",
+            folders: ["The Office", "Season 5"])
+        XCTAssertTrue(mismatch.episodes.isEmpty)
+    }
+
+    func testRepeatedSeasonMarkersJoinOnlyWithinTheSameSeason() {
+        let joined = MediaNameParser.parse(filename: "Show.S14E00.and.S14E01.mkv", folders: [])
+        XCTAssertEqual(joined.episodes, [0, 1])
+        let distinct = MediaNameParser.parse(filename: "Show.S14E00.and.S15E01.mkv", folders: [])
+        XCTAssertEqual(distinct.season, 14)
+        XCTAssertEqual(distinct.episodes, [0])
+        let bracketed = MediaNameParser.parse(filename: "Coupling - (4x03) - Bed Time.mkv", folders: [])
+        XCTAssertEqual(bracketed.episodes, [3])
+        let spaced = MediaNameParser.parse(filename: "Series.S6.Ep5.1080p.mkv", folders: [])
+        XCTAssertEqual(spaced.episodes, [5])
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")

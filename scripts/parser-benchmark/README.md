@@ -19,7 +19,7 @@ Both modes ignore case, punctuation, and spacing in titles; full mode checks
 labeled episode lists and episode dates as well as numeric years and seasons.
 Neither mode filters cases using Vidp's results.
 
-Current results: sample **185/206 (89.81%)**; full **323/466 (69.31%)**.
+Current results: sample **185/206 (89.81%)**; full **335/466 (71.89%)**.
 The expanded scope includes conventions beyond the initial parser and is not
 directly comparable to the sample. The fixture authors include constructed
 regressions as well as real release names: scope and regional coverage still

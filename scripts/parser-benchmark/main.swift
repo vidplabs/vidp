@@ -34,23 +34,22 @@ func dateLabel(_ value: DateComponents?) -> String? {
 }
 
 var correct = 0
+var mismatches: [String: Int] = [:]
 var grouped: [String: (passed: Int, total: Int)] = [:]
 for row in inputs {
     let parts = row.path.split(separator: "/").map(String.init)
     guard let filename = parts.last else { continue }
     let got = MediaNameParser.parse(filename: filename, folders: Array(parts.dropLast()))
-    let passTitle = norm(got.title) == norm(row.title) && (row.year == nil || got.year == row.year)
-    let passEpisode: Bool
-    if sample {
-        // Preserve the original sample score for comparison across revisions.
-        passEpisode = got.season == row.season && got.episodes.first == row.episodes.first
-    } else {
-        passEpisode = (row.season == nil || got.season == row.season)
-            && (row.episodes.isEmpty || got.episodes == row.episodes)
-            && (row.kind == "movie" || row.airDate == nil || dateLabel(got.airDate) == row.airDate)
-            && (row.kind != "movie" || (got.season == nil && got.episodes.isEmpty && got.airDate == nil))
-    }
-    let pass = passTitle && passEpisode
+    let fields: [(String, Bool)] = [
+        ("title", norm(got.title) == norm(row.title)),
+        ("year", row.year == nil || got.year == row.year),
+        ("season", sample ? got.season == row.season : row.season == nil || got.season == row.season),
+        ("episode", sample ? got.episodes.first == row.episodes.first : row.episodes.isEmpty || got.episodes == row.episodes),
+        ("date", sample || row.kind == "movie" || row.airDate == nil || dateLabel(got.airDate) == row.airDate),
+        ("movie type", sample || row.kind != "movie" || (got.season == nil && got.episodes.isEmpty && got.airDate == nil))
+    ]
+    let pass = fields.allSatisfy { $0.1 }
+    for (field, passed) in fields where !passed { mismatches[field, default: 0] += 1 }
     grouped[row.source, default: (0, 0)].total += 1
     if pass {
         correct += 1
@@ -62,6 +61,8 @@ for row in inputs {
 for (name, score) in grouped.sorted(by: { $0.key < $1.key }) {
     print("\(name): \(score.passed)/\(score.total)")
 }
+print("Mismatches by field: " + mismatches.sorted(by: { $0.key < $1.key })
+    .map { "\($0.key)=\($0.value)" }.joined(separator: ", "))
 let percentage = inputs.isEmpty ? 0 : Double(correct) * 100 / Double(inputs.count)
 print("RESULT \(correct)/\(inputs.count) (\(String(format: "%.2f", percentage))%)")
 if gate && (inputs.count < 300 || percentage < 95) {
