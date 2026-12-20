@@ -10,10 +10,13 @@ final class HUDFeedbackPill: NSView {
     private let icon = NSImageView()
     private var hideTimer: Timer?
     private let displayTime: TimeInterval
+    private let scheduleTimer: (Timer) -> Void
     var displayedText: String { label.stringValue }
 
-    init(displayTime: TimeInterval = 1.8) {
+    init(displayTime: TimeInterval = 1.8,
+         scheduleTimer: @escaping (Timer) -> Void = { RunLoop.main.add($0, forMode: .common) }) {
         self.displayTime = displayTime
+        self.scheduleTimer = scheduleTimer
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         isHidden = true
@@ -92,7 +95,7 @@ final class HUDFeedbackPill: NSView {
             self?.dismiss()
         }
         hideTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
+        scheduleTimer(timer)
     }
 
     func dismiss() {
