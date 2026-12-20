@@ -222,6 +222,8 @@ extension MediaNameParser {
         }
         let fileDate = episodeDate(basename)
         let date = personalRecording ? nil : fileDate
+        // Folder-inferred numbers can't be part of the validated date.
+        let episodeStem = date?.title ?? basename
         let localized = localizedEpisode(in: basename)
         let calendarSeason = matches(calendarSeasonEpisode, in: basename).first
         let nearby = folders.last.map(removeIdentifiers)
@@ -236,7 +238,7 @@ extension MediaNameParser {
         let meaningfulShowFolder = localizedSeasonFolder?.title ?? seasonName?[1] ?? (seasonFolder != nil && folders.count >= 2
             ? folders.dropLast().last.map { replacing(completeSeriesFolderTag, in: removeIdentifiers($0)) } : nil)
         let compactNumber = seasonFolder.flatMap { number in
-            meaningfulShowFolder.flatMap { compactEpisode(in: basename, show: $0, season: number) }
+            meaningfulShowFolder.flatMap { compactEpisode(in: episodeStem, show: $0, season: number) }
         }
         let showHint = (meaningfulShowFolder ?? (seasonFolder == nil ? nearby : nil)).flatMap { name in
             let generic = ["tv", "series", "tv shows", "shows", "movies", "videos", "downloads", "desktop", "library"]
@@ -249,16 +251,19 @@ extension MediaNameParser {
             ?? seasonEpisode(in: basename, showHint: showHint)
         let namedEpisode = explicitNamedEpisode(in: basename)
 
+        let dateFollowsShowTitle = date != nil && showHint.map {
+            normalizedName($0) == normalizedName(episodeStem)
+        } == true
         let leadingFolderEpisode = seasonFolder.flatMap { _ in
-            episodeFromSeasonFolder(in: basename)
+            dateFollowsShowTitle ? nil : episodeFromSeasonFolder(in: episodeStem)
         }
         let contextualEpisode = leadingFolderEpisode?.number ?? compactNumber
-            ?? compactShowEpisode(in: basename, show: meaningfulShowFolder)
+            ?? compactShowEpisode(in: episodeStem, show: meaningfulShowFolder)
         let titledFolder = meaningfulShowFolder
             ?? (folders.dropLast().contains { ["series", "tv", "tv shows", "shows"].contains($0.lowercased()) }
                 ? showHint : nil)
         let titled = legacy.season == nil ? titledFolder.flatMap {
-            titledEpisode(in: basename, showFolder: $0, seasonFolder: seasonFolder)
+            titledEpisode(in: episodeStem, showFolder: $0, seasonFolder: seasonFolder)
         } : nil
         let absoluteInShowFolder = seasonFolder == nil && showHint != nil ? absoluteFolderEpisode(in: basename) : nil
         // Explicit numbers and season-backed inference identify an episode;
@@ -349,8 +354,9 @@ extension MediaNameParser {
             season = seasonFolder
             episodes = [number]
             isExtra = true
-        } else if let titled, titled.explicitlyNumbered, let number = titled.episode {
-            // "24 - E03" begins with a show title, not episode 24.
+        } else if let titled, let number = titled.episode, titled.explicitlyNumbered || seasonFolder != nil {
+            // A corroborated show prefix outranks an isolated leading number:
+            // both "24 - E03" and "24 - 03" in a season folder mean episode 3.
             title = titled.show.title
             year = titled.show.year
             season = seasonFolder

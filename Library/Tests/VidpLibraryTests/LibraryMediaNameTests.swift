@@ -60,6 +60,25 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertTrue(titleOnly.episodes.isEmpty)
     }
 
+    func testMatchingShowTitleWinsOverBareNumberGuess() {
+        for (show, number, subtitle) in [("24", 3, "Pilot"), ("Example Show", 7, "The Return")] {
+            let folders = [show, "Season 01"]
+            for date in ["", " - 17-05-2024"] {
+                let filename = String(format: "%@ - %02d - %@%@.mkv", show, number, subtitle, date)
+                let result = MediaNameParser.parse(filename: filename, folders: folders)
+                XCTAssertEqual(result.title, show, filename)
+                XCTAssertEqual(result.season, 1, filename)
+                XCTAssertEqual(result.episodes, [number], filename)
+                XCTAssertEqual(result.episodeTitle, subtitle, filename)
+                XCTAssertEqual(result.airDate, date.isEmpty ? nil : DateComponents(year: 2024, month: 5, day: 17))
+            }
+            let dated = MediaNameParser.parse(filename: show + " - 17-05-2024.mkv", folders: folders)
+            XCTAssertEqual(dated.title, show)
+            XCTAssertTrue(dated.episodes.isEmpty)
+            XCTAssertEqual(dated.airDate, DateComponents(year: 2024, month: 5, day: 17))
+        }
+    }
+
     func testEpisodeMarkerDateAndFolderPrecedence() {
         let season = ["Example Show", "Season 01"]
         let date = DateComponents(year: 2024, month: 5, day: 1)
