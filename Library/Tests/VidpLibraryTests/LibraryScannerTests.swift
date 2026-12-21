@@ -78,6 +78,37 @@ final class LibraryScannerTests: XCTestCase {
         }
     }
 
+    func testNoKeyMixedScanRecognizesNumericMoviesOnlyWithExplicitYears() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        let expected = [
+            "1917 (2019).mkv": "movie",
+            "300 (2006) [1080p].mkv": "movie",
+            "300 (2006).mkv": "movie",
+            "300 (2006) trailer.mkv": "other",
+            "300.2006.mkv": "other",
+            "1917.mkv": "other",
+            "00042.mkv": "other",
+            "Home Videos/300 (2006).mkv": "other",
+        ]
+        for (index, path) in expected.keys.sorted().enumerated() {
+            let url = folder.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try video(url, size: 1_100_000 + UInt64(index))
+        }
+        _ = try await store.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        try await pool.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT m.rel_path, i.kind FROM media_file m JOIN item i ON i.id = m.item_id
+                """)
+            let actual = Dictionary(uniqueKeysWithValues: rows.map { ($0["rel_path"] as String, $0["kind"] as String) })
+            XCTAssertEqual(actual, expected)
+        }
+    }
+
     func testNoKeyScanRespectsFolderHintAndLockedMetadata() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")

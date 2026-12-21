@@ -27,13 +27,28 @@ enum LibraryLocalGrouping {
             kind = .movie
         } else if name.airDate != nil || !name.episodes.isEmpty || name.season != nil {
             kind = .episode
-        } else if hint == .tv || !name.title.unicodeScalars.contains(where: CharacterSet.letters.contains) {
+        } else if hint == .tv || (!name.title.unicodeScalars.contains(where: CharacterSet.letters.contains)
+                                  && !hasExplicitYearForNumericTitle(filename, name: name)) {
             // A TV-only folder doesn't make an unidentifiable file a numbered episode.
             kind = .other
         } else {
             kind = .movie
         }
         return Result(kind: kind, name: name)
+    }
+
+    private static func hasExplicitYearForNumericTitle(_ filename: String, name: LibraryMediaName) -> Bool {
+        guard let year = name.year, !name.title.isEmpty,
+              name.title.unicodeScalars.allSatisfy(CharacterSet.decimalDigits.contains) else { return false }
+        let basename = (filename as NSString).deletingPathExtension
+        let title = NSRegularExpression.escapedPattern(for: name.title)
+        let pattern = "^" + title + #"[. _-]*\("# + String(year) + #"\)(?=$|[. _\-\[\(])"#
+        guard let yearToken = basename.range(of: pattern, options: .regularExpression) else { return false }
+        // The parser's explicit year branch can leave a trailer label outside the parsed title.
+        return basename[yearToken.upperBound...].range(
+            of: #"(?i)(?<![\p{L}\p{N}])(?:trailer|tv[. _-]+spot)(?![\p{L}\p{N}])"#,
+            options: .regularExpression
+        ) == nil
     }
 
     private static func folderLabel(_ value: String) -> String {
