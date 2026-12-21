@@ -163,6 +163,14 @@ enum LibrarySchema {
                 CREATE INDEX media_playback_binding_media_id ON media_playback_binding(media_file_id);
                 """)
         }
+        migrator.registerMigration("library-v8-local-grouping") { db in
+            try db.execute(sql: """
+                ALTER TABLE show ADD COLUMN local_group_key TEXT;
+                CREATE UNIQUE INDEX show_local_group_key ON show(local_group_key) WHERE local_group_key IS NOT NULL;
+                ALTER TABLE item ADD COLUMN local_grouping INTEGER NOT NULL DEFAULT 0 CHECK(local_grouping IN (0,1));
+                ALTER TABLE media_file ADD COLUMN local_grouping_context TEXT;
+                """)
+        }
         return migrator
     }
 

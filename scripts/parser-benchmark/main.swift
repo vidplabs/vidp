@@ -24,6 +24,7 @@ let gate = CommandLine.arguments.contains("--gate")
 let sample = CommandLine.arguments.contains("--sample")
 
 let observed = CommandLine.arguments.contains("--observed")
+let grouping = observed && CommandLine.arguments.contains("--grouping")
 let requiredCategories = ["movie": 100, "episode": 120, "recording": 50, "extra": 30]
 if observed {
     var seenPaths = Set<String>()
@@ -60,7 +61,24 @@ var grouped: [String: (passed: Int, total: Int)] = [:]
 for row in inputs {
     let parts = row.path.split(separator: "/").map(String.init)
     guard let filename = parts.last else { continue }
-    let got = MediaNameParser.parse(filename: filename, folders: Array(parts.dropLast()))
+    let folders = Array(parts.dropLast())
+    let classification = LibraryLocalGrouping.classify(filename: filename, folders: folders)
+    let got = classification.name
+    if grouping {
+        let expected = row.kind == "movie" ? "movie" : row.kind == "episode" ? "episode" : "other"
+        let pass = classification.kind.rawValue == expected
+            && (expected != "episode" || (norm(got.title) == norm(row.title)
+                && got.season == row.season && got.episodes == row.episodes
+                && dateLabel(got.airDate) == row.airDate))
+        grouped[row.kind!, default: (0, 0)].total += 1
+        if pass {
+            grouped[row.kind!, default: (0, 0)].passed += 1
+            correct += 1
+        } else {
+            print("\(row.path) | expected \(expected) / \(row.title), got \(classification.kind.rawValue) / \(got.title)")
+        }
+        continue
+    }
     let fields: [(String, Bool)] = observed ? [
         ("title", norm(got.title) == norm(row.title)),
         ("year", got.year == row.year),
@@ -105,6 +123,6 @@ if gate && observed {
     }
 }
 if gate && (inputs.count < 300 || percentage < 95) {
-    FileHandle.standardError.write(Data("Filename benchmark requires at least 300 cases and 95% accuracy.\n".utf8))
+    FileHandle.standardError.write(Data("\(grouping ? "Grouping" : "Filename") benchmark requires at least 300 cases and 95% accuracy.\n".utf8))
     exit(1)
 }
