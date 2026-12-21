@@ -16,7 +16,7 @@ let package = Package(
             url: "https://github.com/vidplabs/vingine.git",
             exact: "0.2.3"
         ),
-        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1"),
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.11.0"),
         .package(url: "https://github.com/groue/GRDB.swift.git", exact: "7.10.0")
     ],
     targets: [

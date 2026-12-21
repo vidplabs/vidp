@@ -60,6 +60,173 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertTrue(titleOnly.episodes.isEmpty)
     }
 
+    func testMatchingShowTitleWinsOverBareNumberGuess() {
+        for (show, number, subtitle) in [("24", 3, "Pilot"), ("Example Show", 7, "The Return")] {
+            let folders = [show, "Season 01"]
+            for date in ["", " - 17-05-2024"] {
+                let filename = String(format: "%@ - %02d - %@%@.mkv", show, number, subtitle, date)
+                let result = MediaNameParser.parse(filename: filename, folders: folders)
+                XCTAssertEqual(result.title, show, filename)
+                XCTAssertEqual(result.season, 1, filename)
+                XCTAssertEqual(result.episodes, [number], filename)
+                XCTAssertEqual(result.episodeTitle, subtitle, filename)
+                XCTAssertEqual(result.airDate, date.isEmpty ? nil : DateComponents(year: 2024, month: 5, day: 17))
+            }
+            let dated = MediaNameParser.parse(filename: show + " - 17-05-2024.mkv", folders: folders)
+            XCTAssertEqual(dated.title, show)
+            XCTAssertTrue(dated.episodes.isEmpty)
+            XCTAssertEqual(dated.airDate, DateComponents(year: 2024, month: 5, day: 17))
+        }
+    }
+
+    func testEpisodeMarkerDateAndFolderPrecedence() {
+        let season = ["Example Show", "Season 01"]
+        let date = DateComponents(year: 2024, month: 5, day: 1)
+        let cases: [(file: String, folders: [String], season: Int?, episodes: [Int],
+                     subtitle: String?, date: DateComponents?)] = [
+            ("E03 - 2024-05-01.mkv", season, 1, [3], nil, date),
+            ("Ep03 - 2024-05-01.mkv", season, 1, [3], nil, date),
+            ("Episode 03 - 2024-05-01.mkv", season, 1, [3], nil, date),
+            ("03 - 2024-05-01.mkv", season, 1, [3], nil, date),
+            ("E03 - The Return - 2024-05-01.mkv", season, 1, [3], "The Return", date),
+            ("Example Show - E03 - The Return.mkv", season, 1, [3], "The Return", nil),
+            ("Example Show - Ep03 - The Return - 2024-05-01.mkv", season, 1, [3], "The Return", date),
+            ("Example Show - The Return.mkv", season, 1, [], "The Return", nil),
+            ("Example Show.S02E03 - 2024-05-01.mkv", season, 2, [3], nil, date),
+            ("Example Show - 2024-05-01.mkv", season, nil, [], nil, date),
+            ("Example Show - 2024-05-01.mkv", [], nil, [], nil, date)
+        ]
+        for entry in cases {
+            let result = MediaNameParser.parse(filename: entry.file, folders: entry.folders)
+            XCTAssertEqual(result.title, "Example Show", entry.file)
+            XCTAssertEqual(result.season, entry.season, entry.file)
+            XCTAssertEqual(result.episodes, entry.episodes, entry.file)
+            XCTAssertEqual(result.episodeTitle, entry.subtitle, entry.file)
+            XCTAssertEqual(result.airDate, entry.date, entry.file)
+        }
+    }
+
+    func testExplicitEpisodeEvidenceWinsAcrossFolderAndDateMatrix() {
+        let date = DateComponents(year: 2024, month: 5, day: 1)
+        for show in ["Example Show", "24"] {
+            for marker in ["E03", "Ep 03", "Episode 03"] {
+                for (suffix, subtitle, airDate) in [
+                    ("", nil, nil),
+                    (" - The Return", "The Return" as String?, nil),
+                    (" - 2024-05-01", nil, date as DateComponents?),
+                    (" - The Return - 2024-05-01", "The Return", date)
+                ] {
+                    let file = show + " - " + marker + suffix + ".mkv"
+                    let found = MediaNameParser.parse(filename: file, folders: [])
+                    XCTAssertEqual(found.title, show, file)
+                    XCTAssertNil(found.season, file)
+                    XCTAssertEqual(found.episodes, [3], file)
+                    XCTAssertEqual(found.episodeTitle, subtitle, file)
+                    XCTAssertEqual(found.airDate, airDate, file)
+                    XCTAssertTrue(found.requiresEpisodeReview, file)
+                }
+            }
+            for (folder, season) in [("Season 01", 1 as Int?), ("Specials", 0), (nil, nil)] {
+                let folders = ["TV", show] + (folder.map { [$0] } ?? [])
+                for marker in ["E03", "Ep 03", "Episode 03"] {
+                    for titlePrefix in ["", show + " - "] {
+                        for (suffix, subtitle, airDate) in [
+                            ("", nil, nil),
+                            (" - The Return", "The Return" as String?, nil),
+                            (" - 2024-05-01", nil, date as DateComponents?),
+                            (" - The Return - 2024-05-01", "The Return", date)
+                        ] {
+                            let file = titlePrefix + marker + suffix + ".mkv"
+                            let path = (folders + [file]).joined(separator: "/")
+                            let found = MediaNameParser.parse(filename: file, folders: folders)
+                            XCTAssertEqual(found.title, show, path)
+                            XCTAssertEqual(found.season, season, path)
+                            XCTAssertEqual(found.episodes, [3], path)
+                            XCTAssertEqual(found.episodeTitle, subtitle, path)
+                            XCTAssertEqual(found.airDate, airDate, path)
+                            XCTAssertEqual(found.requiresEpisodeReview, season == nil, path)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testValidatedDatesDoNotBecomeEpisodeRanges() {
+        let may1 = DateComponents(year: 2024, month: 5, day: 1)
+        let may17 = DateComponents(year: 2024, month: 5, day: 17)
+        let cases: [(String, [Int], DateComponents?)] = [
+            ("Example_Show_S01E03_2024-05-01.mkv", [3], may1),
+            ("Example_Show_1x03_2024-05-01.mkv", [3], may1),
+            ("Example_Show_S01E03_1080p.mkv", [3], nil),
+            ("Example.Show.S01E03-17-05-2024.mkv", [3], may17),
+            ("Example.Show.S01E03-E05-17-05-2024.mkv", [3, 4, 5], may17),
+            ("Example.Show.S01E03E05-17-05-2024.mkv", [3, 5], may17),
+            ("Example.Show.S01E03-17.mkv", Array(3...17), nil)
+        ]
+        for (file, episodes, date) in cases {
+            let result = MediaNameParser.parse(filename: file, folders: [])
+            XCTAssertEqual(result.title, "Example Show", file)
+            XCTAssertEqual(result.season, 1, file)
+            XCTAssertEqual(result.episodes, episodes, file)
+            XCTAssertEqual(result.airDate, date, file)
+        }
+    }
+
+    func testEpisodeTokenBoundariesWithDatesAndQualityTags() {
+        let date = DateComponents(year: 2024, month: 5, day: 17)
+        for (dateText, dateSeparator) in [
+            ("17-05-2024", "-"), ("2024-05-17", "_"), ("May 17, 2024", " - ")
+        ] {
+            for quality in ["", "[1080p]", "(1080p)", "_1080p", ".1080p", " [1080p]"] {
+                for (marker, expected) in [("S01E03", [3]), ("S01E03-E05", [3, 4, 5])] {
+                    let file = "Example.Show." + marker + dateSeparator + dateText + quality + ".mkv"
+                    let parsed = MediaNameParser.parse(filename: file, folders: [])
+                    XCTAssertEqual(parsed.title, "Example Show", file)
+                    XCTAssertEqual(parsed.season, 1, file)
+                    XCTAssertEqual(parsed.episodes, expected, file)
+                    XCTAssertEqual(parsed.airDate, date, file)
+                }
+            }
+        }
+        for spacer in ["_", ".", " ", "-"] {
+            for join in ["and", "&"] {
+                let prefix = ["Example", "Show", "S01E03", join].joined(separator: spacer)
+                for (marker, expected) in [("S01E05", [3, 5]), ("S02E05", [3])] {
+                    let file = [prefix, marker, "1080p"].joined(separator: spacer) + ".mkv"
+                    let parsed = MediaNameParser.parse(filename: file, folders: [])
+                    XCTAssertEqual(parsed.season, 1, file)
+                    XCTAssertEqual(parsed.episodes, expected, file)
+                }
+            }
+        }
+    }
+
+    func testOpaqueFilePreservesAllDatedReleaseFolderEpisodeFields() {
+        let date = DateComponents(year: 2024, month: 5, day: 1)
+        for (marker, season, episodes) in [
+            ("S01E03", 1 as Int?, [3]), ("S01E03-E05", 1, [3, 4, 5]),
+            ("1x03x05", 1, [3, 5]), ("E03", nil, [3])
+        ] {
+            for subtitle in [nil, "The Return" as String?] {
+                var release = "Example Show - " + marker
+                if let subtitle { release += " - " + subtitle }
+                release += " - 2024-05-01"
+                let parsed = MediaNameParser.parse(filename: "d34db33fd34db33fd34db33f.mkv", folders: [release])
+                XCTAssertEqual(parsed.title, "Example Show", release)
+                XCTAssertEqual(parsed.season, season, release)
+                XCTAssertEqual(parsed.episodes, episodes, release)
+                XCTAssertEqual(parsed.airDate, date, release)
+                XCTAssertEqual(parsed.episodeTitle, subtitle, release)
+            }
+        }
+        let direct = MediaNameParser.parse(filename: "Other Show.S02E04.mkv",
+            folders: ["Example Show S01E03 - 2024-05-01"])
+        XCTAssertEqual(direct.title, "Other Show")
+        XCTAssertEqual(direct.episodes, [4])
+        XCTAssertNil(direct.airDate)
+    }
+
     func testOpaqueFileRecoversSequencesFromReleaseFolder() {
         for (release, expected) in [
             ("Example.Show.S01E01-E03.1080p", [1, 2, 3]),
@@ -87,6 +254,56 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(bracketed.season, 5)
         XCTAssertEqual(bracketed.episodes, [7])
         XCTAssertEqual(bracketed.episodeTitle, "In Camelot")
+    }
+
+    func testVerboseEpisodeMarkersPreserveTheirContextAndSubtitles() {
+        for (prefix, folders) in [
+            ("Example Show - ", []),
+            ("Example.Show.", []),
+            ("", ["Example Show", "Season 01"])
+        ] {
+            for marker in ["Season 1 Episode 3", "Saison 1 Épisode 3", "Season_1_Episode_3"] {
+                for (suffix, subtitle) in [(" - Pilot", "Pilot" as String?), (".1080p", nil)] {
+                    let file = prefix + marker + suffix + ".mkv"
+                    let result = MediaNameParser.parse(filename: file, folders: folders)
+                    XCTAssertEqual(result.title, "Example Show", file)
+                    XCTAssertEqual(result.season, 1, file)
+                    XCTAssertEqual(result.episodes, [3], file)
+                    XCTAssertEqual(result.episodeTitle, subtitle, file)
+                }
+            }
+        }
+        let datedShow = MediaNameParser.parse(filename: "Example Show Season 1 (2020) Episode 3 - Pilot.mkv", folders: [])
+        XCTAssertEqual(datedShow.title, "Example Show")
+        XCTAssertEqual(datedShow.year, 2020)
+        XCTAssertEqual(datedShow.episodeTitle, "Pilot")
+    }
+
+    func testBracketedEpisodeMarkersKeepTheirTokenBoundaries() {
+        let airDate = DateComponents(year: 2024, month: 5, day: 1)
+        for (open, close) in [("[", "]"), ("(", ")")] {
+            for (marker, episodes) in [("S01E03", [3]), ("1x03", [3]), ("S01E03-E05", [3, 4, 5])] {
+                for (prefix, folders) in [
+                    ("Example.Show", []), ("Example Show - ", []),
+                    ("[ReleaseGroup]", ["Example Show", "Season 01"]),
+                    ("", ["Example Show", "Season 01"])
+                ] {
+                    for (suffix, subtitle, date) in [
+                        (".1080p", nil, nil),
+                        ("1080p", nil, nil),
+                        (" - The Return - 2024-05-01", "The Return" as String?, airDate as DateComponents?)
+                    ] {
+                        let file = prefix + open + marker + close + suffix + ".mkv"
+                        let result = MediaNameParser.parse(filename: file, folders: folders)
+                        XCTAssertEqual(result.title, "Example Show", file)
+                        XCTAssertEqual(result.season, 1, file)
+                        XCTAssertEqual(result.episodes, episodes, file)
+                        XCTAssertEqual(result.episodeTitle, subtitle, file)
+                        XCTAssertEqual(result.airDate, date, file)
+                    }
+                }
+            }
+        }
     }
 
     func testDateEpisodesValidateTheCalendar() {
@@ -356,6 +573,26 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(numbered.episodes, [7])
         let unrelated = MediaNameParser.parse(filename: "Different Movie - 07.mkv", folders: ["Example Show S03"])
         XCTAssertTrue(unrelated.episodes.isEmpty)
+    }
+
+    func testNumericShowTitleDoesNotOverrideExplicitEpisode() {
+        let explicit = MediaNameParser.parse(filename: "24.S01E03.mkv", folders: ["24", "Season 01"])
+        XCTAssertEqual(explicit.title, "24")
+        XCTAssertEqual(explicit.season, 1)
+        XCTAssertEqual(explicit.episodes, [3])
+        let contextual = MediaNameParser.parse(filename: "03.mkv", folders: ["24", "Season 01"])
+        XCTAssertEqual(contextual.title, "24")
+        XCTAssertEqual(contextual.season, 1)
+        XCTAssertEqual(contextual.episodes, [3])
+    }
+
+    func testTheatricalEditionIsNotALanguage() {
+        let tagged = MediaNameParser.parse(filename: "Example.Movie.2024.Theatrical.English.mkv", folders: [])
+        XCTAssertEqual(tagged.edition, "Theatrical")
+        XCTAssertEqual(tagged.languages, ["English"])
+        let cut = MediaNameParser.parse(filename: "Example.Movie.2024.Theatrical.Cut.English.mkv", folders: [])
+        XCTAssertEqual(cut.edition, "Theatrical Cut")
+        XCTAssertEqual(cut.languages, ["English"])
     }
 
     func testExplicitEditionAndFolderEpisodeHintsPreserveTheDisplayTitle() {
