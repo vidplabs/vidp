@@ -1090,46 +1090,55 @@ final class LibraryScannerTests: XCTestCase {
             let folders = try await store.folders()
             let target = try XCTUnwrap(folders.first { $0.path == destination.path })
             let a = source.appendingPathComponent("Source Film.mp4")
-            let b = destination.appendingPathComponent("Moved Film.mp4")
+            let b = destination.appendingPathComponent("Example Show/S02/S02E03E05.mp4")
+            try FileManager.default.createDirectory(at: b.deletingLastPathComponent(), withIntermediateDirectories: true)
             try video(a)
             _ = try await store.scan()
             let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
             let original = try await pool.write { db in
-                let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT id, item_id FROM media_file"))
+                let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT id, item_id, parsed, local_grouping_context FROM media_file"))
                 let item: Int64 = row["item_id"]
                 if sourceLocked {
                     try db.execute(sql: "UPDATE item SET title = 'Locked source', locked = 1 WHERE id = ?",
                                    arguments: [item])
                 }
-                return (row["id"] as Int64, item)
+                return (row["id"] as Int64, item, row["parsed"] as String, row["local_grouping_context"] as String)
             }
             try FileManager.default.moveItem(at: a, to: b)
             _ = try await store.scan(target.id)
             let selected = try await pool.write { db in
                 let row = try XCTUnwrap(Row.fetchOne(db, sql: """
-                    SELECT id, item_id, scan_provisional FROM media_file WHERE folder_id = ?
+                    SELECT id, item_id, scan_provisional, parsed, local_grouping_context FROM media_file WHERE folder_id = ?
                     """, arguments: [target.id]))
                 XCTAssertNotEqual(row["id"] as Int64, original.0)
                 XCTAssertTrue(row["scan_provisional"] as Bool)
                 let item: Int64 = row["item_id"]
                 try db.execute(sql: "UPDATE item SET title = 'Locked destination', locked = 1 WHERE id = ?",
                                arguments: [item])
-                return item
+                let parsed: String = row["parsed"]
+                let metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(parsed.utf8)) as? [String: Any])
+                XCTAssertEqual(metadata["episodes"] as? [Int], [3, 5])
+                return (item, parsed, row["local_grouping_context"] as String)
             }
             _ = try await store.scan()
             _ = try await store.scan()
             try await pool.read { db in
                 let rows = try Row.fetchAll(db, sql: """
-                    SELECT m.id, m.item_id, m.rel_path, i.title, i.locked
+                    SELECT m.id, m.item_id, m.rel_path, m.parsed, m.local_grouping_context, i.title, i.locked
                     FROM media_file m JOIN item i ON i.id = m.item_id
                     """)
                 XCTAssertEqual(rows.count, 1)
                 let row = try XCTUnwrap(rows.first)
                 XCTAssertEqual(row["id"] as Int64, original.0)
-                XCTAssertEqual(row["rel_path"] as String, "Moved Film.mp4")
-                XCTAssertEqual(row["item_id"] as Int64, sourceLocked ? original.1 : selected)
+                XCTAssertEqual(row["rel_path"] as String, "Example Show/S02/S02E03E05.mp4")
+                XCTAssertEqual(row["item_id"] as Int64, sourceLocked ? original.1 : selected.0)
                 XCTAssertEqual(row["title"] as String, sourceLocked ? "Locked source" : "Locked destination")
                 XCTAssertTrue(row["locked"] as Bool)
+                let parsed: String = row["parsed"]
+                let metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(parsed.utf8)) as? [String: Any])
+                XCTAssertEqual(metadata["episodes"] as? [Int], sourceLocked ? [] : [3, 5])
+                XCTAssertEqual(parsed, sourceLocked ? original.2 : selected.1)
+                XCTAssertEqual(row["local_grouping_context"] as String, sourceLocked ? original.3 : selected.2)
             }
         }
     }

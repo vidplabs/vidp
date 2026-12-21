@@ -514,12 +514,14 @@ enum LibraryScanIndex {
         // an automatic one. When both are protected, preserve the original.
         try db.execute(sql: """
             WITH donor AS (
-                SELECT i.id, (i.local_grouping = 0 OR i.locked = 1
+                SELECT i.id, m.parsed, m.local_grouping_context,
+                       (i.local_grouping = 0 OR i.locked = 1
                               OR i.provider IS NOT NULL OR i.match_state = 'manual') AS protected
                 FROM media_file m JOIN item i ON i.id = m.item_id WHERE m.id = ?
             )
             UPDATE media_file AS survivor
-            SET item_id = (SELECT id FROM donor)
+            SET (item_id, parsed, local_grouping_context) =
+                (SELECT id, parsed, local_grouping_context FROM donor)
             WHERE id = ? AND EXISTS (
                 SELECT 1 FROM donor
                 WHERE survivor.item_id IS NULL OR (donor.protected AND NOT EXISTS (
