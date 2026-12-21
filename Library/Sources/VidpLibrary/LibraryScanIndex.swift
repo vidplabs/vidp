@@ -78,14 +78,16 @@ enum LibraryScanIndex {
         var report = Report()
         var available: [Input] = []
         var scanned: Set<Int64> = []
+        var hints: [Int64: LibraryLocalGrouping.Hint] = [:]
         for input in inputs {
             let result = input.result
             let id = result.root.id
             // The picker can remove or reauthorize a folder while I/O runs.
-            guard try Bool.fetchOne(db, sql: """
-                SELECT EXISTS(SELECT 1 FROM library_folder
-                              WHERE id = ? AND enabled = 1 AND last_known_path = ? AND bookmark = ?)
-                """, arguments: [id, input.registeredPath, input.bookmark]) == true else { continue }
+            guard let hint = try String.fetchOne(db, sql: """
+                SELECT content_hint FROM library_folder
+                WHERE id = ? AND enabled = 1 AND last_known_path = ? AND bookmark = ?
+                """, arguments: [id, input.registeredPath, input.bookmark]) else { continue }
+            hints[id] = LibraryLocalGrouping.Hint(rawValue: hint) ?? .mixed
 
             if result.reachable {
                 available.append(input)
@@ -430,6 +432,9 @@ enum LibraryScanIndex {
                     """, arguments: [entry.root.id, file.path, file.size, file.mtime, file.resourceID,
                                       file.fingerprint, timestamp, !fullyObserved])
             }
+            let mediaID = matchID ?? db.lastInsertedRowID
+            try LibraryLocalGroupingStore.assign(mediaID: mediaID, path: file.path,
+                folderName: entry.root.url.lastPathComponent, hint: hints[entry.root.id] ?? .mixed, in: db)
         }
         report.indexed = currentByAbsolute.count
 
@@ -448,13 +453,23 @@ enum LibraryScanIndex {
             try db.execute(sql: """
                 UPDATE media_file SET state = 'ignored'
                 WHERE folder_id = ? AND state = 'missing' AND missing_since <= ?
-                  AND (item_id IS NOT NULL OR EXISTS (SELECT 1 FROM playback_state WHERE media_file_id = media_file.id))
+                  AND (EXISTS (SELECT 1 FROM item WHERE id = media_file.item_id
+                             AND (local_grouping = 0 OR locked = 1 OR provider IS NOT NULL OR match_state = 'manual'))
+                       OR EXISTS (SELECT 1 FROM playback_state WHERE media_file_id = media_file.id))
                 """, arguments: [id, deadline])
             try db.execute(sql: """
                 DELETE FROM media_file WHERE folder_id = ? AND state = 'missing' AND missing_since <= ?
                 """, arguments: [id, deadline])
             try db.execute(sql: "UPDATE library_folder SET last_scan_at = ? WHERE id = ?", arguments: [timestamp, id])
         }
+        try db.execute(sql: """
+            DELETE FROM item WHERE local_grouping = 1 AND locked = 0 AND provider IS NULL AND match_state != 'manual'
+              AND NOT EXISTS (SELECT 1 FROM media_file WHERE item_id = item.id);
+            DELETE FROM season WHERE show_id IN (SELECT id FROM show WHERE local_group_key IS NOT NULL AND provider IS NULL)
+              AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = season.show_id AND season_number = season.number);
+            DELETE FROM show WHERE local_group_key IS NOT NULL AND provider IS NULL
+              AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = show.id);
+            """)
         return report
     }
 
@@ -494,9 +509,26 @@ enum LibraryScanIndex {
     }
 
     static func absorbPlayback(from provisional: Int64, into original: Int64, in db: Database) throws {
+        // The file identity and the metadata choice are independent. Keep the
+        // original media ID, but carry over a protected assignment in place of
+        // an automatic one. When both are protected, preserve the original.
         try db.execute(sql: """
-            UPDATE media_file SET item_id = coalesce(item_id, (SELECT item_id FROM media_file WHERE id = ?))
-            WHERE id = ?
+            WITH donor AS (
+                SELECT i.id, m.parsed, m.local_grouping_context,
+                       (i.local_grouping = 0 OR i.locked = 1
+                              OR i.provider IS NOT NULL OR i.match_state = 'manual') AS protected
+                FROM media_file m JOIN item i ON i.id = m.item_id WHERE m.id = ?
+            )
+            UPDATE media_file AS survivor
+            SET (item_id, parsed, local_grouping_context) =
+                (SELECT id, parsed, local_grouping_context FROM donor)
+            WHERE id = ? AND EXISTS (
+                SELECT 1 FROM donor
+                WHERE survivor.item_id IS NULL OR (donor.protected AND NOT EXISTS (
+                    SELECT 1 FROM item i WHERE i.id = survivor.item_id
+                      AND (i.local_grouping = 0 OR i.locked = 1 OR i.provider IS NOT NULL OR i.match_state = 'manual')
+                ))
+            )
             """, arguments: [provisional, original])
         try LibraryPlaybackStore.mergePlayback(from: provisional, into: original, in: db)
     }

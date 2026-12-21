@@ -43,6 +43,101 @@ final class LibraryScannerTests: XCTestCase {
         XCTAssertTrue(result.files.allSatisfy { $0.fingerprint != nil })
     }
 
+    func testNoKeyScanPersistsMoviesShowsSpecialsAndOtherVideos() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        let paths = ["Example.Movie.2024.mkv", "Example Show/Season 2/02 - Story.mkv",
+                     "Example Show/S02/S02E03E05.mkv", "Example Show/Specials/E01.mkv",
+                     "Home Videos/Family Vacation 2024.mkv"]
+        for path in paths {
+            let url = folder.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try video(url)
+        }
+        _ = try await store.scan()
+        _ = try await store.scan() // Idempotent: no duplicate items, shows, or seasons.
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        try await pool.read { db in
+            XCTAssertEqual(try String.fetchAll(db, sql: "SELECT kind FROM item ORDER BY kind"),
+                           ["episode", "episode", "episode", "movie", "other"])
+            XCTAssertEqual(try String.fetchAll(db, sql: "SELECT title FROM show"), ["Example Show"])
+            XCTAssertEqual(try Int.fetchAll(db, sql: "SELECT number FROM season ORDER BY number"), [0, 2])
+            let entry = try XCTUnwrap(Row.fetchOne(db, sql: """
+                SELECT i.season_number, i.episode_number, i.episode_end, m.parsed
+                FROM media_file m JOIN item i ON i.id = m.item_id WHERE m.rel_path LIKE '%S02E03E05.mkv'
+                """))
+            XCTAssertEqual(entry["season_number"] as Int?, 2)
+            XCTAssertEqual(entry["episode_number"] as Int?, 3)
+            XCTAssertNil(entry["episode_end"] as Int?)
+            let json: String = entry["parsed"]
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+            XCTAssertEqual(payload["episodes"] as? [Int], [3, 5])
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM item WHERE match_state = 'needs_review'"), 0)
+        }
+    }
+
+    func testNoKeyMixedScanDistinguishesMoviesFromNumericClipsAndExtras() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        let expected = [
+            "1917 (2019).mkv": "movie",
+            "Dune (2021).mkv": "movie",
+            "Dune (2021) trailer.mkv": "other",
+            "Dune (2021) [1080p] TV Spot.mkv": "other",
+            "The Long Long Trailer (1954).mkv": "movie",
+            "300 (2006) [1080p].mkv": "movie",
+            "300 (2006).mkv": "movie",
+            "300 (2006) trailer.mkv": "other",
+            "300.2006.mkv": "other",
+            "1917.mkv": "other",
+            "00042.mkv": "other",
+            "Home Videos/300 (2006).mkv": "other",
+        ]
+        for (index, path) in expected.keys.sorted().enumerated() {
+            let url = folder.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try video(url, size: 1_100_000 + UInt64(index))
+        }
+        _ = try await store.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        try await pool.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT m.rel_path, i.kind FROM media_file m JOIN item i ON i.id = m.item_id
+                """)
+            let actual = Dictionary(uniqueKeysWithValues: rows.map { ($0["rel_path"] as String, $0["kind"] as String) })
+            XCTAssertEqual(actual, expected)
+        }
+    }
+
+    func testNoKeyScanRespectsFolderHintAndLockedMetadata() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        try video(folder.appendingPathComponent("Film.mkv"))
+        try video(folder.appendingPathComponent("Show.S02E03.mkv"), size: 1_200_000)
+        _ = try await store.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            try db.execute(sql: """
+                UPDATE item SET title = 'Manual choice', locked = 1, match_state = 'manual'
+                WHERE kind = 'movie';
+                UPDATE library_folder SET content_hint = 'other';
+                """)
+        }
+        _ = try await store.scan()
+        try await pool.read { db in
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT title FROM item WHERE kind = 'movie'"), "Manual choice")
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM item WHERE kind = 'other'"), 1)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM show"), 0)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM season"), 0)
+        }
+    }
+
     func testMovePreservesMediaIDAndPlaybackPosition() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")
@@ -980,6 +1075,71 @@ final class LibraryScannerTests: XCTestCase {
         XCTAssertEqual(try history.position(for: c.path)?.audioTrackID, 3)
         try await pool.read { db in
             XCTAssertEqual(try Int64.fetchAll(db, sql: "SELECT id FROM media_file"), [original.id])
+        }
+    }
+
+    func testMoveReconciliationPreservesProtectedGroupingAndOriginalMediaID() async throws {
+        for sourceLocked in [false, true] {
+            let (root, source) = try fixture()
+            let destination = root.appendingPathComponent("Other")
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+            let database = root.appendingPathComponent("library.sqlite")
+            let store = LibraryFolderStore(databaseURL: database)
+            try await store.add(source)
+            try await store.add(destination)
+            let folders = try await store.folders()
+            let target = try XCTUnwrap(folders.first { $0.path == destination.path })
+            let a = source.appendingPathComponent("Source Film.mp4")
+            let b = destination.appendingPathComponent("Example Show/S02/S02E03E05.mp4")
+            try FileManager.default.createDirectory(at: b.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try video(a)
+            _ = try await store.scan()
+            let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+            let original = try await pool.write { db in
+                let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT id, item_id, parsed, local_grouping_context FROM media_file"))
+                let item: Int64 = row["item_id"]
+                if sourceLocked {
+                    try db.execute(sql: "UPDATE item SET title = 'Locked source', locked = 1 WHERE id = ?",
+                                   arguments: [item])
+                }
+                return (row["id"] as Int64, item, row["parsed"] as String, row["local_grouping_context"] as String)
+            }
+            try FileManager.default.moveItem(at: a, to: b)
+            _ = try await store.scan(target.id)
+            let selected = try await pool.write { db in
+                let row = try XCTUnwrap(Row.fetchOne(db, sql: """
+                    SELECT id, item_id, scan_provisional, parsed, local_grouping_context FROM media_file WHERE folder_id = ?
+                    """, arguments: [target.id]))
+                XCTAssertNotEqual(row["id"] as Int64, original.0)
+                XCTAssertTrue(row["scan_provisional"] as Bool)
+                let item: Int64 = row["item_id"]
+                try db.execute(sql: "UPDATE item SET title = 'Locked destination', locked = 1 WHERE id = ?",
+                               arguments: [item])
+                let parsed: String = row["parsed"]
+                let metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(parsed.utf8)) as? [String: Any])
+                XCTAssertEqual(metadata["episodes"] as? [Int], [3, 5])
+                return (item, parsed, row["local_grouping_context"] as String)
+            }
+            _ = try await store.scan()
+            _ = try await store.scan()
+            try await pool.read { db in
+                let rows = try Row.fetchAll(db, sql: """
+                    SELECT m.id, m.item_id, m.rel_path, m.parsed, m.local_grouping_context, i.title, i.locked
+                    FROM media_file m JOIN item i ON i.id = m.item_id
+                    """)
+                XCTAssertEqual(rows.count, 1)
+                let row = try XCTUnwrap(rows.first)
+                XCTAssertEqual(row["id"] as Int64, original.0)
+                XCTAssertEqual(row["rel_path"] as String, "Example Show/S02/S02E03E05.mp4")
+                XCTAssertEqual(row["item_id"] as Int64, sourceLocked ? original.1 : selected.0)
+                XCTAssertEqual(row["title"] as String, sourceLocked ? "Locked source" : "Locked destination")
+                XCTAssertTrue(row["locked"] as Bool)
+                let parsed: String = row["parsed"]
+                let metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(parsed.utf8)) as? [String: Any])
+                XCTAssertEqual(metadata["episodes"] as? [Int], sourceLocked ? [] : [3, 5])
+                XCTAssertEqual(parsed, sourceLocked ? original.2 : selected.1)
+                XCTAssertEqual(row["local_grouping_context"] as String, sourceLocked ? original.3 : selected.2)
+            }
         }
     }
 

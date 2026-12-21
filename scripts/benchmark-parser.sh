@@ -20,5 +20,6 @@ trap 'rm -rf "$work"' EXIT
 ruby scripts/parser-benchmark/import-guessit.rb "$fixtures" "$scope" > "$work/rows.json"
 swiftc Library/Sources/VidpLibrary/MediaNameParser.swift \
     Library/Sources/VidpLibrary/LibraryMediaName.swift \
+    Library/Sources/VidpLibrary/LibraryLocalGrouping.swift \
     scripts/parser-benchmark/main.swift -o "$work/benchmark"
 "$work/benchmark" "$work/rows.json" "${args[@]+"${args[@]}"}"
