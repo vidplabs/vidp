@@ -509,9 +509,24 @@ enum LibraryScanIndex {
     }
 
     static func absorbPlayback(from provisional: Int64, into original: Int64, in db: Database) throws {
+        // The file identity and the metadata choice are independent. Keep the
+        // original media ID, but carry over a protected assignment in place of
+        // an automatic one. When both are protected, preserve the original.
         try db.execute(sql: """
-            UPDATE media_file SET item_id = coalesce(item_id, (SELECT item_id FROM media_file WHERE id = ?))
-            WHERE id = ?
+            WITH donor AS (
+                SELECT i.id, (i.local_grouping = 0 OR i.locked = 1
+                              OR i.provider IS NOT NULL OR i.match_state = 'manual') AS protected
+                FROM media_file m JOIN item i ON i.id = m.item_id WHERE m.id = ?
+            )
+            UPDATE media_file AS survivor
+            SET item_id = (SELECT id FROM donor)
+            WHERE id = ? AND EXISTS (
+                SELECT 1 FROM donor
+                WHERE survivor.item_id IS NULL OR (donor.protected AND NOT EXISTS (
+                    SELECT 1 FROM item i WHERE i.id = survivor.item_id
+                      AND (i.local_grouping = 0 OR i.locked = 1 OR i.provider IS NOT NULL OR i.match_state = 'manual')
+                ))
+            )
             """, arguments: [provisional, original])
         try LibraryPlaybackStore.mergePlayback(from: provisional, into: original, in: db)
     }
