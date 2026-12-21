@@ -21,7 +21,8 @@ enum LibraryLocalGrouping {
     static func classify(filename: String, folders: [String], hint: Hint = .mixed) -> Result {
         let name = MediaNameParser.parse(filename: filename, folders: folders)
         let kind: Kind
-        if hint == .other || name.isExtra || folders.contains(where: { otherFolders.contains(folderLabel($0)) }) {
+        if hint == .other || name.isExtra || hasPostYearExtraTag(filename, year: name.year)
+            || folders.contains(where: { otherFolders.contains(folderLabel($0)) }) {
             kind = .other
         } else if hint == .movies {
             kind = .movie
@@ -43,12 +44,19 @@ enum LibraryLocalGrouping {
         let basename = (filename as NSString).deletingPathExtension
         let title = NSRegularExpression.escapedPattern(for: name.title)
         let pattern = "^" + title + #"[. _-]*\("# + String(year) + #"\)(?=$|[. _\-\[\(])"#
-        guard let yearToken = basename.range(of: pattern, options: .regularExpression) else { return false }
-        // The parser's explicit year branch can leave a trailer label outside the parsed title.
+        return basename.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    private static func hasPostYearExtraTag(_ filename: String, year: Int?) -> Bool {
+        guard let year else { return false }
+        let basename = (filename as NSString).deletingPathExtension
+        // Inspect only the portion after the marked year; the actual title can contain "Trailer".
+        let yearMarker = #"\("# + String(year) + #"\)(?=$|[. _\-\[\(])"#
+        guard let yearToken = basename.range(of: yearMarker, options: .regularExpression) else { return false }
         return basename[yearToken.upperBound...].range(
             of: #"(?i)(?<![\p{L}\p{N}])(?:trailer|tv[. _-]+spot)(?![\p{L}\p{N}])"#,
             options: .regularExpression
-        ) == nil
+        ) != nil
     }
 
     private static func folderLabel(_ value: String) -> String {

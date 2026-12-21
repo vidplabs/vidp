@@ -78,13 +78,17 @@ final class LibraryScannerTests: XCTestCase {
         }
     }
 
-    func testNoKeyMixedScanRecognizesNumericMoviesOnlyWithExplicitYears() async throws {
+    func testNoKeyMixedScanDistinguishesMoviesFromNumericClipsAndExtras() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")
         let store = LibraryFolderStore(databaseURL: database)
         try await store.add(folder)
         let expected = [
             "1917 (2019).mkv": "movie",
+            "Dune (2021).mkv": "movie",
+            "Dune (2021) trailer.mkv": "other",
+            "Dune (2021) [1080p] TV Spot.mkv": "other",
+            "The Long Long Trailer (1954).mkv": "movie",
             "300 (2006) [1080p].mkv": "movie",
             "300 (2006).mkv": "movie",
             "300 (2006) trailer.mkv": "other",
