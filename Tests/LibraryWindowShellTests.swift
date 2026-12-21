@@ -1,0 +1,384 @@
+// SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import AppKit
+import SwiftUI
+import VidpLibrary
+import XCTest
+@testable import Vidp
+
+final class LibraryWindowShellTests: XCTestCase {
+    @MainActor
+    func testLibraryKeepsSameViewAndPlayerWhenPlaybackStartsAndEnds() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scanner = LibraryScanActions(store: LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite")))
+        let player = NSView()
+        let shell = LibraryWindowShellView(playerContainer: player, scanner: scanner, startLocation: .library) { _ in }
+        let library = try XCTUnwrap(shell.subviews.last)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.contentView = shell
+        defer { window.close() }
+        shell.layoutSubtreeIfNeeded()
+
+        func findNativeSplitView(_ view: NSView) -> NSSplitView? {
+            if let split = view as? NSSplitView { return split }
+            return view.subviews.lazy.compactMap { findNativeSplitView($0) }.first
+        }
+        let split = try XCTUnwrap(findNativeSplitView(library))
+        let sidebar = try XCTUnwrap(split.arrangedSubviews.first)
+        XCTAssertEqual(sidebar.frame.width, 220, accuracy: 1)
+        let detail = try XCTUnwrap(split.arrangedSubviews.last)
+        let fiveCardWidth = 5 * LibraryHomeLayout.posterCard.width + 4 * LibrarySpacing.cardGap
+        XCTAssertGreaterThanOrEqual(detail.frame.width - 2 * LibrarySpacing.contentInset, fiveCardWidth)
+        XCTAssertFalse(library.isHidden)
+        XCTAssertTrue(player.isHidden)
+        XCTAssertEqual(window.toolbarStyle, .unified)
+        XCTAssertEqual(window.minSize.width, LibraryHomeLayout.minimumWindowSize.width)
+        XCTAssertGreaterThanOrEqual(window.minSize.height, LibraryHomeLayout.minimumWindowSize.height)
+        XCTAssertNotNil(window.toolbar)
+        shell.setPlaybackActive(true)
+        XCTAssertTrue(shell.isPlaybackActive)
+        XCTAssertTrue(library.isHidden)
+        XCTAssertFalse(player.isHidden)
+        XCTAssertNil(window.toolbar)
+        shell.setPlaybackActive(false)
+        XCTAssertFalse(shell.isPlaybackActive)
+        XCTAssertFalse(library.isHidden)
+        XCTAssertTrue(player.isHidden)
+        XCTAssertTrue(shell.subviews.last === library)
+        XCTAssertTrue(player.superview === shell)
+        XCTAssertNotNil(window.toolbar)
+    }
+
+    @MainActor
+    func testHomeGeometryMatchesApprovedPreview() async {
+        XCTAssertEqual(LibraryHomeLayout.windowSize, NSSize(width: 1280, height: 720))
+        XCTAssertEqual(LibraryHomeLayout.heroRatio, 16.0 / 9.0)
+        XCTAssertEqual(LibraryHomeLayout.continueCard, CGSize(width: 300, height: 200))
+        XCTAssertEqual(LibraryHomeLayout.posterCard, CGSize(width: 180, height: 270))
+        XCTAssertEqual(LibraryHomeLayout.posterCard.width / LibraryHomeLayout.posterCard.height,
+                       2.0 / 3.0, accuracy: 0.0001)
+    }
+
+    @MainActor
+    func testContentBackdropUsesNativeWindowMaterial() async throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSHostingView(rootView: LibraryNativeWindowBackdrop())
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        func material(in view: NSView) -> NSVisualEffectView? {
+            if let visual = view as? NSVisualEffectView { return visual }
+            return view.subviews.lazy.compactMap { material(in: $0) }.first
+        }
+        let view = try XCTUnwrap(material(in: host))
+        XCTAssertEqual(view.material, .windowBackground)
+        XCTAssertEqual(view.blendingMode, .behindWindow)
+    }
+
+    @MainActor
+    func testLibraryBrowseUsesFullViewportAndSharedSectionGap() async throws {
+        let page = LibraryBrowseLayout {
+            Color(red: 1, green: 0, blue: 0).frame(height: 52)
+            Color(red: 1, green: 0, blue: 0).frame(height: 28)
+            Spacer(minLength: 0)
+        }
+        let renderer = ImageRenderer(content: page.frame(width: 300, height: 400).background(.white))
+        let result = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+        let headerRows = (0..<result.pixelsHigh).filter { y in
+            guard let color = result.colorAt(x: result.pixelsWide / 2, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+            return color.redComponent > 0.8 && color.greenComponent < 0.3
+        }
+        XCTAssertEqual(headerRows, Array(16..<68) + Array(92..<120))
+        let firstRedColumn = (0..<result.pixelsWide).first { x in
+            guard let color = result.colorAt(x: x, y: 35)?.usingColorSpace(.deviceRGB) else { return false }
+            return color.redComponent > 0.8 && color.greenComponent < 0.3
+        }
+        XCTAssertEqual(firstRedColumn, 0)
+    }
+
+    @MainActor
+    func testBrowseScrollViewportReachesWindowEdge() async throws {
+        let page = LibraryBrowseScroll {
+            Color.red.frame(height: 300)
+        }
+        let host = NSHostingView(rootView: page)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 150),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+
+        func scrollView(in view: NSView) -> NSScrollView? {
+            (view as? NSScrollView) ?? view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+        }
+        let scroll = try XCTUnwrap(scrollView(in: host))
+        let frame = host.convert(scroll.bounds, from: scroll)
+        XCTAssertEqual(frame.minX, 0, accuracy: 0.5)
+        XCTAssertEqual(frame.maxX, host.bounds.maxX, accuracy: 0.5)
+    }
+
+    func testShelfPagingOnlyShowsArrowsWhereHiddenContentRemains() {
+        let fitted = LibraryShelfPaging(offset: 0, content: 350, viewport: 400)
+        XCTAssertNil(fitted.target(towardEnd: true))
+        XCTAssertNil(fitted.target(towardEnd: false))
+
+        var overflowing = LibraryShelfPaging(offset: 0, content: 1050, viewport: 400)
+        XCTAssertEqual(overflowing.target(towardEnd: true), 360)
+        XCTAssertNil(overflowing.target(towardEnd: false))
+
+        overflowing.offset = 360
+        XCTAssertEqual(overflowing.target(towardEnd: true), 650)
+        XCTAssertEqual(overflowing.target(towardEnd: false), 0)
+
+        overflowing.offset = 650
+        XCTAssertNil(overflowing.target(towardEnd: true))
+        XCTAssertEqual(overflowing.target(towardEnd: false), 290)
+
+        overflowing.viewport = 1100
+        XCTAssertNil(overflowing.target(towardEnd: true))
+        XCTAssertNil(overflowing.target(towardEnd: false))
+    }
+
+    func testRecentlyAddedWindowMovesAcrossMonthAndYearBoundaries() throws {
+        let iso = ISO8601DateFormatter()
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        func date(_ value: String) throws -> Date { try XCTUnwrap(iso.date(from: value)) }
+
+        let window = LibraryRecentWindow(now: try date("2027-01-03T12:00:00Z"), calendar: calendar)
+        XCTAssertEqual(window.shelf(for: try date("2026-12-27T12:00:00Z")), .thisWeek)
+        XCTAssertEqual(window.shelf(for: try date("2026-12-27T11:59:59Z")), .lastMonth)
+        XCTAssertEqual(window.shelf(for: try date("2026-12-01T00:00:00Z")), .lastMonth)
+        XCTAssertNil(window.shelf(for: try date("2026-11-30T23:59:59Z")))
+        XCTAssertNil(window.shelf(for: try date("2027-01-03T12:01:00Z")))
+
+        let shifted = LibraryRecentWindow(now: try date("2027-01-16T12:00:00Z"), calendar: calendar)
+        XCTAssertEqual(shifted.shelf(for: try date("2027-01-01T00:00:00Z")), .earlierThisMonth)
+        XCTAssertEqual(shifted.shelf(for: try date("2027-01-09T12:00:00Z")), .thisWeek)
+
+        let nextMonth = LibraryRecentWindow(now: try date("2027-02-01T00:00:00Z"), calendar: calendar)
+        XCTAssertNil(nextMonth.shelf(for: try date("2026-12-31T23:59:59Z")))
+    }
+
+    func testVideoCardPillFollowsLibraryClassification() {
+        XCTAssertEqual(LibraryVideoCard.typeLabel(for: "movie"), "Movie")
+        XCTAssertEqual(LibraryVideoCard.typeLabel(for: "episode"), "TV Series")
+        XCTAssertEqual(LibraryVideoCard.typeLabel(for: "other"), "Video")
+        XCTAssertEqual(LibraryVideoCard.typeLabel(for: nil), "Video")
+    }
+
+    @MainActor
+    func testBrowsePosterGridUsesHomePosterSizeAndCardGap() async throws {
+        let size = LibraryHomeLayout.posterCard
+        let grid = LibraryPosterGrid {
+            ForEach(0..<3) { _ in
+                Color(red: 1, green: 0, blue: 0).frame(width: size.width, height: size.height)
+            }
+        }
+        let renderer = ImageRenderer(content: grid.frame(width: 430, height: 540, alignment: .topLeading)
+            .background(.white))
+        let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+        func isRed(_ x: Int, _ y: Int) -> Bool {
+            guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+            return color.redComponent > 0.8 && color.greenComponent < 0.3
+        }
+        XCTAssertTrue(isRed(80, 120))
+        XCTAssertFalse(isRed(199, 120), "The column gap ends at 200")
+        XCTAssertTrue(isRed(200, 120))
+        XCTAssertFalse(isRed(80, 289), "The row gap ends at 290")
+        XCTAssertTrue(isRed(80, 290))
+    }
+
+    @MainActor
+    func testScannedSeriesCollapsesToOnePosterAndBackReturnsToRecentlyAdded() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let media = root.appendingPathComponent("Videos")
+        let season = media.appendingPathComponent("Example Show/Season 02")
+        try FileManager.default.createDirectory(at: season, withIntermediateDirectories: true)
+        let firstSeason = media.appendingPathComponent("Example Show/Season 01")
+        try FileManager.default.createDirectory(at: firstSeason, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for (index, target) in [
+            season.appendingPathComponent("Example Show S02E07.mkv"),
+            season.appendingPathComponent("Example Show S02E03 - Pilot.mkv"),
+            firstSeason.appendingPathComponent("Example Show S01E01.mkv"),
+            media.appendingPathComponent("Example Movie (2024).mkv")
+        ].enumerated() {
+            try Data(repeating: UInt8(index), count: 1_100_000 + index).write(to: target)
+        }
+
+        let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite"))
+        try await store.add(media)
+        _ = try await store.scan()
+        let defaultsName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let session = LibraryPlaybackSession(defaults: defaults, databaseURL: root.appendingPathComponent("Library.sqlite"))
+        session.savePosition(path: season.appendingPathComponent("Example Show S02E03 - Pilot.mkv").path,
+                             position: 600, duration: 1800)
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        let videos = try await store.indexedVideos()
+        XCTAssertEqual(videos.count, 4)
+        let posters = LibraryPosterEntry.grouped(videos)
+        XCTAssertEqual(posters.count, 2)
+        let window = LibraryRecentWindow(now: Date())
+        let tabRows = window.entries(from: videos)
+        let homeEntries = window.flattenedEntries(from: videos)
+        XCTAssertEqual(homeEntries.map(\.id), LibraryRecentWindow.Shelf.allCases.flatMap { tabRows[$0, default: []] }.map(\.id))
+        XCTAssertEqual(Set(homeEntries.map(\.id)), Set(posters.map(\.id)))
+        let later = try XCTUnwrap(Calendar.current.date(byAdding: .month, value: 3, to: Date()))
+        XCTAssertTrue(LibraryRecentWindow(now: later).flattenedEntries(from: videos).isEmpty)
+        let show = try XCTUnwrap(posters.first { $0.showTitle != nil })
+        XCTAssertEqual(show.showTitle, "Example Show")
+        guard case .show(let showID) = show.id else { return XCTFail("Expected a series card") }
+        let episodes = LibraryPosterEntry.episodes(videos, showID: showID)
+        XCTAssertEqual(episodes.map(\.episodeNumber), [1, 3, 7])
+        let seasons = LibrarySeriesPage.seasons(for: episodes)
+        XCTAssertEqual(seasons.map(\.title), ["Season 1", "Season 2"])
+        XCTAssertEqual(seasons.last?.episodes.map(\.episodeNumber), [3, 7])
+        let pilot = try XCTUnwrap(episodes.first { $0.episodeNumber == 3 })
+        XCTAssertEqual(LibrarySeriesPage.episodeName(pilot), "Pilot")
+        XCTAssertEqual(LibrarySeriesPage.episodeNumberLabel(pilot), "Season 2 · Episode 3")
+        let untitled = try XCTUnwrap(episodes.first { $0.episodeNumber == 7 })
+        XCTAssertNil(LibrarySeriesPage.episodeName(untitled))
+        XCTAssertFalse(LibraryVideoCard.isInProgress(untitled))
+        XCTAssertTrue(posters.contains { $0.video.kind == "movie" && $0.showTitle == nil })
+
+        XCTAssertEqual(LibraryVideoCard.timeLeft(pilot), "20 min left")
+        XCTAssertEqual(LibrarySeriesPage.episodeCardLabel(pilot), "Episode 3")
+        let seriesCard = LibraryVideoCard.continueWatching(video: pilot, title: LibrarySeriesPage.episodeCardLabel(pilot), showType: false) {}
+        let homeCard = LibraryVideoCard.continueWatching(video: pilot) {}
+        let seriesImage = try XCTUnwrap(ImageRenderer(content: seriesCard).cgImage)
+        let homeImage = try XCTUnwrap(ImageRenderer(content: homeCard).cgImage)
+        XCTAssertEqual(seriesImage.width, 300)
+        XCTAssertEqual(seriesImage.height, 200)
+        func bottomStrip(of image: CGImage) throws -> Data {
+            let bottom = try XCTUnwrap(image.cropping(to: CGRect(x: 0, y: 150, width: 300, height: 50)))
+            return try XCTUnwrap(NSBitmapImageRep(cgImage: bottom).representation(using: .png, properties: [:]))
+        }
+        XCTAssertEqual(try bottomStrip(of: seriesImage), try bottomStrip(of: homeImage),
+                       "The play icon, progress, and time remaining must render identically")
+
+        var navigation = LibraryNavigation()
+        navigation.select(.recentlyAdded)
+        navigation.openDetail(showID)
+        XCTAssertEqual(navigation.detailID, showID)
+        navigation.goBack()
+        XCTAssertEqual(navigation.destination, .recentlyAdded)
+        XCTAssertNil(navigation.detailID)
+    }
+
+    @MainActor
+    func testPlaybackReturnRefreshesHeroAfterCheckpointWithoutScan() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let media = root.appendingPathComponent("Videos")
+        try FileManager.default.createDirectory(at: media, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let older = media.appendingPathComponent("Older Movie (2020).mkv")
+        let latest = media.appendingPathComponent("Latest Movie (2024).mkv")
+        try Data(repeating: 1, count: 1_100_001).write(to: older)
+        try Data(repeating: 2, count: 1_100_002).write(to: latest)
+        let db = root.appendingPathComponent("Library.sqlite")
+        let defaultsName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let session = LibraryPlaybackSession(defaults: defaults, databaseURL: db)
+        let store = LibraryFolderStore(databaseURL: db)
+        try await store.add(media)
+        _ = try await store.scan()
+        let scanner = LibraryScanActions(store: store)
+        let refreshed = expectation(description: "Playback checkpoint is ready for Home")
+        let observation = scanner.$playbackRevision.dropFirst().sink { _ in refreshed.fulfill() }
+        defer { observation.cancel() }
+
+        session.savePosition(path: older.path, position: 100, duration: 1800)
+        session.savePosition(path: latest.path, position: 1590, duration: 1600)
+        scanner.reloadAfterPlayback(using: session)
+        await fulfillment(of: [refreshed], timeout: 2)
+
+        let videos = try await store.indexedVideos()
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.relativePath, latest.lastPathComponent)
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.isWatched, true)
+        XCTAssertEqual(scanner.revision, 0, "Playback must not trigger a scan")
+        XCTAssertFalse(scanner.isScanning)
+    }
+
+    @MainActor
+    func testTinyPlaybackProgressRendersAsRoundDot() async throws {
+        let tiny = 0.01
+        XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: 0), 0)
+        XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: tiny), 5)
+        XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: 0.5), 19)
+        XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: 1), 38)
+
+        let renderer = ImageRenderer(content: LibraryCardProgressTrack(progress: tiny).background(.black))
+        renderer.scale = 4
+        let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+        func isWhite(_ x: Int, _ y: Int) -> Bool {
+            (bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB)?.redComponent ?? 0) > 0.95
+        }
+        XCTAssertTrue(isWhite(10, 10), "The positive fill must have a visibly white center")
+        XCTAssertFalse(isWhite(0, 0), "Its leading corner should stay rounded")
+        XCTAssertFalse(isWhite(19, 0), "Its trailing corner should stay rounded")
+        XCTAssertFalse(isWhite(23, 10), "A tiny value must not fill beyond the end cap")
+    }
+
+    @MainActor
+    func testHeroButtonKeepsHUDHeightWithMoreSidePadding() async {
+        for (title, symbol) in [("Resume", "play.fill"), ("Play", "play.fill"), ("Add Folder", "plus")] {
+            let button = NSHostingView(rootView: LibraryHeroButton(title: title, symbol: symbol, action: {}))
+            let text = NSHostingView(rootView: Text(title)
+                .font(.system(size: HUDTopBarLayout.supportFont.pointSize, weight: .semibold)))
+            let icon = NSHostingView(rootView: Image(systemName: symbol)
+                .font(.system(size: HUDTopBarLayout.supportFont.pointSize - 1, weight: .semibold)))
+            XCTAssertLessThan(icon.fittingSize.width, HUDTopBarLayout.supportIconSize, title)
+            let expected = text.fittingSize.width + icon.fittingSize.width
+                + HUDTopBarLayout.supportGap + 2 * 18
+            XCTAssertEqual(button.fittingSize.height, HUDTopBarLayout.height, accuracy: 0.01, title)
+            XCTAssertEqual(button.fittingSize.width, expected, accuracy: 1, title)
+        }
+    }
+
+    @MainActor
+    func testShelfArrowsUseTallCapsuleAndOpenChevron() async {
+        let button = NSHostingView(rootView: LibraryFloatingChevron(direction: "right", title: "Next", style: .shelf) {})
+        XCTAssertEqual(button.fittingSize, NSSize(width: 32, height: 56))
+        let path = LibraryShelfChevronShape(pointsRight: true).path(in: CGRect(x: 0, y: 0, width: 12, height: 22))
+        let box = path.boundingRect
+        let angle = 2 * atan((box.height / 2) / box.width) * 180 / .pi
+        XCTAssertEqual(angle, 135, accuracy: 0.01)
+    }
+
+    @MainActor
+    func testSeriesBackSurfaceRetainsApprovedButtonSize() async {
+        let host = NSHostingView(rootView: LibrarySeriesBackButton(action: {}))
+        XCTAssertEqual(host.fittingSize, NSSize(width: 36, height: 36))
+    }
+
+    @MainActor
+    func testPlayerLaunchPreferenceDoesNotHideLibraryAfterReturning() async {
+        let player = NSView()
+        let scanner = LibraryScanActions()
+        let shell = LibraryWindowShellView(playerContainer: player, scanner: scanner, startLocation: .player) { _ in }
+        XCTAssertFalse(player.isHidden)
+        XCTAssertFalse(shell.isPlaybackActive)
+        shell.showLibrary()
+        XCTAssertTrue(player.isHidden)
+        shell.setPlaybackActive(true)
+        shell.setPlaybackActive(false)
+        XCTAssertTrue(player.isHidden)
+    }
+}

@@ -64,20 +64,20 @@ final class PlayerView: NSView {
             systemSymbolName: "arrow.down.doc", accessibilityDescription: "Drop a video file")?
             .withSymbolConfiguration(
                 NSImage.SymbolConfiguration(
-                    pointSize: HomepageEmptyStateStyle.iconPointSize, weight: .regular))
+                    pointSize: PlayerEmptyStateStyle.iconPointSize, weight: .regular))
         iconView.contentTintColor = .secondaryLabelColor
         iconView.imageScaling = .scaleProportionallyUpOrDown
         overlayView.addSubview(iconView)
 
         titleLabel = NSTextField(labelWithString: "Drag & drop a video to play")
         titleLabel.font = .systemFont(
-            ofSize: HomepageEmptyStateStyle.titleFontSize, weight: .medium)
+            ofSize: PlayerEmptyStateStyle.titleFontSize, weight: .medium)
         titleLabel.textColor = .labelColor
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         overlayView.addSubview(titleLabel)
 
         subtitleLabel = NSTextField(labelWithString: "or press \u{2318}O to browse files")
-        subtitleLabel.font = .systemFont(ofSize: HomepageEmptyStateStyle.subtitleFontSize)
+        subtitleLabel.font = .systemFont(ofSize: PlayerEmptyStateStyle.subtitleFontSize)
         subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
         overlayView.addSubview(subtitleLabel)
@@ -87,13 +87,13 @@ final class PlayerView: NSView {
             overlayView.centerYAnchor.constraint(equalTo: centerYAnchor),
             iconView.topAnchor.constraint(equalTo: overlayView.topAnchor),
             iconView.centerXAnchor.constraint(equalTo: overlayView.centerXAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: HomepageEmptyStateStyle.iconViewSize),
-            iconView.heightAnchor.constraint(equalToConstant: HomepageEmptyStateStyle.iconViewSize),
+            iconView.widthAnchor.constraint(equalToConstant: PlayerEmptyStateStyle.iconViewSize),
+            iconView.heightAnchor.constraint(equalToConstant: PlayerEmptyStateStyle.iconViewSize),
             titleLabel.topAnchor.constraint(
-                equalTo: iconView.bottomAnchor, constant: HomepageEmptyStateStyle.verticalSpacing),
+                equalTo: iconView.bottomAnchor, constant: PlayerEmptyStateStyle.verticalSpacing),
             titleLabel.centerXAnchor.constraint(equalTo: overlayView.centerXAnchor),
             subtitleLabel.topAnchor.constraint(
-                equalTo: titleLabel.bottomAnchor, constant: HomepageEmptyStateStyle.verticalSpacing),
+                equalTo: titleLabel.bottomAnchor, constant: PlayerEmptyStateStyle.verticalSpacing),
             subtitleLabel.centerXAnchor.constraint(equalTo: overlayView.centerXAnchor),
             subtitleLabel.bottomAnchor.constraint(equalTo: overlayView.bottomAnchor),
         ])

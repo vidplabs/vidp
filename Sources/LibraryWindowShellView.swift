@@ -1,0 +1,526 @@
+// SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+import VidpLibrary
+
+enum LibraryStartLocation: String {
+    case library, player
+    static let defaultsKey = "libraryStartLocation"
+}
+
+@MainActor
+final class LibraryWindowShellView: NSView {
+    private let playerContainer: NSView
+    private let library: NSHostingView<LibraryShellContent>
+    private let openFiles: ([String]) -> Void
+    private var showingIdlePlayer: Bool
+    private weak var libraryResponder: NSResponder?
+    private var previousMinimum: NSSize?
+    private lazy var libraryToolbar: NSToolbar = {
+        let toolbar = NSToolbar(identifier: "Vidp.LibraryShell")
+        toolbar.allowsUserCustomization = false
+        return toolbar
+    }()
+    private(set) var isPlaybackActive = false
+
+    init(playerContainer: NSView, scanner: LibraryScanActions,
+         startLocation: LibraryStartLocation = LibraryStartLocation(
+            rawValue: UserDefaults.standard.string(forKey: LibraryStartLocation.defaultsKey) ?? ""
+         ) ?? .library,
+         openFiles: @escaping ([String]) -> Void) {
+        self.playerContainer = playerContainer
+        self.openFiles = openFiles
+        showingIdlePlayer = startLocation == .player
+        library = NSHostingView(rootView: LibraryShellContent(scanner: scanner, openFiles: openFiles))
+        super.init(frame: .zero)
+        for surface in [playerContainer, library] {
+            surface.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(surface)
+            NSLayoutConstraint.activate([
+                surface.leadingAnchor.constraint(equalTo: leadingAnchor),
+                surface.trailingAnchor.constraint(equalTo: trailingAnchor),
+                surface.topAnchor.constraint(equalTo: topAnchor),
+                surface.bottomAnchor.constraint(equalTo: bottomAnchor),
+            ])
+        }
+        registerForDraggedTypes([.fileURL])
+        updateVisibility()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    func setPlaybackActive(_ active: Bool) {
+        let wasPlaying = isPlaybackActive
+        if active && !wasPlaying && !library.isHidden { libraryResponder = window?.firstResponder }
+        isPlaybackActive = active
+        if !active && wasPlaying { showingIdlePlayer = false }
+        updateVisibility()
+        if !active, wasPlaying, let responder = libraryResponder { window?.makeFirstResponder(responder) }
+    }
+
+    func showLibrary() {
+        guard !isPlaybackActive else { return }
+        showingIdlePlayer = false
+        updateVisibility()
+    }
+
+    func showIdlePlayer() {
+        guard !isPlaybackActive else { return }
+        showingIdlePlayer = true
+        updateVisibility()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateVisibility()
+    }
+
+    private func updateVisibility() {
+        let showPlayer = isPlaybackActive || showingIdlePlayer
+        playerContainer.isHidden = !showPlayer
+        library.isHidden = showPlayer
+        guard let window else { return }
+        if showPlayer, window.toolbar === libraryToolbar {
+            window.toolbar = nil
+            if let previousMinimum { window.minSize = previousMinimum }
+            previousMinimum = nil
+        } else if !showPlayer, window.toolbar !== libraryToolbar {
+            previousMinimum = window.minSize
+            window.toolbar = libraryToolbar
+            window.toolbarStyle = .unified
+            window.minSize = LibraryHomeLayout.minimumWindowSize
+        }
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        library.isHidden || draggedPaths(sender).isEmpty ? [] : .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let paths = draggedPaths(sender)
+        guard !library.isHidden, !paths.isEmpty else { return false }
+        openFiles(paths)
+        return true
+    }
+
+    private func draggedPaths(_ sender: NSDraggingInfo) -> [String] {
+        let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
+                                                        options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        return urls.filter {
+            (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true ||
+                (UTType(filenameExtension: $0.pathExtension)?.conforms(to: .movie) ?? false) ||
+                ["mkv", "webm", "avi"].contains($0.pathExtension.lowercased())
+        }.map(\.path)
+    }
+}
+
+private struct LibraryShellContent: View {
+    @ObservedObject var scanner: LibraryScanActions
+    let openFiles: ([String]) -> Void
+    @State private var navigation = LibraryNavigation()
+    @State private var folders: [LibraryFolderStore.Folder] = []
+    @State private var videos: [LibraryFolderStore.IndexedVideo] = []
+    @State private var query = ""
+    @State private var selectedGenre: String?
+    @State private var homeOffset: CGFloat = 0
+    @State private var heroHeight: CGFloat = 0
+    @State private var seriesHeroHeight: CGFloat = 0
+    @State private var seriesOffset: CGFloat = 0
+    @State private var sort = Sort.recent
+    @State private var pendingRemoval: LibraryFolderStore.Folder?
+    @State private var errorMessage: String?
+    @StateObject private var edits = LibrarySettingsEdits()
+
+    private struct RefreshKey: Equatable {
+        let scan: Int
+        let playback: Int
+    }
+
+    private enum Sort: String, CaseIterable { case recent = "Date Added", title = "Title", year = "Release Year" }
+    private var needsReviewCount: Int { videos.filter(\.needsReview).count }
+    private var folder: LibraryFolderStore.Folder? {
+        guard case .folder(let id) = navigation.destination else { return nil }
+        return folders.first { $0.id == id }
+    }
+    private var canAddFolder: Bool { !edits.isBusy && !scanner.isScanning }
+    private var genreNames: [String] { Set(videos.flatMap(\.genres)).sorted() }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            LibraryNativeWindowBackdrop().ignoresSafeArea(edges: .top)
+            if navigation.detailID != nil || (navigation.destination == .home && heroHeight > 0) {
+                LibraryHeroArtwork()
+                    .frame(height: navigation.detailID != nil ? seriesHeroHeight : heroHeight)
+                    .offset(y: -(navigation.detailID != nil ? seriesOffset : homeOffset))
+                    .accessibilityHidden(true)
+                    .allowsHitTesting(false)
+                    .ignoresSafeArea(edges: .top)
+            }
+            NavigationSplitView {
+                sidebar.navigationSplitViewColumnWidth(ideal: 220)
+            } detail: {
+                detailContent
+                    .ignoresSafeArea(edges: .top)
+            }
+            .toolbar(removing: .sidebarToggle)
+        }
+        // The native split view extends into the title bar; clipping this stack
+        // would cut off that region, including the first sidebar rows.
+        .task(id: RefreshKey(scan: scanner.revision, playback: scanner.playbackRevision)) { await refresh() }
+        .alert("Library", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
+            Button("OK") { errorMessage = nil }
+        } message: { Text(errorMessage ?? "") }
+        .confirmationDialog("Remove folder from Library?", isPresented: Binding(
+            get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
+        ), presenting: pendingRemoval) { folder in
+            Button("Remove \(folder.name)", role: .destructive) {
+                edits.enqueue {
+                    do { try await scanner.store.remove(folder.id); await refresh() }
+                    catch { errorMessage = error.localizedDescription }
+                }
+            }
+        } message: { _ in Text("The files and playback history stay on your Mac.") }
+    }
+
+    private var detailContent: some View {
+        ZStack(alignment: .topLeading) {
+            if let showID = navigation.detailID {
+                LibraryNativeWindowBackdrop()
+                LibrarySeriesPage(episodes: LibraryPosterEntry.episodes(videos, showID: showID),
+                                  heroHeight: $seriesHeroHeight, scrollOffset: $seriesOffset,
+                                  canPlay: canPlay, play: play, back: { navigation.goBack() })
+                    .id(showID)
+            } else if navigation.destination == .home {
+                LibraryNativeWindowBackdrop()
+                LibraryHomeView(videos: videos, hasFolders: !folders.isEmpty, canAddFolder: canAddFolder,
+                                heroHeight: $heroHeight, scrollOffset: $homeOffset,
+                                play: play, addFolder: chooseFolder, openShow: openShow)
+            } else if navigation.destination == .recentlyAdded && !folders.isEmpty {
+                LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openShow: openShow)
+            } else {
+                nonHomeContent
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var nonHomeContent: some View {
+        LibraryBrowseLayout {
+            if selectedGenre != nil || folder != nil {
+                contextualActions.padding(.horizontal, LibrarySpacing.contentInset)
+            }
+            if navigation.destination == .search {
+                searchInput.padding(.horizontal, LibrarySpacing.contentInset)
+            }
+            if navigation.destination == .genres && selectedGenre == nil && !genreNames.isEmpty {
+                List(genreNames, id: \.self) { genre in
+                    Button(genre) { selectedGenre = genre }.libraryActionCursor()
+                }
+                .scrollContentBackground(.hidden)
+                .contentMargins(.horizontal, LibrarySpacing.contentInset, for: .scrollContent)
+            } else if !displayedVideos.isEmpty {
+                LibraryBrowseScroll {
+                    VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
+                        HStack { Spacer(); sortMenu }
+                        LibraryPosterGrid {
+                            ForEach(LibraryPosterEntry.grouped(displayedVideos)) { entry in
+                                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, canPlay: canPlay(entry.video)) {
+                                    if case .show(let showID) = entry.id { openShow(showID) }
+                                    else { play(entry.video) }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if navigation.destination == .search && folders.isEmpty {
+                VStack(alignment: .leading, spacing: LibrarySpacing.controlGap) {
+                    Text("Add a folder to search your videos.").foregroundStyle(.secondary)
+                    Button("Add Folder", systemImage: "plus", action: chooseFolder)
+                        .libraryActionCursor()
+                        .disabled(!canAddFolder)
+                }
+                .padding(.horizontal, LibrarySpacing.contentInset)
+                Spacer(minLength: 0)
+            } else if navigation.destination == .search && searchQuery.isEmpty {
+                Spacer(minLength: 0)
+            } else {
+                ContentUnavailableView {
+                    Label(emptyTitle, systemImage: emptyIcon)
+                } description: {
+                    if let emptyGuidance { Text(emptyGuidance) }
+                } actions: {
+                    if emptyGuidance != nil {
+                        Button("Add Folder", systemImage: "plus", action: chooseFolder)
+                            .libraryActionCursor()
+                            .disabled(!canAddFolder)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.horizontal, LibrarySpacing.contentInset)
+            }
+        }
+    }
+
+    private func canPlay(_ video: LibraryFolderStore.IndexedVideo) -> Bool {
+        video.isOnline && folders.contains { $0.id == video.folderID && $0.isAvailable }
+    }
+
+    private func openShow(_ showID: Int64) {
+        seriesOffset = 0
+        seriesHeroHeight = 0
+        navigation.openDetail(showID)
+    }
+
+    private var searchQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var searchInput: some View {
+        HStack(spacing: LibrarySpacing.controlGap) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField("Search movies, TV shows, and filenames", text: $query)
+                .textFieldStyle(.plain)
+                .accessibilityLabel("Search Library")
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .libraryActionCursor()
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .font(.title3)
+        .padding(.horizontal, 16)
+        .frame(minHeight: 52)
+        .modifier(LibrarySearchSurface())
+    }
+
+    private var sidebar: some View {
+        LibrarySidebar(selected: Binding(
+            get: { navigation.destination }, set: { requested in
+                guard let requested, requested != navigation.destination else { return }
+                selectedGenre = nil
+                homeOffset = 0
+                navigation.select(requested)
+            }
+        ), folders: folders.map { .init(id: $0.id, name: $0.name, isAvailable: $0.isAvailable) },
+        needsReviewCount: needsReviewCount, canAddFolder: canAddFolder, addFolder: chooseFolder)
+    }
+
+    private var contextualActions: some View {
+        HStack(spacing: LibrarySpacing.controlGap) {
+            if selectedGenre != nil {
+                Button { selectedGenre = nil } label: { Image(systemName: "chevron.left") }
+                    .libraryActionCursor()
+                    .accessibilityLabel("Back to genres")
+            }
+            Text(selectedGenre ?? folder?.name ?? "").font(.headline)
+                .lineLimit(1).accessibilityAddTraits(.isHeader)
+            Spacer()
+            if let folder {
+                Button { scanner.scan(folder.id) } label: { Image(systemName: "arrow.clockwise") }
+                    .libraryActionCursor()
+                    .accessibilityLabel("Rescan \(folder.name)")
+                    .disabled(scanner.isScanning || edits.isBusy || !folder.isAvailable)
+                Button { pendingRemoval = folder } label: { Image(systemName: "minus.circle") }
+                    .libraryActionCursor()
+                    .accessibilityLabel("Remove \(folder.name)")
+                    .disabled(scanner.isScanning || edits.isBusy)
+            }
+        }
+        .frame(minHeight: 28)
+    }
+
+    private var sortMenu: some View {
+        Menu {
+            Picker("Sort by", selection: $sort) {
+                ForEach(Sort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+        } label: {
+            Label("Sort", systemImage: "arrow.up.arrow.down")
+        }
+        .libraryActionCursor()
+        .accessibilityLabel("Sort videos")
+    }
+
+    private var emptyTitle: String {
+        if let folder, !folder.isAvailable { return "Folder is offline" }
+        switch navigation.destination {
+        case .recentlyAdded: return "No recently added videos"
+        case .movies: return "No movies yet"
+        case .tvShows: return "No TV shows yet"
+        case .otherVideos: return "No other videos yet"
+        case .genres: return selectedGenre == nil ? "No genres yet" : "No videos in this genre"
+        case .needsReview: return "Nothing to review"
+        case .search: return "No results"
+        default: return "No videos"
+        }
+    }
+
+    private var emptyGuidance: String? {
+        switch navigation.destination {
+        case .movies: return "Add a folder that contains movies."
+        case .tvShows: return "Add a folder that contains TV shows."
+        case .recentlyAdded, .otherVideos: return "Add a folder to bring in more videos."
+        case .genres, .needsReview: return folders.isEmpty ? "Add a folder to get started." : nil
+        default: return nil
+        }
+    }
+
+    private var emptyIcon: String {
+        switch navigation.destination {
+        case .recentlyAdded: "clock"
+        case .tvShows: "tv"
+        case .search: "magnifyingglass"
+        case .genres: "square.grid.2x2"
+        case .needsReview: "checkmark.circle"
+        case .folder: "folder"
+        default: "film"
+        }
+    }
+
+    private var displayedVideos: [LibraryFolderStore.IndexedVideo] {
+        let search = searchQuery
+        let filtered = videos.filter { video in
+            switch navigation.destination {
+            case .home, .recentlyAdded: true
+            case .movies: video.kind == "movie"
+            case .tvShows: video.kind == "episode"
+            case .otherVideos: video.kind == "other"
+            case .genres: selectedGenre.map(video.genres.contains) ?? false
+            case .needsReview: video.needsReview
+            case .folder(let id): video.folderID == id
+            case .search:
+                !search.isEmpty && [video.title, video.showTitle ?? "", video.relativePath]
+                    .contains { $0.localizedStandardContains(search) }
+            }
+        }
+        switch sort {
+        case .recent: return filtered
+        case .title: return filtered.sorted { lhs, rhs in
+            let order = (lhs.showTitle ?? lhs.title).localizedStandardCompare(rhs.showTitle ?? rhs.title)
+            return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
+        }
+        case .year: return filtered.sorted { lhs, rhs in
+            let left = lhs.year ?? Int.min, right = rhs.year ?? Int.min
+            return left == right ? lhs.id < rhs.id : left > right
+        }
+        }
+    }
+
+    private func play(_ video: LibraryFolderStore.IndexedVideo) {
+        let components = video.relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        guard video.isOnline, !components.isEmpty,
+              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return }
+        Task {
+            do {
+                let current = try await scanner.store.folders()
+                guard let folder = current.first(where: { $0.id == video.folderID && $0.isAvailable }) else {
+                    await refresh()
+                    return
+                }
+                let base = URL(fileURLWithPath: folder.path, isDirectory: true).resolvingSymlinksInPath()
+                let file = base.appendingPathComponent(video.relativePath).resolvingSymlinksInPath()
+                guard file.path.hasPrefix(base.path == "/" ? "/" : base.path + "/") else { return }
+                openFiles([file.path])
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func chooseFolder() {
+        guard !edits.isBusy, !scanner.isScanning, let window = NSApp.keyWindow else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.prompt = "Add"
+        panel.beginSheetModal(for: window) { response in
+            guard response == .OK, let url = panel.url else { return }
+            edits.enqueue {
+                do {
+                    try await scanner.store.add(url)
+                    await refresh()
+                    scanner.scan()
+                } catch { errorMessage = error.localizedDescription }
+            }
+        }
+    }
+
+    private func refresh() async {
+        do {
+            let updatedFolders = try await scanner.store.folders()
+            let updatedVideos = try await scanner.store.indexedVideos()
+            guard !Task.isCancelled else { return }
+            folders = updatedFolders
+            videos = updatedVideos
+            navigation.reconcile(folders: Set(updatedFolders.map(\.id)), needsReviewCount: needsReviewCount)
+        } catch {
+            if !Task.isCancelled { errorMessage = error.localizedDescription }
+        }
+    }
+}
+
+
+private struct LibrarySearchSurface: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content.glassEffect(.regular, in: Capsule())
+        } else {
+            content.background(.regularMaterial, in: Capsule())
+        }
+    }
+}
+
+struct LibraryPosterGrid<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let width = LibraryHomeLayout.posterCard.width
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: width, maximum: width), spacing: LibrarySpacing.cardGap)],
+                  alignment: .leading, spacing: LibrarySpacing.cardGap, content: content)
+    }
+}
+
+/// Put margins on the scrolling content, not the viewport or scroll indicator.
+struct LibraryBrowseScroll<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ScrollView(content: content)
+            .contentMargins(.horizontal, LibrarySpacing.contentInset, for: .scrollContent)
+            .contentMargins(.bottom, LibrarySpacing.verticalInset, for: .scrollContent)
+    }
+}
+
+/// Browse views share the vertical spacing of Home’s shelves without a reserved toolbar.
+struct LibraryBrowseLayout<Content: View>: View {
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: LibrarySpacing.sectionGap) { content }
+            .padding(.top, LibrarySpacing.verticalInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+
+/// Use the same native window material as the approved preview.
+struct LibraryNativeWindowBackdrop: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .windowBackground
+        view.blendingMode = .behindWindow
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
+}

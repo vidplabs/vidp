@@ -7,6 +7,32 @@ import XCTest
 @testable import VidpLibrary
 
 final class LibraryScannerTests: XCTestCase {
+    func testDebugBookmarkRecoveryRetriesOnlyScopedDecodeFailure() throws {
+        let target = URL(fileURLWithPath: "/example/library")
+        let decodeError = CocoaError(.fileReadCorruptFile)
+        var attempts: [URL.BookmarkResolutionOptions] = []
+        func resolve(_ options: URL.BookmarkResolutionOptions) throws -> (URL, Bool) {
+            attempts.append(options)
+            if options.contains(.withSecurityScope) { throw decodeError }
+            return (target, false)
+        }
+
+        let resolved = try LibraryFolderStore.resolveBookmark(scoped: true, allowsOrdinaryFallback: true, resolver: resolve)
+        XCTAssertEqual(resolved.0, target)
+        XCTAssertEqual(attempts, [[.withoutUI, .withoutMounting, .withSecurityScope], [.withoutUI, .withoutMounting]])
+
+        attempts.removeAll()
+        XCTAssertThrowsError(try LibraryFolderStore.resolveBookmark(scoped: true, allowsOrdinaryFallback: false, resolver: resolve))
+        XCTAssertEqual(attempts.count, 1)
+
+        attempts.removeAll()
+        XCTAssertThrowsError(try LibraryFolderStore.resolveBookmark(scoped: true, allowsOrdinaryFallback: true) { options in
+            attempts.append(options)
+            throw CocoaError(.fileReadNoPermission)
+        })
+        XCTAssertEqual(attempts.count, 1)
+    }
+
     private func fixture() throws -> (URL, URL) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let videos = root.appendingPathComponent("Movies")
@@ -41,6 +67,64 @@ final class LibraryScannerTests: XCTestCase {
         XCTAssertTrue(result.complete)
         XCTAssertEqual(Set(result.files.map(\.path)), ["Film.MP4", "Nested/film.mkv"])
         XCTAssertTrue(result.files.allSatisfy { $0.fingerprint != nil })
+    }
+
+    func testIndexedBrowseKeepsOnlyRegisteredPresentAndOfflineFiles() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        for path in ["Dune (2021).mkv", "Offline.mkv", "Missing.mkv"] {
+            try video(folder.appendingPathComponent(path))
+        }
+        _ = try await store.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            try db.execute(sql: """
+                UPDATE media_file SET state = 'offline' WHERE rel_path = 'Offline.mkv';
+                UPDATE media_file SET state = 'missing' WHERE rel_path = 'Missing.mkv';
+                INSERT INTO media_file (rel_path, state, added_at) VALUES ('/tmp/Standalone.mkv', 'present', 0);
+                """)
+        }
+        let rows = try await store.indexedVideos()
+        XCTAssertEqual(Set(rows.map(\.relativePath)), ["Dune (2021).mkv", "Offline.mkv"])
+        XCTAssertEqual(rows.first { $0.relativePath == "Dune (2021).mkv" }?.title, "Dune")
+        XCTAssertEqual(rows.first { $0.relativePath == "Dune (2021).mkv" }?.year, 2021)
+        XCTAssertEqual(rows.first { $0.relativePath == "Offline.mkv" }?.isOnline, false)
+    }
+
+    func testRecentDatePrefersFinderMetadataWithoutChangingImportDate() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        try video(folder.appendingPathComponent("Movie.mp4"))
+        try video(folder.appendingPathComponent("No Date.mp4"))
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let row = try await pool.read { db -> (Int64, String, Data) in
+            let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT id, last_known_path, bookmark FROM library_folder"))
+            return (row[0], row[1], row[2])
+        }
+        let walk = try LibraryScanWalk.walk(.init(id: row.0, url: folder, volume: nil), control: LibraryScanControl())
+        let historical = Date(timeIntervalSince1970: 1_700_000_000)
+        let imported = Date(timeIntervalSince1970: 1_760_000_000)
+        let files = walk.files.map { file -> LibraryScanWalk.File in
+            var file = file
+            file.finderAddedAt = file.path == "Movie.mp4" ? historical.timeIntervalSince1970 : nil
+            return file
+        }
+        let scan = LibraryScanWalk.Result(root: walk.root, reachable: true, complete: true, files: files)
+        try await pool.write { db in
+            _ = try LibraryScanIndex.apply([.init(result: scan, registeredPath: row.1, bookmark: row.2)],
+                                           at: imported, in: db)
+        }
+
+        let indexed = try await store.indexedVideos()
+        let withDate = try XCTUnwrap(indexed.first { $0.relativePath == "Movie.mp4" })
+        let withoutDate = try XCTUnwrap(indexed.first { $0.relativePath == "No Date.mp4" })
+        XCTAssertEqual(withDate.addedAt, imported)
+        XCTAssertEqual(withDate.recentAddedAt, historical)
+        XCTAssertEqual(withoutDate.recentAddedAt, imported)
     }
 
     func testNoKeyScanPersistsMoviesShowsSpecialsAndOtherVideos() async throws {

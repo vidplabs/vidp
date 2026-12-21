@@ -7,6 +7,7 @@ import XCTest
 final class LibraryNavigationTests: XCTestCase {
     func testSidebarSelectionDoesNotCreateHistory() {
         var navigation = LibraryNavigation()
+        XCTAssertEqual(navigation.destination, .home)
         navigation.select(.movies)
         navigation.select(.tvShows)
         XCTAssertFalse(navigation.canGoBack)

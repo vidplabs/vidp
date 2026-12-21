@@ -50,10 +50,15 @@ final class LibrarySettingsEdits: ObservableObject {
 
 @MainActor
 final class LibraryScanActions: ObservableObject {
-    let store = LibraryFolderStore()
+    let store: LibraryFolderStore
+
+    init(store: LibraryFolderStore = LibraryFolderStore()) {
+        self.store = store
+    }
     @Published private(set) var isScanning = false
     @Published private(set) var isPaused = false
     @Published private(set) var revision = 0
+    @Published private(set) var playbackRevision = 0
     @Published private(set) var summary: String?
     private var control: LibraryScanControl?
     private var queuedAll = false
@@ -88,6 +93,13 @@ final class LibraryScanActions: ObservableObject {
         }
     }
 
+    /// Refresh shelves after the final checkpoint, without rescanning any folders.
+    func reloadAfterPlayback(using session: LibraryPlaybackSession) {
+        session.flush { [weak self] in
+            DispatchQueue.main.async { self?.playbackRevision += 1 }
+        }
+    }
+
     func togglePause() {
         guard let control else { return }
         isPaused.toggle()
@@ -108,6 +120,7 @@ private struct LibrarySettingsView: View {
     @State private var showsError = false
     @State private var pendingRemoval: LibraryFolderStore.Folder?
     @State private var dropTarget = false
+    @AppStorage(LibraryStartLocation.defaultsKey) private var startLocation = LibraryStartLocation.library
     @StateObject private var edits = LibrarySettingsEdits()
     private var busy: Bool { edits.isBusy }
 
@@ -119,6 +132,11 @@ private struct LibrarySettingsView: View {
                     .accessibilityAddTraits(.isHeader)
                 Text("Vidp only looks in folders you add. Removing a folder doesn’t delete its files or playback history.")
                     .foregroundStyle(.secondary)
+
+                Picker("Start in", selection: $startLocation) {
+                    Text("Library Home").tag(LibraryStartLocation.library)
+                    Text("Player").tag(LibraryStartLocation.player)
+                }
 
                 GroupBox("Folders") {
                     VStack(alignment: .leading, spacing: 10) {

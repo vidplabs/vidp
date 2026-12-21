@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import AppKit
 import SwiftUI
 
-/// Standard macOS sidebar selection and keyboard behavior. The parent owns
-/// navigation and folder actions; the sidebar never opens a file or changes grants.
+/// System sidebar rows; the parent owns navigation and folder actions.
 struct LibrarySidebar: View {
     struct Folder: Identifiable {
         let id: Int64
@@ -15,9 +15,21 @@ struct LibrarySidebar: View {
     @Binding var selected: LibraryDestination?
     let folders: [Folder]
     let needsReviewCount: Int
+    var canAddFolder = true
     let addFolder: () -> Void
 
     var body: some View {
+        if #available(macOS 26, *) {
+            // Replace the system title-bar inset for the list only.
+            sidebarList
+                .safeAreaPadding(.top, 50)
+                .ignoresSafeArea(edges: .top)
+        } else {
+            sidebarList
+        }
+    }
+
+    private var sidebarList: some View {
         List(selection: $selected) {
             row(.search)
             row(.home)
@@ -32,10 +44,9 @@ struct LibrarySidebar: View {
                         .tag(LibraryDestination.folder(folder.id))
                         .accessibilityHint(folder.isAvailable ? "" : "Folder is offline")
                 }
-                Button(action: addFolder) {
-                    Label("Add Folder…", systemImage: "plus")
-                }
-                .buttonStyle(.borderless)
+                Button("Add Folder…", systemImage: "plus", action: addFolder)
+                    .selectionDisabled()
+                    .disabled(!canAddFolder)
             }
         }
         .listStyle(.sidebar)
@@ -45,15 +56,25 @@ struct LibrarySidebar: View {
     @ViewBuilder
     private func row(_ destination: LibraryDestination) -> some View {
         if let label = destination.sidebarLabel {
-            if destination == .needsReview {
-                Label(label.title, systemImage: label.symbol)
-                    .badge(needsReviewCount)
-                    .tag(destination)
-            } else {
-                Label(label.title, systemImage: label.symbol)
-                    .tag(destination)
-            }
+            Label(label.title, systemImage: label.symbol)
+                .badge(destination == .needsReview ? needsReviewCount : 0)
+                .tag(destination)
         }
+    }
+}
+
+private struct LibraryActionCursor: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        content.pointerStyle(isEnabled ? .link : nil)
+    }
+}
+
+extension View {
+    /// Only enabled actions get the hand; SwiftUI restores native cursors outside the action.
+    func libraryActionCursor() -> some View {
+        modifier(LibraryActionCursor())
     }
 }
 
