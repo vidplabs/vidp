@@ -158,12 +158,22 @@ final class LibraryScannerTests: XCTestCase {
             return id
         }
         _ = try await store.scan()
-        let rows = try await store.indexedVideos()
-        let row = try XCTUnwrap(rows.first)
-        XCTAssertEqual(row.id, mediaID)
-        XCTAssertEqual(row.showTitle, "Example Show 2099")
-        XCTAssertEqual(row.displayYear, 2026)
-        XCTAssertEqual(row.resumePosition, 42)
+        try await pool.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT m.id AS media_id, s.title AS show_title,
+                       COALESCE(s.year, i.year) AS display_year, p.position
+                FROM media_file m
+                JOIN item i ON i.id = m.item_id
+                JOIN show s ON s.id = i.show_id
+                LEFT JOIN playback_state p ON p.media_file_id = m.id
+                """)
+            XCTAssertEqual(rows.count, 1)
+            let row = try XCTUnwrap(rows.first)
+            XCTAssertEqual(row["media_id"] as Int64, mediaID)
+            XCTAssertEqual(row["show_title"] as String, "Example Show 2099")
+            XCTAssertEqual(row["display_year"] as Int?, 2026)
+            XCTAssertEqual(row["position"] as Double?, 42)
+        }
     }
 
     func testMovePreservesMediaIDAndPlaybackPosition() async throws {
