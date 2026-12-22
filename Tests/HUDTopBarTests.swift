@@ -3,6 +3,7 @@
 
 import AppKit
 import XCTest
+import VidpLibrary
 @testable import Vidp
 
 final class HUDTopBarTests: XCTestCase {
@@ -167,6 +168,52 @@ final class HUDTopBarTests: XCTestCase {
             hud.onBack = { closeCount += 1 }
             try XCTUnwrap(buttons.last).performClick(nil)
             XCTAssertEqual(closeCount, 1)
+        }
+    }
+
+    @MainActor
+    func testLibraryToolbarTransitionRelayoutsHUDTitle() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let player = NSView()
+        let hud = HUDOverlayView(frame: .zero)
+        hud.translatesAutoresizingMaskIntoConstraints = false
+        player.addSubview(hud)
+        NSLayoutConstraint.activate([
+            hud.leadingAnchor.constraint(equalTo: player.leadingAnchor), hud.trailingAnchor.constraint(equalTo: player.trailingAnchor),
+            hud.topAnchor.constraint(equalTo: player.topAnchor), hud.bottomAnchor.constraint(equalTo: player.bottomAnchor)
+        ])
+        let shell = LibraryWindowShellView(playerContainer: player, scanner: LibraryScanActions(store: LibraryFolderStore(databaseURL: root.appendingPathComponent("library.sqlite"))), startLocation: .library) { _ in }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1220, height: 720),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        let controller = NSViewController()
+        controller.view = shell
+        window.contentViewController = controller
+        defer { hud.setFileLoaded(false); window.close() }
+        let title = try XCTUnwrap(hud.subviews.compactMap { $0 as? HUDMetadataCapsule }.first)
+        for size in [NSSize(width: 1200, height: 560), NSSize(width: 980, height: 680), NSSize(width: 1200, height: 560)] {
+            hud.setFileLoaded(false)
+            shell.setPlaybackActive(false)
+            window.setContentSize(NSSize(width: 1220, height: 720))
+            shell.layoutSubtreeIfNeeded()
+            hud.layoutSubtreeIfNeeded()
+            hud.setMediaMetadata(MediaNameParser.parse(filename: "Example.mkv"), fallbackTitle: "Example")
+            shell.setPlaybackActive(true)
+            window.setContentSize(size)
+            hud.setFileLoaded(true)
+            hud.setPaused(true)
+            shell.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(250))
+            let depth = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
+                .compactMap { window.standardWindowButton($0) }
+                .filter { !$0.isHiddenOrHasHiddenAncestor }
+                .map { hud.bounds.maxY - $0.convert($0.bounds, to: hud).minY }.max()
+            let expected = HUDTopBarLayout(width: hud.bounds.width, trafficLightsDepth: depth).topInset
+            XCTAssertEqual(hud.bounds.maxY - title.frame.maxY, expected, accuracy: 0.5, "Settled playback size: \(size)")
         }
     }
 
