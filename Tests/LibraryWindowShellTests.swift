@@ -186,6 +186,17 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertNil(LibraryDisplayMetadata.range([]))
     }
 
+    func testGeneratedPosterStyleIsStableAndVaried() {
+        XCTAssertEqual(LibraryPosterStyle.backgroundCount, 108)
+        let movie = LibraryPosterStyle(mediaID: 21)
+        XCTAssertEqual(movie, LibraryPosterStyle(mediaID: 21))
+        XCTAssertEqual(LibraryPosterStyle(mediaID: 22, showID: 9),
+                       LibraryPosterStyle(mediaID: 23, showID: 9))
+        let styles = (1...1500).map { LibraryPosterStyle(mediaID: Int64($0)) }
+        XCTAssertEqual(Set(styles.map(\.backgroundIndex)).count, 108)
+        XCTAssertEqual(Set(styles.map(\.fontIndex)).count, 4)
+    }
+
     func testVideoCardPillFollowsLibraryClassification() {
         XCTAssertEqual(LibraryVideoCard.typeLabel(for: "movie"), "Movie")
         XCTAssertEqual(LibraryVideoCard.typeLabel(for: "episode"), "TV Series")
@@ -364,6 +375,8 @@ final class LibraryWindowShellTests: XCTestCase {
         videos = try await store.indexedVideos()
         let queued = try XCTUnwrap(LibraryContinueWatchingEntry.entries(from: videos).first)
         XCTAssertEqual(queued.video.id, next.id)
+        XCTAssertEqual(queued.title, next.showTitle)
+        XCTAssertEqual(queued.episodeLabel, "S2 E1")
         XCTAssertEqual(queued.activity.id, episode4.id)
         XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.id, next.id)
         XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.id, next.id)

@@ -119,11 +119,15 @@ struct LibraryContinueWatchingEntry: Identifiable {
     let activity: Video
 
     var title: String? {
-        guard case .show = id, let showTitle = video.showTitle else { return nil }
-        let episode = video.episodeNumber.map { number in
+        guard case .show = id else { return nil }
+        return video.showTitle
+    }
+
+    var episodeLabel: String? {
+        guard case .show = id else { return nil }
+        return video.episodeNumber.map { number in
             video.seasonNumber.map { "S\($0) E\(number)" } ?? "Episode \(number)"
         }
-        return [showTitle, episode].compactMap { $0 }.joined(separator: " · ")
     }
 
     static func entries(from videos: [Video]) -> [Self] {
@@ -150,13 +154,21 @@ struct LibraryContinueWatchingEntry: Identifiable {
 }
 
 struct LibraryHeroArtwork: View {
+    var posterStyle: LibraryPosterStyle? = nil
+
     var body: some View {
         ZStack {
-            LinearGradient(colors: [Color(red: 0.19, green: 0.27, blue: 0.30),
-                                    Color(nsColor: .windowBackgroundColor)],
-                           startPoint: .topTrailing, endPoint: .bottomLeading)
-            LinearGradient(colors: [.black.opacity(0.72), .clear],
-                           startPoint: .bottomLeading, endPoint: .topTrailing)
+            if let posterStyle {
+                posterStyle.heroBackground
+                LinearGradient(colors: [.black.opacity(0.4), .clear],
+                               startPoint: .bottomLeading, endPoint: .bottomTrailing)
+            } else {
+                LinearGradient(colors: [Color(red: 0.19, green: 0.27, blue: 0.30),
+                                        Color(nsColor: .windowBackgroundColor)],
+                               startPoint: .topTrailing, endPoint: .bottomLeading)
+                LinearGradient(colors: [.black.opacity(0.72), .clear],
+                               startPoint: .bottomLeading, endPoint: .topTrailing)
+            }
         }
         .clipped()
         .accessibilityHidden(true)
@@ -193,8 +205,8 @@ struct LibraryHomeView: View {
     }
 
     var body: some View {
-        LibraryHeroPage(heroHeight: $heroHeight, scrollOffset: $scrollOffset) {
-            LibraryHeroCopy(title: hero?.showTitle ?? hero?.title ?? "Your Library") {
+        LibraryHeroPage(heroHeight: $heroHeight, scrollOffset: $scrollOffset, posterStyle: hero.map(LibraryPosterStyle.init(video:))) {
+            LibraryHeroCopy(title: hero?.showTitle ?? hero?.title ?? "Your Library", posterStyle: hero.map(LibraryPosterStyle.init(video:))) {
                 if let hero {
                     LibraryHeroPlaybackControls(video: hero, play: play, info: { openInfo(hero) }, loadTracks: loadTracks)
                 } else {
@@ -211,7 +223,7 @@ struct LibraryHomeView: View {
             LibraryCardShelf(title: "Continue Watching", heading: .system(size: 19, weight: .bold),
                              emptyMessage: watching.isEmpty ? "Videos you start watching appear here." : nil) {
                 ForEach(watching) { entry in
-                    LibraryVideoCard.continueWatching(video: entry.video, title: entry.title) { play(entry.video) }
+                    LibraryVideoCard.continueWatching(video: entry.video, title: entry.title, episodeLabel: entry.episodeLabel, hasMenu: true) { play(entry.video) }
                         .overlay(alignment: .bottomTrailing) {
                             LibraryContinueWatchingMenu(title: entry.title ?? entry.video.title) { action in
                                 switch action {
@@ -311,6 +323,7 @@ private struct LibraryContinueWatchingMenu: View {
 struct LibraryHeroPage<Hero: View, Top: View, Shelves: View>: View {
     @Binding var heroHeight: CGFloat
     @Binding var scrollOffset: CGFloat
+    var posterStyle: LibraryPosterStyle? = nil
     @ViewBuilder let hero: () -> Hero
     @ViewBuilder let top: () -> Top
     @ViewBuilder let shelves: () -> Shelves
@@ -320,7 +333,7 @@ struct LibraryHeroPage<Hero: View, Top: View, Shelves: View>: View {
             VStack(alignment: .leading, spacing: 0) {
                 Color.clear
                     .aspectRatio(LibraryHomeLayout.heroRatio, contentMode: .fit)
-                    .background { LibraryHeroArtwork() }
+                    .background { LibraryHeroArtwork(posterStyle: posterStyle) }
                     .overlay(alignment: .bottomLeading, content: hero)
                     .overlay(alignment: .topLeading, content: top)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heroHeight = $0 }
@@ -337,11 +350,12 @@ struct LibraryHeroPage<Hero: View, Top: View, Shelves: View>: View {
 
 struct LibraryHeroCopy<Content: View>: View {
     let title: String
+    var posterStyle: LibraryPosterStyle? = nil
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: LibrarySpacing.controlGap) {
-            Text(title).font(.system(size: 43, weight: .bold)).lineLimit(2).minimumScaleFactor(0.7)
+            Text(title).font(posterStyle?.titleFont(size: 43) ?? .system(size: 43, weight: .bold)).lineLimit(2).minimumScaleFactor(0.7)
             content()
         }
         .environment(\.colorScheme, .dark)
@@ -710,8 +724,8 @@ struct LibrarySeriesPage: View {
     }
 
     var body: some View {
-        LibraryHeroPage(heroHeight: $heroHeight, scrollOffset: $scrollOffset) {
-            LibraryHeroCopy(title: episodes.first?.showTitle ?? "TV Show") {
+        LibraryHeroPage(heroHeight: $heroHeight, scrollOffset: $scrollOffset, posterStyle: episodes.first.map(LibraryPosterStyle.init(video:))) {
+            LibraryHeroCopy(title: episodes.first?.showTitle ?? "TV Show", posterStyle: episodes.first.map(LibraryPosterStyle.init(video:))) {
                 if let episode = featured {
                     LibraryHeroPlaybackControls(video: episode, play: play, loadTracks: loadTracks)
                 } else {
@@ -748,8 +762,8 @@ struct LibraryMoviePage: View {
     let loadTracks: (LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?
 
     var body: some View {
-        LibraryHeroPage(heroHeight: $heroHeight, scrollOffset: $scrollOffset) {
-            LibraryHeroCopy(title: video?.title ?? "Video unavailable") {
+        LibraryHeroPage(heroHeight: $heroHeight, scrollOffset: $scrollOffset, posterStyle: video.map(LibraryPosterStyle.init(video:))) {
+            LibraryHeroCopy(title: video?.title ?? "Video unavailable", posterStyle: video.map(LibraryPosterStyle.init(video:))) {
                 if let video {
                     LibraryHeroPlaybackControls(video: video, play: play, canPlay: canPlay(video), loadTracks: loadTracks)
                 }
@@ -843,6 +857,8 @@ struct LibraryVideoCard: View {
     var showTitle: String?
     var seriesMetadata: [String]?
     var titleOverride: String?
+    var episodeLabel: String?
+    var hasMenu = false
     var showType = true
     var canPlay = true
     let action: () -> Void
@@ -852,9 +868,10 @@ struct LibraryVideoCard: View {
     private var title: String { titleOverride ?? showTitle ?? video.title }
 
     static func continueWatching(video: LibraryFolderStore.IndexedVideo, title: String? = nil,
+                                 episodeLabel: String? = nil, hasMenu: Bool = false,
                                  showType: Bool = true, canPlay: Bool = true, action: @escaping () -> Void) -> Self {
         Self(video: video, wide: true, showProgress: true, titleOverride: title,
-             showType: showType, canPlay: canPlay, action: action)
+             episodeLabel: episodeLabel, hasMenu: hasMenu, showType: showType, canPlay: canPlay, action: action)
     }
 
     static func typeLabel(for kind: String?) -> String {
@@ -866,32 +883,38 @@ struct LibraryVideoCard: View {
     }
 
     private var typeLabel: String { Self.typeLabel(for: video.kind) }
+    private var posterStyle: LibraryPosterStyle {
+        LibraryPosterStyle(video: video)
+    }
 
     var body: some View {
         Button(action: action) {
             ZStack(alignment: .bottomLeading) {
-                Color(nsColor: .controlBackgroundColor)
+                posterStyle.background
                 VStack(spacing: 6) {
-                    Text(title).font(.headline)
+                    Text(title).font(posterStyle.titleFont(size: wide ? 19 : 18))
+                        .foregroundStyle(.white)
+                        .lineLimit(wide ? 3 : 5)
+                        .minimumScaleFactor(0.75)
                     if !wide {
                         let metadata = seriesMetadata ?? LibraryDisplayMetadata.yearAndGenres(video, includeGenres: false)
                         if !metadata.isEmpty {
                             Text(metadata.joined(separator: " · "))
                                 .font(.caption)
+                                .foregroundStyle(.white.opacity(0.8))
                                 .lineLimit(2)
                         }
                     }
                 }
-                .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                .multilineTextAlignment(.center)
                 .padding(.horizontal, 16).padding(.bottom, showProgress ? 22 : 0)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 if showProgress {
                     Rectangle().fill(.regularMaterial)
                         .environment(\.colorScheme, .dark)
-                        .overlay(Color.black.opacity(0.22))
                         .mask(LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom))
-                        .frame(height: 64).allowsHitTesting(false)
-                    progressPill(video).padding(.leading, 13).padding(.bottom, 12)
+                        .frame(height: 40).allowsHitTesting(false)
+                    progressPill(video).padding(.leading, 13).padding(.trailing, hasMenu ? 44 : 13).padding(.bottom, 12)
                 }
             }
             .frame(width: size.width, height: size.height)
@@ -919,7 +942,7 @@ struct LibraryVideoCard: View {
         .buttonStyle(.plain)
         .libraryActionCursor()
         .disabled(!opensDetails && (!canPlay || !video.isOnline))
-        .accessibilityLabel([title, showType ? typeLabel : nil].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityLabel([title, episodeLabel, showType ? typeLabel : nil].compactMap { $0 }.joined(separator: ", "))
         .accessibilityHint(opensDetails ? (showTitle != nil ? "Opens episodes" : "Opens details") : "Plays video")
     }
 
@@ -944,8 +967,10 @@ struct LibraryVideoCard: View {
         return HStack(spacing: 6) {
             Image(systemName: "play.fill").font(.system(size: 10, weight: .semibold))
             LibraryCardProgressTrack(progress: progress)
-            if let label = Self.timeLeft(video) {
+            let label = [episodeLabel, Self.timeLeft(video)].compactMap { $0 }.joined(separator: " · ")
+            if !label.isEmpty {
                 Text(label).font(.caption).monospacedDigit().foregroundStyle(.white.opacity(0.88))
+                    .lineLimit(1).minimumScaleFactor(0.75)
             }
         }
         .foregroundStyle(.white)

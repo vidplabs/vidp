@@ -149,11 +149,22 @@ private struct LibraryShellContent: View {
     private var canAddFolder: Bool { !edits.isBusy && !scanner.isScanning }
     private var genreNames: [String] { Set(videos.flatMap(\.genres)).sorted() }
 
+    private var activeHeroPosterStyle: LibraryPosterStyle? {
+        switch navigation.detail {
+        case .series(let showID):
+            return LibraryPosterEntry.episodes(videos, showID: showID).first.map(LibraryPosterStyle.init(video:))
+        case .video(let videoID):
+            return videos.first { $0.id == videoID }.map(LibraryPosterStyle.init(video:))
+        case nil:
+            return LibraryHomeView.featuredVideo(in: videos).map(LibraryPosterStyle.init(video:))
+        }
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
             LibraryNativeWindowBackdrop().ignoresSafeArea(edges: .top)
             if navigation.detail != nil || (navigation.destination == .home && heroHeight > 0) {
-                LibraryHeroArtwork()
+                LibraryHeroArtwork(posterStyle: activeHeroPosterStyle)
                     .frame(height: navigation.detail != nil ? seriesHeroHeight : heroHeight)
                     .offset(y: -(navigation.detail != nil ? seriesOffset : homeOffset))
                     .accessibilityHidden(true)
