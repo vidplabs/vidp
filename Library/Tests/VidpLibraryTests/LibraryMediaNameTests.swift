@@ -841,6 +841,40 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertEqual(corroborated.year, 1999)
     }
 
+    func testYearShapedSeriesTitlePreservesNumberBeforeActualReleaseYear() {
+        for (filename, title, year) in [
+            ("Example Show 2099 2026 S01E01.mkv", "Example Show 2099", 2026),
+            ("Example.Show.2099.2026.S01E02.1080p.mkv", "Example Show 2099", 2026),
+            ("Example Show 2099 (2026) S01E01.mkv", "Example Show 2099", 2026),
+            ("Example Show 1999 2026 S01E01.mkv", "Example Show 1999", 2026)
+        ] {
+            let parsed = MediaNameParser.parse(filename: filename, folders: ["Example Show 2099"])
+            XCTAssertEqual(parsed.title, title, filename)
+            XCTAssertEqual(parsed.year, year, filename)
+            XCTAssertEqual(parsed.season, 1, filename)
+            XCTAssertFalse(parsed.episodes.isEmpty, filename)
+        }
+        let noYear = MediaNameParser.parse(filename: "Example Show 2099 S01E01.mkv", folders: [])
+        XCTAssertEqual(noYear.title, "Example Show 2099")
+        XCTAssertNil(noYear.year)
+    }
+
+    func testNumericMovieTitleWithExplicitOrAdjacentReleaseYear() {
+        let cases: [(String, String, Int?)] = [
+            ("2012.mkv", "2012", nil),
+            ("2012 (2012).mkv", "2012", 2012),
+            ("2012 2012.mkv", "2012", 2012),
+            ("ABC 2015 2025.mkv", "ABC 2015", 2025),
+            ("ABC 2015 (2025).mkv", "ABC 2015", 2025),
+            ("ABC (2099).mkv", "ABC (2099)", nil)
+        ]
+        for (filename, title, year) in cases {
+            let parsed = MediaNameParser.parse(filename: filename, folders: [])
+            XCTAssertEqual(parsed.title, title, filename)
+            XCTAssertEqual(parsed.year, year, filename)
+        }
+    }
+
     func testLegacyHUDPresentationStaysUnchanged() {
         XCTAssertEqual(MediaNameParser.parse(filename: "Blade Runner (Final Cut) 2007.mkv").prettyTitle(),
                        "Blade Runner (Final Cut) (2007)")

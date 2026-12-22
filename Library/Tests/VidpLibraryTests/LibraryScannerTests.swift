@@ -138,6 +138,34 @@ final class LibraryScannerTests: XCTestCase {
         }
     }
 
+    func testParserUpgradeReparsesIndexedSeriesWithoutLosingProgress() async throws {
+        let (root, _) = try fixture()
+        let folder = root.appendingPathComponent("TV Shows")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        let filename = "Example Show 2099 2026 S01E01.mkv"
+        try video(folder.appendingPathComponent(filename))
+        _ = try await store.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let mediaID = try await pool.write { db in
+            let id = try XCTUnwrap(Int64.fetchOne(db, sql: "SELECT id FROM media_file"))
+            try db.execute(sql: "UPDATE media_file SET local_grouping_context = 'legacy'")
+            try db.execute(sql: "UPDATE item SET year = 2099")
+            try db.execute(sql: "UPDATE show SET title = 'Example Show', year = 2099, local_group_key = 'old'")
+            try db.execute(sql: "INSERT INTO playback_state (media_file_id, position, updated_at) VALUES (?, 42, 0)", arguments: [id])
+            return id
+        }
+        _ = try await store.scan()
+        let rows = try await store.indexedVideos()
+        let row = try XCTUnwrap(rows.first)
+        XCTAssertEqual(row.id, mediaID)
+        XCTAssertEqual(row.showTitle, "Example Show 2099")
+        XCTAssertEqual(row.displayYear, 2026)
+        XCTAssertEqual(row.resumePosition, 42)
+    }
+
     func testMovePreservesMediaIDAndPlaybackPosition() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")

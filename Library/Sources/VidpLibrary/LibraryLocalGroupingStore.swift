@@ -56,7 +56,7 @@ enum LibraryLocalGroupingStore {
                   (row["match_state"] as String?) != "manual" else { return }
         }
         // Bump the version if changed inference rules need to refresh prior rows.
-        let context = ["1", hint.rawValue, folderName, path].joined(separator: "\\u{0}")
+        let context = ["2", hint.rawValue, folderName, path].joined(separator: "\\u{0}")
         if itemID != nil, (row["local_grouping_context"] as String?) == context { return }
 
         let components = path.split(separator: "/").map(String.init)
