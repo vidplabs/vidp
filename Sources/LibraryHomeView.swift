@@ -8,11 +8,11 @@ import VidpLibrary
 /// The geometry approved in the LIB-005 visual preview. Keep the hero,
 /// Continue Watching and poster shelves at their distinct original ratios.
 enum LibraryHomeLayout {
-    static let windowSize = NSSize(width: 1280, height: 720)
+    static let windowSize = NSSize(width: 1220, height: 720)
     static let minimumWindowSize = NSSize(width: 700, height: 510)
     static let heroRatio: CGFloat = 16.0 / 9.0
-    static let continueCard = CGSize(width: 300, height: 200)
-    static let posterCard = CGSize(width: 180, height: 270)
+    static let continueCard = CGSize(width: 294, height: 196)
+    static let posterCard = CGSize(width: 168, height: 252)
 }
 
 /// Shared margins and gaps for Library content. Native chrome and
@@ -84,6 +84,7 @@ struct LibraryHomeView: View {
     let play: (LibraryFolderStore.IndexedVideo) -> Void
     let addFolder: () -> Void
     let openShow: (Int64) -> Void
+    let openDestination: (LibraryDestination) -> Void
 
     private var watching: [LibraryFolderStore.IndexedVideo] {
         videos.filter { $0.isOnline && !$0.isWatched && ($0.resumePosition ?? 0) > 0 }
@@ -130,14 +131,22 @@ struct LibraryHomeView: View {
             }
             TimelineView(.everyMinute) { context in
                 let entries = LibraryRecentWindow(now: context.date).flattenedEntries(from: videos)
-                LibraryCardShelf(title: "Recently Added", heading: .title2.bold(),
-                                 emptyMessage: entries.isEmpty ? "No recent additions." : nil) {
-                    ForEach(entries) { entry in
-                        LibraryVideoCard(video: entry.video, showTitle: entry.showTitle) {
-                            if case .show(let showID) = entry.id { openShow(showID) }
-                            else { play(entry.video) }
-                        }
-                    }
+                posterShelf("Recently Added", entries: entries, emptyMessage: "No recent additions.", destination: .recentlyAdded)
+            }
+            posterShelf("Movies", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "movie" }),
+                        emptyMessage: "No movies yet.", destination: .movies)
+            posterShelf("TV Series", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "episode" }),
+                        emptyMessage: "No TV series yet.", destination: .tvShows)
+        }
+    }
+
+    private func posterShelf(_ title: String, entries: [LibraryPosterEntry], emptyMessage: String, destination: LibraryDestination) -> some View {
+        LibraryCardShelf(title: title, heading: .title2.bold(), emptyMessage: entries.isEmpty ? emptyMessage : nil,
+                         openSection: { openDestination(destination) }) {
+            ForEach(entries) { entry in
+                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle) {
+                    if case .show(let showID) = entry.id { openShow(showID) }
+                    else { play(entry.video) }
                 }
             }
         }
@@ -235,12 +244,31 @@ struct LibraryCardShelf<Content: View>: View {
     let title: String
     let heading: Font
     var emptyMessage: String?
+    var openSection: (() -> Void)? = nil
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
-            Text(title).font(heading).padding(.horizontal, LibrarySpacing.contentInset)
-                .accessibilityAddTraits(.isHeader)
+            Group {
+                if let openSection {
+                    Button(action: openSection) {
+                        HStack(spacing: 6) {
+                            Text(title).font(heading)
+                            Image(systemName: "chevron.right")
+                                .font(heading)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .libraryActionCursor()
+                    .accessibilityLabel(title)
+                    .accessibilityHint("Open section")
+                } else {
+                    Text(title).font(heading)
+                }
+            }
+            .padding(.horizontal, LibrarySpacing.contentInset)
+            .accessibilityAddTraits(.isHeader)
             if let emptyMessage {
                 Text(emptyMessage).foregroundStyle(.secondary).padding(.horizontal, LibrarySpacing.contentInset)
             } else {
@@ -251,9 +279,14 @@ struct LibraryCardShelf<Content: View>: View {
                 .scrollIndicators(.hidden)
                 .scrollPosition($position)
                 .onScrollGeometryChange(for: LibraryShelfPaging.self) { geometry in
-                    LibraryShelfPaging(
+                    // The native split view can include its sidebar in the scroll
+                    // view's visible rect and leading inset. Use that actual scroll
+                    // range, but keep the detail viewport for the paging step.
+                    let range = max(0, geometry.contentSize.width + geometry.contentInsets.leading
+                                    + geometry.contentInsets.trailing - geometry.visibleRect.width)
+                    return LibraryShelfPaging(
                         offset: geometry.contentOffset.x + geometry.contentInsets.leading,
-                        content: geometry.contentSize.width + geometry.contentInsets.leading + geometry.contentInsets.trailing,
+                        content: geometry.containerSize.width + range,
                         viewport: geometry.containerSize.width
                     )
                 } action: { _, current in

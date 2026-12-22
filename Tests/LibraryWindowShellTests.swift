@@ -17,7 +17,7 @@ final class LibraryWindowShellTests: XCTestCase {
         let player = NSView()
         let shell = LibraryWindowShellView(playerContainer: player, scanner: scanner, startLocation: .library) { _ in }
         let library = try XCTUnwrap(shell.subviews.last)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1220, height: 720),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         window.titleVisibility = .hidden
@@ -36,7 +36,8 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertEqual(sidebar.frame.width, 220, accuracy: 1)
         let detail = try XCTUnwrap(split.arrangedSubviews.last)
         let fiveCardWidth = 5 * LibraryHomeLayout.posterCard.width + 4 * LibrarySpacing.cardGap
-        XCTAssertGreaterThanOrEqual(detail.frame.width - 2 * LibrarySpacing.contentInset, fiveCardWidth)
+        XCTAssertGreaterThanOrEqual(detail.frame.width - 2 * LibrarySpacing.contentInset, fiveCardWidth - 1)
+        try assertFivePostersFit(width: detail.frame.width - 2 * LibrarySpacing.contentInset)
         XCTAssertFalse(library.isHidden)
         XCTAssertTrue(player.isHidden)
         XCTAssertEqual(window.toolbarStyle, .unified)
@@ -59,10 +60,10 @@ final class LibraryWindowShellTests: XCTestCase {
 
     @MainActor
     func testHomeGeometryMatchesApprovedPreview() async {
-        XCTAssertEqual(LibraryHomeLayout.windowSize, NSSize(width: 1280, height: 720))
+        XCTAssertEqual(LibraryHomeLayout.windowSize, NSSize(width: 1220, height: 720))
         XCTAssertEqual(LibraryHomeLayout.heroRatio, 16.0 / 9.0)
-        XCTAssertEqual(LibraryHomeLayout.continueCard, CGSize(width: 300, height: 200))
-        XCTAssertEqual(LibraryHomeLayout.posterCard, CGSize(width: 180, height: 270))
+        XCTAssertEqual(LibraryHomeLayout.continueCard, CGSize(width: 294, height: 196))
+        XCTAssertEqual(LibraryHomeLayout.posterCard, CGSize(width: 168, height: 252))
         XCTAssertEqual(LibraryHomeLayout.posterCard.width / LibraryHomeLayout.posterCard.height,
                        2.0 / 3.0, accuracy: 0.0001)
     }
@@ -195,10 +196,34 @@ final class LibraryWindowShellTests: XCTestCase {
             return color.redComponent > 0.8 && color.greenComponent < 0.3
         }
         XCTAssertTrue(isRed(80, 120))
-        XCTAssertFalse(isRed(199, 120), "The column gap ends at 200")
-        XCTAssertTrue(isRed(200, 120))
-        XCTAssertFalse(isRed(80, 289), "The row gap ends at 290")
-        XCTAssertTrue(isRed(80, 290))
+        XCTAssertFalse(isRed(187, 120), "The column gap ends at 188")
+        XCTAssertTrue(isRed(188, 120))
+        XCTAssertFalse(isRed(80, 271), "The row gap ends at 272")
+        XCTAssertTrue(isRed(80, 272))
+    }
+
+    @MainActor
+    func testFivePostersFitWithNativeDividerRounding() throws {
+        try assertFivePostersFit(width: 920)
+        try assertFivePostersFit(width: 919)
+    }
+
+    @MainActor
+    private func assertFivePostersFit(width: CGFloat) throws {
+        let size = LibraryHomeLayout.posterCard
+        let grid = LibraryPosterGrid {
+            ForEach(0..<5) { _ in
+                Color(red: 1, green: 0, blue: 0).frame(width: size.width, height: size.height)
+            }
+        }
+        let renderer = ImageRenderer(content: grid.frame(width: width, height: 560, alignment: .topLeading).background(.white))
+        let image = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+        for column in 0..<5 {
+            let x = Int(CGFloat(column) * (size.width + LibrarySpacing.cardGap) + size.width / 2)
+            let color = try XCTUnwrap(image.colorAt(x: x, y: 100)?.usingColorSpace(.deviceRGB))
+            XCTAssertGreaterThan(color.redComponent, 0.8)
+            XCTAssertLessThan(color.greenComponent, 0.3, "Column \(column + 1) must be visible at width \(width)")
+        }
     }
 
     @MainActor
@@ -262,10 +287,10 @@ final class LibraryWindowShellTests: XCTestCase {
         let homeCard = LibraryVideoCard.continueWatching(video: pilot) {}
         let seriesImage = try XCTUnwrap(ImageRenderer(content: seriesCard).cgImage)
         let homeImage = try XCTUnwrap(ImageRenderer(content: homeCard).cgImage)
-        XCTAssertEqual(seriesImage.width, 300)
-        XCTAssertEqual(seriesImage.height, 200)
+        XCTAssertEqual(seriesImage.width, 294)
+        XCTAssertEqual(seriesImage.height, 196)
         func bottomStrip(of image: CGImage) throws -> Data {
-            let bottom = try XCTUnwrap(image.cropping(to: CGRect(x: 0, y: 150, width: 300, height: 50)))
+            let bottom = try XCTUnwrap(image.cropping(to: CGRect(x: 0, y: 146, width: 294, height: 50)))
             return try XCTUnwrap(NSBitmapImageRep(cgImage: bottom).representation(using: .png, properties: [:]))
         }
         XCTAssertEqual(try bottomStrip(of: seriesImage), try bottomStrip(of: homeImage),

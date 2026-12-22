@@ -198,7 +198,7 @@ private struct LibraryShellContent: View {
                 LibraryNativeWindowBackdrop()
                 LibraryHomeView(videos: videos, hasFolders: !folders.isEmpty, canAddFolder: canAddFolder,
                                 heroHeight: $heroHeight, scrollOffset: $homeOffset,
-                                play: play, addFolder: chooseFolder, openShow: openShow)
+                                play: play, addFolder: chooseFolder, openShow: openShow, openDestination: selectDestination)
             } else if navigation.destination == .recentlyAdded && !folders.isEmpty {
                 LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openShow: openShow)
             } else {
@@ -302,13 +302,17 @@ private struct LibraryShellContent: View {
     private var sidebar: some View {
         LibrarySidebar(selected: Binding(
             get: { navigation.destination }, set: { requested in
-                guard let requested, requested != navigation.destination else { return }
-                selectedGenre = nil
-                homeOffset = 0
-                navigation.select(requested)
+                if let requested { selectDestination(requested) }
             }
         ), folders: folders.map { .init(id: $0.id, name: $0.name, isAvailable: $0.isAvailable) },
         needsReviewCount: needsReviewCount, canAddFolder: canAddFolder, addFolder: chooseFolder)
+    }
+
+    private func selectDestination(_ destination: LibraryDestination) {
+        guard destination != navigation.destination else { return }
+        selectedGenre = nil
+        homeOffset = 0
+        navigation.select(destination)
     }
 
     private var contextualActions: some View {
@@ -340,6 +344,8 @@ private struct LibraryShellContent: View {
             Picker("Sort by", selection: $sort) {
                 ForEach(Sort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
+            .pickerStyle(.inline)
+            .labelsHidden()
         } label: {
             Label("Sort", systemImage: "arrow.up.arrow.down")
         }
@@ -480,7 +486,9 @@ struct LibraryPosterGrid<Content: View>: View {
 
     var body: some View {
         let width = LibraryHomeLayout.posterCard.width
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: width, maximum: width), spacing: LibrarySpacing.cardGap)],
+        // Permit fractional layout rounding at the native split divider without
+        // changing the poster view's fixed size or the requested gap.
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: width - 0.25, maximum: width), spacing: LibrarySpacing.cardGap)],
                   alignment: .leading, spacing: LibrarySpacing.cardGap, content: content)
     }
 }

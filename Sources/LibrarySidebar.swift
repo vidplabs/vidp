@@ -44,9 +44,14 @@ struct LibrarySidebar: View {
                         .tag(LibraryDestination.folder(folder.id))
                         .accessibilityHint(folder.isAvailable ? "" : "Folder is offline")
                 }
-                Button("Add Folder…", systemImage: "plus", action: addFolder)
-                    .selectionDisabled()
-                    .disabled(!canAddFolder)
+                Button(action: addFolder) {
+                    Label("Add Folder…", systemImage: "plus")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .selectionDisabled()
+                .disabled(!canAddFolder)
             }
         }
         .listStyle(.sidebar)
