@@ -455,7 +455,7 @@ final class LibraryWindowShellTests: XCTestCase {
             let text = NSHostingView(rootView: Text(title)
                 .font(.system(size: 15, weight: .semibold)))
             let icon = NSHostingView(rootView: Image(systemName: symbol)
-                .font(.system(size: 14, weight: .semibold)))
+                .font(.system(size: symbol == "play.fill" ? 16 : 14, weight: .semibold)))
             XCTAssertLessThan(icon.fittingSize.width, HUDTopBarLayout.supportIconSize, title)
             let expected = text.fittingSize.width + icon.fittingSize.width
                 + HUDTopBarLayout.supportGap + 2 * padding

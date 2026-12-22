@@ -460,7 +460,7 @@ struct LibraryHeroInfoButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: "info.circle")
-                .font(.system(size: 18, weight: .semibold))
+                .font(.system(size: 16, weight: .regular))
                 .foregroundStyle(.white)
                 .frame(width: 36, height: 36)
                 .contentShape(Circle())
@@ -483,7 +483,7 @@ struct LibraryHeroButton: View {
         Button(action: action) {
             HStack(spacing: HUDTopBarLayout.supportGap) {
                 Image(systemName: symbol)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: symbol == "play.fill" ? 16 : 14, weight: .semibold))
                     .accessibilityHidden(true)
                 Text(title)
                     .font(.system(size: 15, weight: .semibold))
