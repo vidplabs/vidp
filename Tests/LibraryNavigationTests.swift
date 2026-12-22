@@ -5,6 +5,11 @@ import XCTest
 @testable import Vidp
 
 final class LibraryNavigationTests: XCTestCase {
+    func testCardTypePillsAreOnlyForPotentiallyMixedSections() {
+        for section: LibraryDestination in [.movies, .tvShows, .otherVideos] { XCTAssertFalse(section.showsCardType) }
+        for section: LibraryDestination in [.home, .recentlyAdded, .search, .genres, .folder(1), .needsReview] { XCTAssertTrue(section.showsCardType) }
+    }
+
     func testSidebarSelectionDoesNotCreateHistory() {
         var navigation = LibraryNavigation()
         XCTAssertEqual(navigation.destination, .home)
@@ -28,6 +33,21 @@ final class LibraryNavigationTests: XCTestCase {
         navigation.select(.folder(5))
         XCTAssertNil(navigation.detailID)
         XCTAssertFalse(navigation.canGoBack)
+    }
+
+    func testFeaturedMovieAndSeriesDetailsAreDistinctAndReturnHome() {
+        var navigation = LibraryNavigation()
+        navigation.openDetail(.video(3))
+        XCTAssertEqual(navigation.detail, .video(3))
+        XCTAssertNil(navigation.detailID)
+        navigation.goBack()
+        XCTAssertNil(navigation.detail)
+        XCTAssertEqual(navigation.destination, .home)
+        navigation.openDetail(3)
+        XCTAssertEqual(navigation.detail, .series(3))
+        navigation.goBack()
+        XCTAssertNil(navigation.detail)
+        XCTAssertEqual(navigation.destination, .home)
     }
 
     func testRemovedFolderAndEmptyReviewReturnHome() {

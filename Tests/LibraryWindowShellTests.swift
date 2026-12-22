@@ -297,6 +297,9 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertNil(LibrarySeriesPage.episodeName(untitled))
         XCTAssertFalse(LibraryVideoCard.isInProgress(untitled))
         XCTAssertTrue(posters.contains { $0.video.kind == "movie" && $0.showTitle == nil })
+        let moviePoster = try XCTUnwrap(posters.first { $0.video.kind == "movie" })
+        XCTAssertEqual(moviePoster.detailDestination, .video(moviePoster.video.id))
+        XCTAssertEqual(show.detailDestination, .series(showID))
 
         XCTAssertEqual(LibraryVideoCard.timeLeft(pilot), "20 min left")
         XCTAssertEqual(LibrarySeriesPage.episodeCardLabel(pilot), "Episode 3")
@@ -435,20 +438,38 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertFalse(isWhite(23, 10), "A tiny value must not fill beyond the end cap")
     }
 
+    func testTechnicalMetadataTrackLabelsAreNotInvented() {
+        XCTAssertEqual(LibraryTrackDetails.label(language: "eng"), "English")
+        XCTAssertNil(LibraryTrackDetails.label(language: "unknown"))
+        XCTAssertNil(LibraryTrackDetails.label(language: "und"))
+        XCTAssertNil(LibraryTrackDetails.label(language: "INVALID-TAG"))
+        XCTAssertNil(LibraryTrackDetails.label(language: nil))
+        XCTAssertEqual(LibraryTrackDetails.unique(["English", "english", "Hindi"]), ["English", "Hindi"])
+    }
+
     @MainActor
     func testHeroButtonKeepsHUDHeightWithMoreSidePadding() async {
         for (title, symbol) in [("Resume", "play.fill"), ("Play", "play.fill"), ("Add Folder", "plus")] {
-            let button = NSHostingView(rootView: LibraryHeroButton(title: title, symbol: symbol, action: {}))
+            let padding: CGFloat = title == "Add Folder" ? 18 : 24
+            let button = NSHostingView(rootView: LibraryHeroButton(title: title, symbol: symbol, horizontalPadding: padding, action: {}))
             let text = NSHostingView(rootView: Text(title)
-                .font(.system(size: HUDTopBarLayout.supportFont.pointSize, weight: .semibold)))
+                .font(.system(size: 15, weight: .semibold)))
             let icon = NSHostingView(rootView: Image(systemName: symbol)
-                .font(.system(size: HUDTopBarLayout.supportFont.pointSize - 1, weight: .semibold)))
+                .font(.system(size: 14, weight: .semibold)))
             XCTAssertLessThan(icon.fittingSize.width, HUDTopBarLayout.supportIconSize, title)
             let expected = text.fittingSize.width + icon.fittingSize.width
-                + HUDTopBarLayout.supportGap + 2 * 18
+                + HUDTopBarLayout.supportGap + 2 * padding
             XCTAssertEqual(button.fittingSize.height, HUDTopBarLayout.height, accuracy: 0.01, title)
             XCTAssertEqual(button.fittingSize.width, expected, accuracy: 1, title)
         }
+    }
+
+    @MainActor
+    func testInfoButtonMatchesBackButtonSize() async {
+        let info = NSHostingView(rootView: LibraryHeroInfoButton(action: {}))
+        let back = NSHostingView(rootView: LibrarySeriesBackButton(action: {}))
+        XCTAssertEqual(info.fittingSize, NSSize(width: 36, height: 36))
+        XCTAssertEqual(info.fittingSize, back.fittingSize)
     }
 
     @MainActor

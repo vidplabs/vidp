@@ -416,6 +416,11 @@ enum LibraryScanIndex {
                 // proving what happened at the original, unscanned source.
                 let provisional = !fullyObserved
                     && (assigned[entry.path].map { provisionalIDs.contains($0) } ?? (detached == nil))
+                // Track metadata belongs to this file version, not its path or show.
+                try db.execute(sql: """
+                    UPDATE media_file SET audio_langs = NULL, sub_langs = NULL, probed_at = NULL
+                    WHERE id = ? AND (size IS NOT ? OR mtime IS NOT ? OR fingerprint IS NOT ?)
+                    """, arguments: [id, file.size, file.mtime, file.fingerprint])
                 try db.execute(sql: """
                     UPDATE media_file SET folder_id = ?, rel_path = ?, size = ?, mtime = ?,
                       file_resource_id = ?, fingerprint = ?, state = 'present', missing_since = NULL,

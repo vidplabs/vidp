@@ -152,10 +152,10 @@ private struct LibraryShellContent: View {
     var body: some View {
         ZStack(alignment: .top) {
             LibraryNativeWindowBackdrop().ignoresSafeArea(edges: .top)
-            if navigation.detailID != nil || (navigation.destination == .home && heroHeight > 0) {
+            if navigation.detail != nil || (navigation.destination == .home && heroHeight > 0) {
                 LibraryHeroArtwork()
-                    .frame(height: navigation.detailID != nil ? seriesHeroHeight : heroHeight)
-                    .offset(y: -(navigation.detailID != nil ? seriesOffset : homeOffset))
+                    .frame(height: navigation.detail != nil ? seriesHeroHeight : heroHeight)
+                    .offset(y: -(navigation.detail != nil ? seriesOffset : homeOffset))
                     .accessibilityHidden(true)
                     .allowsHitTesting(false)
                     .ignoresSafeArea(edges: .top)
@@ -188,20 +188,28 @@ private struct LibraryShellContent: View {
 
     private var detailContent: some View {
         ZStack(alignment: .topLeading) {
-            if let showID = navigation.detailID {
+            if let target = navigation.detail {
                 LibraryNativeWindowBackdrop()
-                LibrarySeriesPage(episodes: LibraryPosterEntry.episodes(videos, showID: showID),
-                                  heroHeight: $seriesHeroHeight, scrollOffset: $seriesOffset,
-                                  canPlay: canPlay, play: play, back: { navigation.goBack() })
-                    .id(showID)
+                switch target {
+                case .series(let showID):
+                    LibrarySeriesPage(episodes: LibraryPosterEntry.episodes(videos, showID: showID),
+                                      heroHeight: $seriesHeroHeight, scrollOffset: $seriesOffset,
+                                      canPlay: canPlay, play: play, back: { navigation.goBack() }, loadTracks: loadTracks)
+                        .id(target)
+                case .video(let videoID):
+                    LibraryMoviePage(video: videos.first { $0.id == videoID },
+                                     heroHeight: $seriesHeroHeight, scrollOffset: $seriesOffset,
+                                     canPlay: canPlay, play: play, back: { navigation.goBack() }, loadTracks: loadTracks)
+                        .id(target)
+                }
             } else if navigation.destination == .home {
                 LibraryNativeWindowBackdrop()
                 LibraryHomeView(videos: videos, hasFolders: !folders.isEmpty, canAddFolder: canAddFolder,
                                 heroHeight: $heroHeight, scrollOffset: $homeOffset,
-                                play: play, addFolder: chooseFolder, openShow: openShow, openDestination: selectDestination,
+                                play: play, addFolder: chooseFolder, openPoster: openPoster, openInfo: openInfo, loadTracks: loadTracks, openDestination: selectDestination,
                                 updateContinueWatching: updateContinueWatching)
             } else if navigation.destination == .recentlyAdded && !folders.isEmpty {
-                LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openShow: openShow)
+                LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openPoster: openPoster)
             } else {
                 nonHomeContent
             }
@@ -229,9 +237,8 @@ private struct LibraryShellContent: View {
                         HStack { Spacer(); sortMenu }
                         LibraryPosterGrid {
                             ForEach(LibraryPosterEntry.grouped(displayedVideos, allVideos: videos)) { entry in
-                                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata, canPlay: canPlay(entry.video)) {
-                                    if case .show(let showID) = entry.id { openShow(showID) }
-                                    else { play(entry.video) }
+                                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata, showType: navigation.destination.showsCardType, canPlay: canPlay(entry.video)) {
+                                    openPoster(entry)
                                 }
                             }
                         }
@@ -274,6 +281,32 @@ private struct LibraryShellContent: View {
         seriesOffset = 0
         seriesHeroHeight = 0
         navigation.openDetail(showID)
+    }
+
+    private func loadTracks(_ video: LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails? {
+        if let cached = video.trackMetadata { return cached }
+        if let cached = try? await scanner.store.cachedTrackMetadata(for: video) { return cached }
+        guard let tracks = try? await scanner.store.inspectVideo(video, inspect: { LibraryTrackProbe.inspect($0) }) else { return nil }
+        guard (try? await scanner.store.saveTrackMetadata(tracks, for: video)) == true else { return nil }
+        return tracks
+    }
+
+    private func openPoster(_ entry: LibraryPosterEntry) {
+        guard let target = entry.detailDestination else { play(entry.video); return }
+        switch target {
+        case .series(let id): openShow(id)
+        case .video: openInfo(entry.video)
+        }
+    }
+
+    private func openInfo(_ video: LibraryFolderStore.IndexedVideo) {
+        if video.kind == "episode", let showID = video.showID {
+            openShow(showID)
+        } else {
+            seriesOffset = 0
+            seriesHeroHeight = 0
+            navigation.openDetail(.video(video.id))
+        }
     }
 
     private var searchQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
