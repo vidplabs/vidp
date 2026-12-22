@@ -217,9 +217,17 @@ private struct LibraryShellContent: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private var browseSectionTitle: String? {
+        switch navigation.destination {
+        case .movies: "Movies"
+        case .tvShows: "TV Shows"
+        default: folder?.name
+        }
+    }
+
     private var nonHomeContent: some View {
         LibraryBrowseLayout {
-            if selectedGenre != nil || folder != nil {
+            if selectedGenre != nil || (browseSectionTitle != nil && displayedVideos.isEmpty) {
                 contextualActions.padding(.horizontal, LibrarySpacing.contentInset)
             }
             if navigation.destination == .search {
@@ -234,7 +242,11 @@ private struct LibraryShellContent: View {
             } else if !displayedVideos.isEmpty {
                 LibraryBrowseScroll {
                     VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
-                        HStack { Spacer(); sortMenu }
+                        if browseSectionTitle != nil {
+                            contextualActions
+                        } else {
+                            HStack { Spacer(); sortMenu }
+                        }
                         LibraryPosterGrid {
                             ForEach(LibraryPosterEntry.grouped(displayedVideos, allVideos: videos)) { entry in
                                 LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata, showType: navigation.destination.showsCardType, canPlay: canPlay(entry.video)) {
@@ -350,27 +362,35 @@ private struct LibraryShellContent: View {
     }
 
     private var contextualActions: some View {
-        HStack(spacing: LibrarySpacing.controlGap) {
+        HStack(alignment: browseSectionTitle != nil ? .top : .center, spacing: LibrarySpacing.controlGap) {
             if selectedGenre != nil {
                 Button { selectedGenre = nil } label: { Image(systemName: "chevron.left") }
                     .libraryActionCursor()
                     .accessibilityLabel("Back to genres")
             }
-            Text(selectedGenre ?? folder?.name ?? "").font(.headline)
+            Text(selectedGenre ?? browseSectionTitle ?? "")
+                .font(browseSectionTitle != nil ? .title2.weight(.semibold) : .headline)
                 .lineLimit(1).accessibilityAddTraits(.isHeader)
             Spacer()
+            if browseSectionTitle != nil && !displayedVideos.isEmpty { sortMenu }
             if let folder {
-                Button { scanner.scan(folder.id) } label: { Image(systemName: "arrow.clockwise") }
+                Button { scanner.scan(folder.id) } label: {
+                    Image(systemName: "arrow.clockwise").frame(height: LibrarySpacing.compactControlLabelHeight)
+                }
+                    .frame(height: LibrarySpacing.compactControlHeight)
                     .libraryActionCursor()
                     .accessibilityLabel("Rescan \(folder.name)")
                     .disabled(scanner.isScanning || edits.isBusy || !folder.isAvailable)
-                Button { pendingRemoval = folder } label: { Image(systemName: "minus.circle") }
+                Button { pendingRemoval = folder } label: {
+                    Image(systemName: "minus.circle").frame(height: LibrarySpacing.compactControlLabelHeight)
+                }
+                    .frame(height: LibrarySpacing.compactControlHeight)
                     .libraryActionCursor()
                     .accessibilityLabel("Remove \(folder.name)")
                     .disabled(scanner.isScanning || edits.isBusy)
             }
         }
-        .frame(minHeight: 28)
+        .frame(minHeight: browseSectionTitle == nil ? 28 : nil, alignment: .topLeading)
     }
 
     private var sortMenu: some View {
@@ -382,7 +402,9 @@ private struct LibraryShellContent: View {
             .labelsHidden()
         } label: {
             Label("Sort", systemImage: "arrow.up.arrow.down")
+                .frame(height: LibrarySpacing.compactControlLabelHeight)
         }
+        .frame(height: LibrarySpacing.compactControlHeight)
         .libraryActionCursor()
         .accessibilityLabel("Sort videos")
     }

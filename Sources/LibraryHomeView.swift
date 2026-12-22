@@ -24,6 +24,8 @@ enum LibrarySpacing {
     static let headingGap: CGFloat = 16
     static let cardGap: CGFloat = 20
     static let controlGap: CGFloat = 12
+    static let compactControlHeight: CGFloat = 24
+    static let compactControlLabelHeight: CGFloat = 16
 }
 
 /// A show takes the position of its first matching video in the caller’s sorted list.
