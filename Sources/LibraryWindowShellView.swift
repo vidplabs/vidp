@@ -161,7 +161,7 @@ private struct LibraryShellContent: View {
                     .ignoresSafeArea(edges: .top)
             }
             NavigationSplitView {
-                sidebar.navigationSplitViewColumnWidth(ideal: 220)
+                sidebar.navigationSplitViewColumnWidth(220)
             } detail: {
                 detailContent
                     .ignoresSafeArea(edges: .top)
