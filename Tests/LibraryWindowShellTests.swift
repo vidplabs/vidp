@@ -33,11 +33,22 @@ final class LibraryWindowShellTests: XCTestCase {
         }
         let split = try XCTUnwrap(findNativeSplitView(library))
         let sidebar = try XCTUnwrap(split.arrangedSubviews.first)
-        XCTAssertEqual(sidebar.frame.width, 220, accuracy: 1)
         let detail = try XCTUnwrap(split.arrangedSubviews.last)
+        // The native split can overlay its detail frame on the sidebar and
+        // reserve space via safe-area insets (rather than disjoint frames).
+        // Test the usable content geometry in either presentation.
+        let insets = detail.safeAreaInsets
+        let viewport = detail.bounds.width - insets.left - insets.right
+        let effectiveSidebarWidth = split.bounds.width - viewport
+        let geometry = "sidebar \(sidebar.frame), detail \(detail.frame), detail insets \(insets), split \(split.bounds)"
+        print("Library split geometry: \(geometry)")
+        if let controller = split.delegate as? NSSplitViewController {
+            print("Library native item thickness: \(controller.splitViewItems.map { ($0.minimumThickness, $0.maximumThickness) })")
+        }
+        XCTAssertEqual(effectiveSidebarWidth, 220, accuracy: 1, geometry)
         let fiveCardWidth = 5 * LibraryHomeLayout.posterCard.width + 4 * LibrarySpacing.cardGap
-        XCTAssertGreaterThanOrEqual(detail.frame.width - 2 * LibrarySpacing.contentInset, fiveCardWidth - 1)
-        try assertFivePostersFit(width: detail.frame.width - 2 * LibrarySpacing.contentInset)
+        XCTAssertGreaterThanOrEqual(viewport - 2 * LibrarySpacing.contentInset, fiveCardWidth - 1, geometry)
+        try assertFivePostersFit(width: viewport - 2 * LibrarySpacing.contentInset)
         XCTAssertFalse(library.isHidden)
         XCTAssertTrue(player.isHidden)
         XCTAssertEqual(window.toolbarStyle, .unified)
