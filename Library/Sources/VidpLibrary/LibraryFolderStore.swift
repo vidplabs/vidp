@@ -227,6 +227,7 @@ public actor LibraryFolderStore {
         public let playbackDuration: Double?
         public let lastPlayedAt: Date?
         public let isWatched: Bool
+        public let isContinueWatchingDismissed: Bool
         public let needsReview: Bool
         public let isOnline: Bool
     }
@@ -237,7 +238,8 @@ public actor LibraryFolderStore {
             let rows = try Row.fetchAll(db, sql: """
                 SELECT m.id, m.folder_id, m.rel_path, m.added_at, m.finder_added_at, m.state, i.title, i.kind,
                        i.year, i.genres, i.match_state, i.show_id, i.season_number, i.episode_number, s.title AS show_title,
-                       p.position, p.duration, p.last_played_at, p.watched
+                       p.position, p.duration, p.last_played_at, p.watched,
+                       p.continue_watching_dismissed_at >= coalesce(p.last_played_at, 0) AS continue_watching_dismissed
                 FROM media_file m JOIN library_folder f ON f.id = m.folder_id
                 LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
                 LEFT JOIN playback_state p ON p.media_file_id = m.id
@@ -257,8 +259,33 @@ public actor LibraryFolderStore {
                     resumePosition: row["position"], playbackDuration: row["duration"],
                     lastPlayedAt: (row["last_played_at"] as Double?).map(Date.init(timeIntervalSince1970:)),
                     isWatched: (row["watched"] as Bool?) ?? false,
+                    isContinueWatchingDismissed: (row["continue_watching_dismissed"] as Bool?) ?? false,
                     needsReview: (row["match_state"] as String?) == "needs_review",
                     isOnline: (row["state"] as String) == "present")
+            }
+        }
+    }
+
+    public enum ContinueWatchingAction: Sendable { case remove, markWatched }
+
+    /// Remove only the shelf entry, or mark it watched and clear its resume point.
+    /// Neither action changes the media file, track preferences or last-played date.
+    public func updateContinueWatching(_ id: Int64, action: ContinueWatchingAction, now: Date = Date()) async throws {
+        let timestamp = now.timeIntervalSince1970
+        try await pool().write { db in
+            switch action {
+            case .remove:
+                try db.execute(sql: """
+                    UPDATE playback_state SET continue_watching_dismissed_at = max(coalesce(continue_watching_dismissed_at, ?), ?)
+                    WHERE media_file_id = ?
+                    """, arguments: [timestamp, timestamp, id])
+            case .markWatched:
+                try db.execute(sql: """
+                    INSERT INTO playback_state (media_file_id, position, watched, updated_at, position_updated_at)
+                    SELECT id, 0, 1, ?, ? FROM media_file WHERE id = ?
+                    ON CONFLICT(media_file_id) DO UPDATE SET position = 0, watched = 1,
+                        updated_at = excluded.updated_at, position_updated_at = excluded.position_updated_at
+                    """, arguments: [timestamp, timestamp, id])
             }
         }
     }

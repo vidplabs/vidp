@@ -130,16 +130,21 @@ struct LibraryPlaybackStore {
         }
         try db.execute(sql: """
             INSERT INTO playback_state (media_file_id, position, duration, watched, play_count,
-                last_played_at, aid, sid, speed, updated_at, position_updated_at, aid_updated_at, sid_updated_at)
+                last_played_at, aid, sid, speed, updated_at, position_updated_at, aid_updated_at, sid_updated_at,
+                continue_watching_dismissed_at)
             SELECT ?, position, duration, watched, play_count, last_played_at, aid, sid, speed, updated_at,
                 coalesce(position_updated_at, last_played_at,
                     CASE WHEN position != 0 OR duration IS NOT NULL OR watched != 0 OR play_count != 0 THEN updated_at END),
                 coalesce(aid_updated_at, CASE WHEN aid IS NOT NULL THEN updated_at END),
-                coalesce(sid_updated_at, CASE WHEN sid IS NOT NULL THEN updated_at END)
+                coalesce(sid_updated_at, CASE WHEN sid IS NOT NULL THEN updated_at END), continue_watching_dismissed_at
             FROM playback_state WHERE media_file_id = ?
             ON CONFLICT(media_file_id) DO UPDATE SET
                 \(updates.joined(separator: ", ")),
                 speed = coalesce(playback_state.speed, excluded.speed),
+                continue_watching_dismissed_at = CASE
+                    WHEN playback_state.continue_watching_dismissed_at IS NULL THEN excluded.continue_watching_dismissed_at
+                    WHEN excluded.continue_watching_dismissed_at IS NULL THEN playback_state.continue_watching_dismissed_at
+                    ELSE max(playback_state.continue_watching_dismissed_at, excluded.continue_watching_dismissed_at) END,
                 updated_at = max(playback_state.updated_at, excluded.updated_at)
             """, arguments: [target, source])
         // Keep every live session attached through subsequent moves/merges.

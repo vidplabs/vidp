@@ -85,9 +85,10 @@ struct LibraryHomeView: View {
     let addFolder: () -> Void
     let openShow: (Int64) -> Void
     let openDestination: (LibraryDestination) -> Void
+    let updateContinueWatching: (LibraryFolderStore.IndexedVideo, LibraryFolderStore.ContinueWatchingAction) -> Void
 
     private var watching: [LibraryFolderStore.IndexedVideo] {
-        videos.filter { $0.isOnline && !$0.isWatched && ($0.resumePosition ?? 0) > 0 }
+        videos.filter { $0.isOnline && !$0.isWatched && !$0.isContinueWatchingDismissed && ($0.resumePosition ?? 0) > 0 }
             .sorted { a, b in
                 let left = a.lastPlayedAt ?? .distantPast, right = b.lastPlayedAt ?? .distantPast
                 return left == right ? a.id > b.id : left > right
@@ -127,6 +128,13 @@ struct LibraryHomeView: View {
                              emptyMessage: watching.isEmpty ? "Videos you start watching appear here." : nil) {
                 ForEach(watching) { video in
                     LibraryVideoCard.continueWatching(video: video) { play(video) }
+                        .overlay(alignment: .bottomTrailing) {
+                            LibraryContinueWatchingMenu(title: video.title) { action in
+                                updateContinueWatching(video, action)
+                            }
+                            .padding(.trailing, 12)
+                            .padding(.bottom, 8)
+                        }
                 }
             }
             TimelineView(.everyMinute) { context in
@@ -137,6 +145,8 @@ struct LibraryHomeView: View {
                         emptyMessage: "No movies yet.", destination: .movies)
             posterShelf("TV Series", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "episode" }),
                         emptyMessage: "No TV series yet.", destination: .tvShows)
+            posterShelf("Other Videos", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "other" }),
+                        emptyMessage: "No other videos yet.", destination: .otherVideos)
         }
     }
 
@@ -150,6 +160,65 @@ struct LibraryHomeView: View {
                 }
             }
         }
+    }
+}
+
+/// The ellipsis is a separate button from the playable card. Use the system
+/// AppKit menu to anchor above and at the trailing edge of the control.
+private struct LibraryContinueWatchingMenu: View {
+    let title: String
+    let select: (LibraryFolderStore.ContinueWatchingAction) -> Void
+    @State private var presenter = Presenter()
+
+    var body: some View {
+        Button { presenter.open(select: select) } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 24, height: 20)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(Anchor(presenter: presenter).allowsHitTesting(false))
+        .libraryActionCursor()
+        .accessibilityLabel("More options for \(title)")
+    }
+
+    @MainActor
+    final class Presenter: NSObject {
+        weak var anchor: NSView?
+        private var select: ((LibraryFolderStore.ContinueWatchingAction) -> Void)?
+
+        func open(select: @escaping (LibraryFolderStore.ContinueWatchingAction) -> Void) {
+            guard let anchor, anchor.window != nil else { return }
+            self.select = select
+            defer { self.select = nil }
+            let menu = NSMenu()
+            for (tag, label) in ["Remove from Continue Watching", "Mark as Watched"].enumerated() {
+                let item = NSMenuItem(title: label, action: #selector(chosen(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = tag
+                menu.addItem(item)
+            }
+            let size = menu.size
+            let gap: CGFloat = 4
+            let top = anchor.isFlipped ? anchor.bounds.minY - gap - size.height : anchor.bounds.maxY + gap + size.height
+            menu.popUp(positioning: nil, at: NSPoint(x: anchor.bounds.maxX - size.width, y: top), in: anchor)
+        }
+
+        @objc private func chosen(_ item: NSMenuItem) {
+            select?(item.tag == 0 ? .remove : .markWatched)
+        }
+    }
+
+    private struct Anchor: NSViewRepresentable {
+        let presenter: Presenter
+        func makeNSView(context: Context) -> NSView {
+            let view = NSView()
+            presenter.anchor = view
+            return view
+        }
+        func updateNSView(_ view: NSView, context: Context) { presenter.anchor = view }
     }
 }
 

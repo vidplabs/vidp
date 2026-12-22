@@ -198,7 +198,8 @@ private struct LibraryShellContent: View {
                 LibraryNativeWindowBackdrop()
                 LibraryHomeView(videos: videos, hasFolders: !folders.isEmpty, canAddFolder: canAddFolder,
                                 heroHeight: $heroHeight, scrollOffset: $homeOffset,
-                                play: play, addFolder: chooseFolder, openShow: openShow, openDestination: selectDestination)
+                                play: play, addFolder: chooseFolder, openShow: openShow, openDestination: selectDestination,
+                                updateContinueWatching: updateContinueWatching)
             } else if navigation.destination == .recentlyAdded && !folders.isEmpty {
                 LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openShow: openShow)
             } else {
@@ -452,6 +453,15 @@ private struct LibraryShellContent: View {
                     scanner.scan()
                 } catch { errorMessage = error.localizedDescription }
             }
+        }
+    }
+
+    private func updateContinueWatching(_ video: LibraryFolderStore.IndexedVideo, action: LibraryFolderStore.ContinueWatchingAction) {
+        edits.enqueue {
+            do {
+                try await scanner.store.updateContinueWatching(video.id, action: action)
+                await refresh()
+            } catch { errorMessage = error.localizedDescription }
         }
     }
 
