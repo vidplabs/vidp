@@ -173,6 +173,19 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertNil(nextMonth.shelf(for: try date("2026-12-31T23:59:59Z")))
     }
 
+    func testSeriesCardMetadataRanges() {
+        XCTAssertEqual(LibraryDisplayMetadata.yearRange([2022, 2019, 2022]), "2019–22")
+        XCTAssertEqual(LibraryDisplayMetadata.yearRange([1999, 2001]), "1999–2001")
+        XCTAssertEqual(LibraryDisplayMetadata.yearRange([2001, 2009]), "2001–09")
+        XCTAssertEqual(LibraryDisplayMetadata.yearRange([2022, 2022]), "2022")
+        XCTAssertNil(LibraryDisplayMetadata.yearRange([]))
+        XCTAssertEqual(LibraryDisplayMetadata.range([3, 1, 2], prefix: "S"), "S1–S3")
+        XCTAssertEqual(LibraryDisplayMetadata.seasonRange([1, 1]), "Season 1")
+        XCTAssertEqual(LibraryDisplayMetadata.seasonRange([1, 3]), "S1–S3")
+        XCTAssertNil(LibraryDisplayMetadata.seasonRange([]))
+        XCTAssertNil(LibraryDisplayMetadata.range([]))
+    }
+
     func testVideoCardPillFollowsLibraryClassification() {
         XCTAssertEqual(LibraryVideoCard.typeLabel(for: "movie"), "Movie")
         XCTAssertEqual(LibraryVideoCard.typeLabel(for: "episode"), "TV Series")
@@ -267,6 +280,10 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertTrue(LibraryRecentWindow(now: later).flattenedEntries(from: videos).isEmpty)
         let show = try XCTUnwrap(posters.first { $0.showTitle != nil })
         XCTAssertEqual(show.showTitle, "Example Show")
+        XCTAssertEqual(show.seriesMetadata, ["S1–S2"])
+        XCTAssertEqual(LibraryPosterEntry.grouped([show.video], allVideos: videos).first?.seriesMetadata, ["S1–S2"])
+        XCTAssertEqual(LibraryPosterEntry.grouped([show.video]).first?.seriesMetadata,
+                       show.video.seasonNumber.map { ["Season \($0)"] })
         guard case .show(let showID) = show.id else { return XCTFail("Expected a series card") }
         let episodes = LibraryPosterEntry.episodes(videos, showID: showID)
         XCTAssertEqual(episodes.map(\.episodeNumber), [1, 3, 7])

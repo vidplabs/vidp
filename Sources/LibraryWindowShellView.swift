@@ -228,8 +228,8 @@ private struct LibraryShellContent: View {
                     VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
                         HStack { Spacer(); sortMenu }
                         LibraryPosterGrid {
-                            ForEach(LibraryPosterEntry.grouped(displayedVideos)) { entry in
-                                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, canPlay: canPlay(entry.video)) {
+                            ForEach(LibraryPosterEntry.grouped(displayedVideos, allVideos: videos)) { entry in
+                                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata, canPlay: canPlay(entry.video)) {
                                     if case .show(let showID) = entry.id { openShow(showID) }
                                     else { play(entry.video) }
                                 }

@@ -32,20 +32,24 @@ struct LibraryPosterEntry: Identifiable {
 
     let id: ID
     let video: LibraryFolderStore.IndexedVideo
+    var seriesMetadata: [String]? = nil
 
     var showTitle: String? {
         if case .show = id { return video.showTitle ?? video.title }
         return nil
     }
 
-    static func grouped(_ videos: [LibraryFolderStore.IndexedVideo]) -> [Self] {
+    static func grouped(_ videos: [LibraryFolderStore.IndexedVideo],
+                        allVideos: [LibraryFolderStore.IndexedVideo]? = nil) -> [Self] {
+        let episodesByShow = Dictionary(grouping: (allVideos ?? videos).filter { $0.kind == "episode" && $0.showID != nil }, by: \.showID)
         var seenShows = Set<Int64>()
         return videos.compactMap { video in
             guard video.kind == "episode", let showID = video.showID else {
                 return Self(id: .video(video.id), video: video)
             }
             guard seenShows.insert(showID).inserted else { return nil }
-            return Self(id: .show(showID), video: video)
+            return Self(id: .show(showID), video: video,
+                        seriesMetadata: LibraryDisplayMetadata.series(episodesByShow[showID] ?? [video]))
         }
     }
 
@@ -227,7 +231,7 @@ struct LibraryHomeView: View {
         LibraryCardShelf(title: title, heading: .title2.bold(), emptyMessage: entries.isEmpty ? emptyMessage : nil,
                          openSection: { openDestination(destination) }) {
             ForEach(entries) { entry in
-                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle) {
+                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata) {
                     if case .show(let showID) = entry.id { openShow(showID) }
                     else { play(entry.video) }
                 }
@@ -336,6 +340,48 @@ struct LibraryHeroCopy<Content: View>: View {
     }
 }
 
+enum LibraryDisplayMetadata {
+    static func range(_ values: [Int], prefix: String = "") -> String? {
+        guard let first = values.min(), let last = values.max() else { return nil }
+        return first == last ? "\(prefix)\(first)" : "\(prefix)\(first)–\(prefix)\(last)"
+    }
+
+    static func yearRange(_ years: [Int]) -> String? {
+        guard let first = years.min(), let last = years.max() else { return nil }
+        if first == last { return String(first) }
+        if first / 100 == last / 100 {
+            return "\(first)–" + String(format: "%02d", last % 100)
+        }
+        return "\(first)–\(last)"
+    }
+
+    static func seasonRange(_ seasons: [Int]) -> String? {
+        guard let first = seasons.min(), let last = seasons.max() else { return nil }
+        return first == last ? "Season \(first)" : range(seasons, prefix: "S")
+    }
+
+    static func series(_ episodes: [LibraryFolderStore.IndexedVideo]) -> [String] {
+        let years = episodes.flatMap { [$0.year, $0.showYear].compactMap { $0 } }.filter { $0 > 0 }
+        let seasons = episodes.compactMap(\.seasonNumber).filter { $0 >= 0 }
+        return [yearRange(years), seasonRange(seasons)].compactMap { $0 }
+    }
+
+    static func yearAndGenres(_ video: LibraryFolderStore.IndexedVideo, includeGenres: Bool = true) -> [String] {
+        let year = video.displayYear.flatMap { $0 > 0 ? String($0) : nil }
+        let genres = video.displayGenres.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return [year, includeGenres && !genres.isEmpty ? genres.joined(separator: ", ") : nil].compactMap { $0 }
+    }
+
+    static func runtime(_ video: LibraryFolderStore.IndexedVideo) -> String? {
+        guard let seconds = [video.mediaDuration, video.playbackDuration].compactMap({ $0 }).first(where: { $0.isFinite && $0 > 0 }),
+              seconds / 60 < Double(Int.max) else { return nil }
+        let minutes = max(1, Int((seconds / 60).rounded()))
+        let hours = minutes / 60, rest = minutes % 60
+        if hours == 0 { return "\(minutes)m" }
+        return rest == 0 ? "\(hours)h" : "\(hours)h \(rest)m"
+    }
+}
+
 /// Shared metadata and playback action used by Home and series heroes.
 struct LibraryHeroPlaybackControls: View {
     let video: LibraryFolderStore.IndexedVideo
@@ -343,9 +389,12 @@ struct LibraryHeroPlaybackControls: View {
 
     static func details(for video: LibraryFolderStore.IndexedVideo) -> [String] {
         let isEpisode = video.kind == "episode"
-        return [isEpisode ? LibrarySeriesPage.episodeNumberLabel(video) : nil,
-                isEpisode ? LibrarySeriesPage.episodeName(video) : nil,
-                LibraryVideoCard.isInProgress(video) ? LibraryVideoCard.timeLeft(video) : nil].compactMap { $0 }
+        return LibraryDisplayMetadata.yearAndGenres(video) + [
+            LibraryDisplayMetadata.runtime(video),
+            isEpisode ? LibrarySeriesPage.episodeNumberLabel(video) : nil,
+            isEpisode ? LibrarySeriesPage.episodeName(video) : nil,
+            LibraryVideoCard.isInProgress(video) ? LibraryVideoCard.timeLeft(video) : nil
+        ].compactMap { $0 }
     }
 
     var body: some View {
@@ -508,7 +557,7 @@ struct LibraryRecentWindow {
             lhs.recentAddedAt == rhs.recentAddedAt ? lhs.id > rhs.id : lhs.recentAddedAt > rhs.recentAddedAt
         }
         var rows: [Shelf: [LibraryPosterEntry]] = [:]
-        for entry in LibraryPosterEntry.grouped(sorted) {
+        for entry in LibraryPosterEntry.grouped(sorted, allVideos: videos) {
             if let shelf = shelf(for: entry.video.recentAddedAt) { rows[shelf, default: []].append(entry) }
         }
         return rows
@@ -536,7 +585,7 @@ struct LibraryRecentlyAddedView: View {
                         LibraryCardShelf(title: shelf.rawValue, heading: .title2.bold(),
                                          emptyMessage: entries.isEmpty ? "No additions in this period." : nil) {
                             ForEach(entries) { entry in
-                                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle,
+                                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata,
                                                  canPlay: canPlay(entry.video)) {
                                     if case .show(let showID) = entry.id { openShow(showID) }
                                     else { play(entry.video) }
@@ -696,6 +745,7 @@ struct LibraryVideoCard: View {
     var wide = false
     var showProgress = false
     var showTitle: String?
+    var seriesMetadata: [String]?
     var titleOverride: String?
     var showType = true
     var canPlay = true
@@ -725,10 +775,20 @@ struct LibraryVideoCard: View {
         Button(action: action) {
             ZStack(alignment: .bottomLeading) {
                 Color(nsColor: .controlBackgroundColor)
-                Text(title).font(.headline)
-                    .foregroundStyle(.secondary).multilineTextAlignment(.center)
-                    .padding(.horizontal, 16).padding(.bottom, showProgress ? 22 : 0)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 6) {
+                    Text(title).font(.headline)
+                    if showType && !wide {
+                        let metadata = seriesMetadata ?? LibraryDisplayMetadata.yearAndGenres(video, includeGenres: false)
+                        if !metadata.isEmpty {
+                            Text(metadata.joined(separator: " · "))
+                                .font(.caption)
+                                .lineLimit(2)
+                        }
+                    }
+                }
+                .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                .padding(.horizontal, 16).padding(.bottom, showProgress ? 22 : 0)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 if showProgress {
                     Rectangle().fill(.regularMaterial)
                         .environment(\.colorScheme, .dark)

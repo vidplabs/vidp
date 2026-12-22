@@ -219,10 +219,15 @@ public actor LibraryFolderStore {
         public let seasonNumber: Int?
         public let episodeNumber: Int?
         public let year: Int?
+        public let showYear: Int?
+        public var displayYear: Int? { kind == "episode" ? showYear ?? year : year }
         public let addedAt: Date
         public let finderAddedAt: Date?
         public var recentAddedAt: Date { finderAddedAt ?? addedAt }
         public let genres: [String]
+        public let showGenres: [String]
+        public var displayGenres: [String] { kind == "episode" && !showGenres.isEmpty ? showGenres : genres }
+        public let mediaDuration: Double?
         public let resumePosition: Double?
         public let playbackDuration: Double?
         public let lastPlayedAt: Date?
@@ -238,6 +243,7 @@ public actor LibraryFolderStore {
             let rows = try Row.fetchAll(db, sql: """
                 SELECT m.id, m.folder_id, m.rel_path, m.added_at, m.finder_added_at, m.state, i.title, i.kind,
                        i.year, i.genres, i.match_state, i.show_id, i.season_number, i.episode_number, s.title AS show_title,
+                       s.year AS show_year, s.genres AS show_genres, m.duration AS media_duration,
                        p.position, p.duration, p.last_played_at, p.watched,
                        p.continue_watching_dismissed_at >= coalesce(p.last_played_at, 0) AS continue_watching_dismissed
                 FROM media_file m JOIN library_folder f ON f.id = m.folder_id
@@ -252,10 +258,12 @@ public actor LibraryFolderStore {
                 return IndexedVideo(id: row["id"], folderID: row["folder_id"], relativePath: path,
                     title: (row["title"] as String?) ?? ((path as NSString).lastPathComponent as NSString).deletingPathExtension,
                     kind: row["kind"], showTitle: row["show_title"], showID: row["show_id"],
-                    seasonNumber: row["season_number"], episodeNumber: row["episode_number"], year: row["year"],
+                    seasonNumber: row["season_number"], episodeNumber: row["episode_number"], year: row["year"], showYear: row["show_year"],
                     addedAt: Date(timeIntervalSince1970: row["added_at"]),
                     finderAddedAt: (row["finder_added_at"] as Double?).map(Date.init(timeIntervalSince1970:)),
                     genres: genres.flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
+                    showGenres: (row["show_genres"] as String?).flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
+                    mediaDuration: row["media_duration"],
                     resumePosition: row["position"], playbackDuration: row["duration"],
                     lastPlayedAt: (row["last_played_at"] as Double?).map(Date.init(timeIntervalSince1970:)),
                     isWatched: (row["watched"] as Bool?) ?? false,
