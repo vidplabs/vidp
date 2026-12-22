@@ -34,6 +34,15 @@ final class LibraryWindowShellTests: XCTestCase {
         let split = try XCTUnwrap(findNativeSplitView(library))
         let sidebar = try XCTUnwrap(split.arrangedSubviews.first)
         let detail = try XCTUnwrap(split.arrangedSubviews.last)
+        // Geometry-driven calibration may need a subsequent SwiftUI layout.
+        // Allow the actual native allocation to settle before asserting it.
+        for _ in 0..<30 {
+            let insets = detail.safeAreaInsets
+            let viewport = detail.bounds.width - insets.left - insets.right
+            if abs(split.bounds.width - viewport - 220) <= 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+            shell.layoutSubtreeIfNeeded()
+        }
         // The native split can overlay its detail frame on the sidebar and
         // reserve space via safe-area insets (rather than disjoint frames).
         // Test the usable content geometry in either presentation.
@@ -67,6 +76,39 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertTrue(shell.subviews.last === library)
         XCTAssertTrue(player.superview === shell)
         XCTAssertNotNil(window.toolbar)
+
+        // Calibration must survive restoration of the same shell and ordinary
+        // resizing: the detail viewport should continue to reserve the target.
+        for width: CGFloat in [1000, 1220] {
+            window.setContentSize(NSSize(width: width, height: 720))
+            shell.layoutSubtreeIfNeeded()
+            for _ in 0..<30 {
+                let insets = detail.safeAreaInsets
+                let viewport = detail.bounds.width - insets.left - insets.right
+                if abs(split.bounds.width - width) <= 1,
+                   abs(split.bounds.width - viewport - 220) <= 1 { break }
+                try await Task.sleep(for: .milliseconds(20))
+                shell.layoutSubtreeIfNeeded()
+            }
+            let insets = detail.safeAreaInsets
+            let viewport = detail.bounds.width - insets.left - insets.right
+            XCTAssertEqual(split.bounds.width, width, accuracy: 1)
+            XCTAssertEqual(split.bounds.width - viewport, 220, accuracy: 1)
+        }
+    }
+
+    func testSidebarCalibrationUsesActualNativeAllocation() {
+        var calibration = LibrarySidebarWidthCalibration()
+        XCTAssertEqual(calibration.preferredWidth, 220)
+        calibration.observe(detailFrame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        calibration.observe(detailFrame: CGRect(x: 228, y: 0, width: 0, height: 720))
+        calibration.observe(detailFrame: CGRect(x: 221, y: 0, width: 999, height: 720))
+        XCTAssertEqual(calibration.preferredWidth, 220)
+        calibration.observe(detailFrame: CGRect(x: 228, y: 0, width: 992, height: 720))
+        XCTAssertEqual(calibration.preferredWidth, 212)
+        calibration.observe(detailFrame: CGRect(x: 220, y: 0, width: 1000, height: 720))
+        calibration.observe(detailFrame: CGRect(x: 228, y: 0, width: 992, height: 720))
+        XCTAssertEqual(calibration.preferredWidth, 212, "Do not repeatedly shrink the native sidebar")
     }
 
     @MainActor

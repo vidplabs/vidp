@@ -126,6 +126,7 @@ private struct LibraryShellContent: View {
     @State private var videos: [LibraryFolderStore.IndexedVideo] = []
     @State private var query = ""
     @State private var selectedGenre: String?
+    @State private var sidebarWidth = LibrarySidebarWidthCalibration()
     @State private var homeOffset: CGFloat = 0
     @State private var heroHeight: CGFloat = 0
     @State private var seriesHeroHeight: CGFloat = 0
@@ -161,11 +162,17 @@ private struct LibraryShellContent: View {
                     .ignoresSafeArea(edges: .top)
             }
             NavigationSplitView {
-                sidebar.navigationSplitViewColumnWidth(220)
+                sidebar.navigationSplitViewColumnWidth(sidebarWidth.preferredWidth)
             } detail: {
                 detailContent
                     .ignoresSafeArea(edges: .top)
+                    .onGeometryChange(for: CGRect.self) { proxy in
+                        proxy.frame(in: .named("librarySplit"))
+                    } action: { frame in
+                        sidebarWidth.observe(detailFrame: frame)
+                    }
             }
+            .coordinateSpace(name: "librarySplit")
             .toolbar(removing: .sidebarToggle)
         }
         // The native split view extends into the title bar; clipping this stack

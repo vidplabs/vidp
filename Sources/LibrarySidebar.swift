@@ -4,6 +4,25 @@
 import AppKit
 import SwiftUI
 
+/// A native split-view column width is a preference, not its final allocation.
+/// Some system versions add native outer chrome. Calibrate the preference once
+/// against the actual detail origin rather than hardcoding an OS-specific inset.
+struct LibrarySidebarWidthCalibration: Equatable {
+    static let target: CGFloat = 220
+    private(set) var preferredWidth = target
+    private var didCorrect = false
+
+    mutating func observe(detailFrame: CGRect) {
+        guard !didCorrect, detailFrame.width >= 400, detailFrame.minX.isFinite else { return }
+        let discrepancy = detailFrame.minX - Self.target
+        // Ignore rounding and transient/collapsed layout. A large discrepancy
+        // is not the small native wrapper inset this calibration addresses.
+        guard abs(discrepancy) > 1, abs(discrepancy) <= Self.target / 10 else { return }
+        preferredWidth = Self.target - discrepancy
+        didCorrect = true
+    }
+}
+
 /// System sidebar rows; the parent owns navigation and folder actions.
 struct LibrarySidebar: View {
     struct Folder: Identifiable {
