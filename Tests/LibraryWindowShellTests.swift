@@ -306,6 +306,63 @@ final class LibraryWindowShellTests: XCTestCase {
     }
 
     @MainActor
+    func testSeriesContinueWatchingFollowsLatestEpisodeAndNextUnwatched() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let media = root.appendingPathComponent("Videos")
+        let season1 = media.appendingPathComponent("Example Show/Season 01")
+        let season2 = media.appendingPathComponent("Example Show/Season 02")
+        try FileManager.default.createDirectory(at: season1, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: season2, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let e3 = season1.appendingPathComponent("Example Show S01E03.mkv")
+        let e4 = season1.appendingPathComponent("Example Show S01E04.mkv")
+        let e5 = season2.appendingPathComponent("Example Show S02E01.mkv")
+        for (i, file) in [e3, e4, e5].enumerated() {
+            try Data(repeating: UInt8(i), count: 1_100_000 + i).write(to: file)
+        }
+        let db = root.appendingPathComponent("Library.sqlite")
+        let store = LibraryFolderStore(databaseURL: db)
+        try await store.add(media)
+        _ = try await store.scan()
+        let defaultsName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let session = LibraryPlaybackSession(defaults: defaults, databaseURL: db)
+        session.savePosition(path: e3.path, position: 1200, duration: 2400)
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        session.savePosition(path: e4.path, position: 600, duration: 2400)
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        var videos = try await store.indexedVideos()
+        let episode4 = try XCTUnwrap(videos.first { $0.episodeNumber == 4 })
+        let next = try XCTUnwrap(videos.first { $0.seasonNumber == 2 })
+        XCTAssertEqual(LibraryContinueWatchingEntry.entries(from: videos).map(\.video.id), [episode4.id])
+        XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.id, episode4.id)
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.id, episode4.id)
+        XCTAssertTrue(LibraryHeroPlaybackControls.details(for: episode4).contains("Season 1 · Episode 4"))
+        XCTAssertEqual(videos.first { $0.episodeNumber == 3 }?.resumePosition, 1200)
+        try await store.updateContinueWatching(episode4.id, action: .markWatched)
+        videos = try await store.indexedVideos()
+        let queued = try XCTUnwrap(LibraryContinueWatchingEntry.entries(from: videos).first)
+        XCTAssertEqual(queued.video.id, next.id)
+        XCTAssertEqual(queued.activity.id, episode4.id)
+        XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.id, next.id)
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.id, next.id)
+        XCTAssertTrue(LibraryHeroPlaybackControls.details(for: next).contains("Season 2 · Episode 1"))
+        try await store.updateContinueWatching(queued.activity.id, action: .remove)
+        videos = try await store.indexedVideos()
+        XCTAssertTrue(LibraryContinueWatchingEntry.entries(from: videos).isEmpty)
+        XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.id, next.id)
+        session.savePosition(path: e5.path, position: 120, duration: 2400)
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        videos = try await store.indexedVideos()
+        XCTAssertEqual(LibraryContinueWatchingEntry.entries(from: videos).map(\.video.id), [next.id])
+        XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.id, next.id)
+        try await store.updateContinueWatching(next.id, action: .markWatched)
+        videos = try await store.indexedVideos()
+        XCTAssertTrue(LibraryContinueWatchingEntry.entries(from: videos).isEmpty)
+    }
+
+    @MainActor
     func testPlaybackReturnRefreshesHeroAfterCheckpointWithoutScan() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let media = root.appendingPathComponent("Videos")

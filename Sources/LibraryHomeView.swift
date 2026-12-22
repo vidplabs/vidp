@@ -61,6 +61,82 @@ struct LibraryPosterEntry: Identifiable {
     }
 }
 
+/// A show follows its most recently played episode, never an older partial
+/// episode just because that episode was skipped rather than marked watched.
+struct LibrarySeriesProgress {
+    typealias Video = LibraryFolderStore.IndexedVideo
+    let episodes: [Video]
+    let latest: Video?
+
+    init(_ episodes: [Video]) {
+        self.episodes = episodes.sorted { lhs, rhs in
+            let l = (lhs.seasonNumber ?? Int.max, lhs.episodeNumber ?? Int.max)
+            let r = (rhs.seasonNumber ?? Int.max, rhs.episodeNumber ?? Int.max)
+            if l != r { return l < r }
+            let order = lhs.relativePath.localizedStandardCompare(rhs.relativePath)
+            return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
+        }
+        latest = episodes.filter { $0.lastPlayedAt != nil }.max {
+            let a = $0.lastPlayedAt ?? .distantPast, b = $1.lastPlayedAt ?? .distantPast
+            return a == b ? $0.id < $1.id : a < b
+        }
+    }
+
+    func next(canPlay: (Video) -> Bool = { $0.isOnline }) -> Video? {
+        guard let latest else { return nil }
+        if !latest.isWatched { return canPlay(latest) ? latest : nil }
+        guard let index = episodes.firstIndex(where: { $0.id == latest.id }) else { return nil }
+        return episodes.dropFirst(index + 1).first { candidate in
+            let sameEpisode = latest.episodeNumber != nil && candidate.seasonNumber == latest.seasonNumber
+                && candidate.episodeNumber == latest.episodeNumber
+            return !sameEpisode && !candidate.isWatched && canPlay(candidate)
+        }
+    }
+
+    func featured(canPlay: (Video) -> Bool = { $0.isOnline }) -> Video? {
+        if let next = next(canPlay: canPlay) { return next }
+        if let latest, canPlay(latest) { return latest }
+        return episodes.first(where: canPlay)
+    }
+}
+
+struct LibraryContinueWatchingEntry: Identifiable {
+    typealias Video = LibraryFolderStore.IndexedVideo
+    let id: LibraryPosterEntry.ID
+    let video: Video
+    let activity: Video
+
+    var title: String? {
+        guard case .show = id, let showTitle = video.showTitle else { return nil }
+        let episode = video.episodeNumber.map { number in
+            video.seasonNumber.map { "S\($0) E\(number)" } ?? "Episode \(number)"
+        }
+        return [showTitle, episode].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    static func entries(from videos: [Video]) -> [Self] {
+        var shows: [Int64: [Video]] = [:]
+        var entries: [Self] = []
+        for video in videos {
+            if video.kind == "episode", let showID = video.showID {
+                shows[showID, default: []].append(video)
+            } else if video.isOnline && !video.isWatched && !video.isContinueWatchingDismissed && (video.resumePosition ?? 0) > 0 {
+                entries.append(.init(id: .video(video.id), video: video, activity: video))
+            }
+        }
+        for (showID, episodes) in shows {
+            let progress = LibrarySeriesProgress(episodes)
+            guard let activity = progress.latest, !activity.isContinueWatchingDismissed,
+                  let video = progress.next() else { continue }
+            entries.append(.init(id: .show(showID), video: video, activity: activity))
+        }
+        return entries.sorted {
+            let a = $0.activity.lastPlayedAt ?? .distantPast, b = $1.activity.lastPlayedAt ?? .distantPast
+            return a == b ? $0.activity.id > $1.activity.id : a > b
+        }
+    }
+}
+
 struct LibraryHeroArtwork: View {
     var body: some View {
         ZStack {
@@ -87,13 +163,7 @@ struct LibraryHomeView: View {
     let openDestination: (LibraryDestination) -> Void
     let updateContinueWatching: (LibraryFolderStore.IndexedVideo, LibraryFolderStore.ContinueWatchingAction) -> Void
 
-    private var watching: [LibraryFolderStore.IndexedVideo] {
-        videos.filter { $0.isOnline && !$0.isWatched && !$0.isContinueWatchingDismissed && ($0.resumePosition ?? 0) > 0 }
-            .sorted { a, b in
-                let left = a.lastPlayedAt ?? .distantPast, right = b.lastPlayedAt ?? .distantPast
-                return left == right ? a.id > b.id : left > right
-            }
-    }
+    private var watching: [LibraryContinueWatchingEntry] { LibraryContinueWatchingEntry.entries(from: videos) }
     private var hero: LibraryFolderStore.IndexedVideo? { Self.featuredVideo(in: videos) }
 
     static func featuredVideo(in videos: [LibraryFolderStore.IndexedVideo]) -> LibraryFolderStore.IndexedVideo? {
@@ -101,18 +171,18 @@ struct LibraryHomeView: View {
             let left = lhs.lastPlayedAt ?? .distantPast, right = rhs.lastPlayedAt ?? .distantPast
             return left == right ? lhs.id < rhs.id : left < right
         }
-        return lastPlayed ?? videos.first(where: \.isOnline)
+        guard let selected = lastPlayed ?? videos.first(where: \.isOnline) else { return nil }
+        if selected.kind == "episode", let showID = selected.showID {
+            return LibrarySeriesProgress(LibraryPosterEntry.episodes(videos, showID: showID)).featured() ?? selected
+        }
+        return selected
     }
 
     var body: some View {
         LibraryHeroPage(heroHeight: $heroHeight, scrollOffset: $scrollOffset) {
-            LibraryHeroCopy(title: hero?.title ?? "Your Library") {
+            LibraryHeroCopy(title: hero?.showTitle ?? hero?.title ?? "Your Library") {
                 if let hero {
-                    let canResume = LibraryVideoCard.isInProgress(hero)
-                    if canResume, let detail = LibraryVideoCard.timeLeft(hero) {
-                        Text(detail).font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    LibraryHeroButton(title: canResume ? "Resume" : "Play", symbol: "play.fill") { play(hero) }
+                    LibraryHeroPlaybackControls(video: hero, play: play)
                 } else {
                     Text(hasFolders ? "Your videos will appear here after scanning." : "Add a folder to get started.")
                         .font(.subheadline).foregroundStyle(.secondary)
@@ -126,11 +196,14 @@ struct LibraryHomeView: View {
         } shelves: {
             LibraryCardShelf(title: "Continue Watching", heading: .system(size: 19, weight: .bold),
                              emptyMessage: watching.isEmpty ? "Videos you start watching appear here." : nil) {
-                ForEach(watching) { video in
-                    LibraryVideoCard.continueWatching(video: video) { play(video) }
+                ForEach(watching) { entry in
+                    LibraryVideoCard.continueWatching(video: entry.video, title: entry.title) { play(entry.video) }
                         .overlay(alignment: .bottomTrailing) {
-                            LibraryContinueWatchingMenu(title: video.title) { action in
-                                updateContinueWatching(video, action)
+                            LibraryContinueWatchingMenu(title: entry.title ?? entry.video.title) { action in
+                                switch action {
+                                case .remove: updateContinueWatching(entry.activity, action)
+                                case .markWatched: updateContinueWatching(entry.video, action)
+                                }
                             }
                             .padding(.trailing, 12)
                             .padding(.bottom, 8)
@@ -260,6 +333,27 @@ struct LibraryHeroCopy<Content: View>: View {
         }
         .environment(\.colorScheme, .dark)
         .padding(.horizontal, LibrarySpacing.contentInset).padding(.bottom, LibrarySpacing.sectionGap)
+    }
+}
+
+/// Shared metadata and playback action used by Home and series heroes.
+struct LibraryHeroPlaybackControls: View {
+    let video: LibraryFolderStore.IndexedVideo
+    let play: (LibraryFolderStore.IndexedVideo) -> Void
+
+    static func details(for video: LibraryFolderStore.IndexedVideo) -> [String] {
+        let isEpisode = video.kind == "episode"
+        return [isEpisode ? LibrarySeriesPage.episodeNumberLabel(video) : nil,
+                isEpisode ? LibrarySeriesPage.episodeName(video) : nil,
+                LibraryVideoCard.isInProgress(video) ? LibraryVideoCard.timeLeft(video) : nil].compactMap { $0 }
+    }
+
+    var body: some View {
+        let details = Self.details(for: video)
+        if !details.isEmpty {
+            Text(details.joined(separator: " · ")).font(.subheadline).foregroundStyle(.secondary)
+        }
+        LibraryHeroButton(title: LibraryVideoCard.isInProgress(video) ? "Resume" : "Play", symbol: "play.fill") { play(video) }
     }
 }
 
@@ -493,20 +587,14 @@ struct LibrarySeriesPage: View {
     }
 
     private var featured: LibraryFolderStore.IndexedVideo? {
-        LibraryHomeView.featuredVideo(in: episodes.filter(canPlay))
+        LibrarySeriesProgress(episodes).featured(canPlay: canPlay)
     }
 
     var body: some View {
         LibraryHeroPage(heroHeight: $heroHeight, scrollOffset: $scrollOffset) {
             LibraryHeroCopy(title: episodes.first?.showTitle ?? "TV Show") {
                 if let episode = featured {
-                    let canResume = LibraryVideoCard.isInProgress(episode)
-                    let details = [Self.episodeNumberLabel(episode), Self.episodeName(episode),
-                                   canResume ? LibraryVideoCard.timeLeft(episode) : nil].compactMap { $0 }
-                    if !details.isEmpty {
-                        Text(details.joined(separator: " · ")).font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    LibraryHeroButton(title: canResume ? "Resume" : "Play", symbol: "play.fill") { play(episode) }
+                    LibraryHeroPlaybackControls(video: episode, play: play)
                 } else {
                     Text(episodes.isEmpty ? "No episodes available" : "Episodes are offline")
                         .font(.subheadline).foregroundStyle(.secondary)
