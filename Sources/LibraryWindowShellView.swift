@@ -175,6 +175,14 @@ private struct LibraryShellContent: View {
                 sidebar.navigationSplitViewColumnWidth(ideal: 220)
             } detail: {
                 detailContent
+                    .background {
+                        LibrarySwipeNavigation(canGoBack: navigation.canGoBack, canGoForward: navigation.canGoForward) { direction in
+                            switch direction {
+                            case .back: navigation.goBack()
+                            case .forward: navigation.goForward()
+                            }
+                        }
+                    }
                     .ignoresSafeArea(edges: .top)
             }
             .toolbar(removing: .sidebarToggle)

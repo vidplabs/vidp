@@ -5,6 +5,30 @@ import XCTest
 @testable import Vidp
 
 final class LibraryNavigationTests: XCTestCase {
+    func testPageSwipeRequiresCompletedHorizontalGesture() {
+        var swipe = LibraryPageSwipe()
+        swipe.begin(allowed: true)
+        swipe.add(x: 45, y: 3)
+        swipe.add(x: 30, y: 4)
+        XCTAssertEqual(swipe.end(), .back)
+        XCTAssertNil(swipe.end())
+        swipe.begin(allowed: true)
+        swipe.add(x: -80, y: 8)
+        XCTAssertEqual(swipe.end(), .forward)
+        swipe.begin(allowed: true)
+        swipe.add(x: 80, y: 65)
+        XCTAssertNil(swipe.end())
+        swipe.begin(allowed: true)
+        swipe.add(x: 90, y: 0)
+        XCTAssertNil(swipe.end(cancelled: true))
+        swipe.begin(allowed: false)
+        swipe.add(x: 100, y: 0)
+        XCTAssertNil(swipe.end())
+        XCTAssertEqual(LibraryPageSwipe.nativeDirection(x: -1, y: 0), .back)
+        XCTAssertEqual(LibraryPageSwipe.nativeDirection(x: 1, y: 0), .forward)
+        XCTAssertNil(LibraryPageSwipe.nativeDirection(x: 0, y: 1))
+    }
+
     func testCardTypePillsAreOnlyForPotentiallyMixedSections() {
         for section: LibraryDestination in [.movies, .tvShows, .otherVideos] { XCTAssertFalse(section.showsCardType) }
         for section: LibraryDestination in [.home, .recentlyAdded, .search, .genres, .folder(1), .needsReview] { XCTAssertTrue(section.showsCardType) }
