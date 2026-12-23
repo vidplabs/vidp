@@ -30,6 +30,15 @@ struct LibraryNavigation {
         forwardStack.removeAll()
     }
 
+    /// Unlike reselecting an already selected sidebar tab, the explicit
+    /// Library Home command always returns to the root and clears history.
+    mutating func resetToHome() {
+        destination = .home
+        detailID = nil
+        backStack.removeAll()
+        forwardStack.removeAll()
+    }
+
     mutating func openDetail(_ id: Int64) {
         guard id != detailID else { return }
         backStack.append(detailID)
