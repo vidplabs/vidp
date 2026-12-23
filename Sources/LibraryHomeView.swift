@@ -89,11 +89,13 @@ struct LibrarySeriesProgress {
             return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
         }
         // Legacy playback migration preserves the resume position but has no
-        // historical play date. Use it only when no dated activity is known.
+        // historical play date. Marking an undated episode watched clears that
+        // position, so the watched flag must still anchor progression. Use
+        // undated evidence only when no dated activity is known.
         latest = episodes.filter { $0.lastPlayedAt != nil }.max {
             let a = $0.lastPlayedAt ?? .distantPast, b = $1.lastPlayedAt ?? .distantPast
             return a == b ? $0.id < $1.id : a < b
-        } ?? self.episodes.last { !$0.isWatched && ($0.resumePosition ?? 0) > 0 }
+        } ?? self.episodes.last { $0.isWatched || ($0.resumePosition ?? 0) > 0 }
     }
 
     func next(canPlay: (Video) -> Bool = { $0.isOnline }) -> Video? {

@@ -495,6 +495,63 @@ final class LibraryWindowShellTests: XCTestCase {
     }
 
     @MainActor
+    func testImportedUndatedEpisodeMarkWatchedAdvancesContinueWatchingAndHero() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let media = root.appendingPathComponent("Videos/Example Show/Season 01")
+        try FileManager.default.createDirectory(at: media, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = media.appendingPathComponent("Example Show S01E01.mkv")
+        let second = media.appendingPathComponent("Example Show S01E02.mkv")
+        let third = media.appendingPathComponent("Example Show S01E03.mkv")
+        for (i, file) in [first, second, third].enumerated() {
+            try Data(repeating: UInt8(i), count: 1_100_000 + i).write(to: file)
+        }
+        let db = root.appendingPathComponent("Library.sqlite")
+        let store = LibraryFolderStore(databaseURL: db)
+        try await store.add(root.appendingPathComponent("Videos"))
+        _ = try await store.scan()
+        let defaultsName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        defaults.set(450.0, forKey: "pos:" + second.path)
+        let session = LibraryPlaybackSession(defaults: defaults, databaseURL: db)
+        session.prepare()
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        var videos = try await store.indexedVideos()
+        let imported = try XCTUnwrap(videos.first { $0.episodeNumber == 2 })
+        XCTAssertEqual(imported.resumePosition, 450)
+        XCTAssertNil(imported.lastPlayedAt)
+        XCTAssertEqual(LibraryContinueWatchingEntry.entries(from: videos).first?.video.episodeNumber, 2)
+        XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.episodeNumber, 2)
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.episodeNumber, 2)
+        try await store.updateContinueWatching(imported.id, action: .markWatched)
+        videos = try await store.indexedVideos()
+        let watched = try XCTUnwrap(videos.first { $0.id == imported.id })
+        XCTAssertTrue(watched.isWatched)
+        XCTAssertEqual(watched.resumePosition, 0)
+        XCTAssertNil(watched.lastPlayedAt)
+        let queued = try XCTUnwrap(LibraryContinueWatchingEntry.entries(from: videos).first)
+        XCTAssertEqual(queued.video.episodeNumber, 3)
+        XCTAssertEqual(queued.activity.id, imported.id)
+        XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.episodeNumber, 3)
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.episodeNumber, 3)
+        // Removing the queue entry still hides it without resetting the series hero.
+        try await store.updateContinueWatching(queued.activity.id, action: .remove)
+        videos = try await store.indexedVideos()
+        XCTAssertTrue(LibraryContinueWatchingEntry.entries(from: videos).isEmpty)
+        XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.episodeNumber, 3)
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.episodeNumber, 3)
+        // A real dated play of an older episode must still outrank undated watched evidence.
+        session.savePosition(path: first.path, position: 120, duration: 2400)
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        videos = try await store.indexedVideos()
+        XCTAssertEqual(LibraryContinueWatchingEntry.entries(from: videos).first?.video.episodeNumber, 1)
+        XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.episodeNumber, 1)
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.episodeNumber, 1)
+        XCTAssertTrue(videos.first { $0.id == imported.id }?.isWatched == true)
+    }
+
+    @MainActor
     func testQueuedEpisodeMarkedWatchedSkipsDuplicateCopies() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let media = root.appendingPathComponent("Videos/Example Show/Season 01")
