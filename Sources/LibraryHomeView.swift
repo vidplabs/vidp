@@ -88,21 +88,34 @@ struct LibrarySeriesProgress {
             let order = lhs.relativePath.localizedStandardCompare(rhs.relativePath)
             return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
         }
+        // Legacy playback migration preserves the resume position but has no
+        // historical play date. Use it only when no dated activity is known.
         latest = episodes.filter { $0.lastPlayedAt != nil }.max {
             let a = $0.lastPlayedAt ?? .distantPast, b = $1.lastPlayedAt ?? .distantPast
             return a == b ? $0.id < $1.id : a < b
-        }
+        } ?? self.episodes.last { !$0.isWatched && ($0.resumePosition ?? 0) > 0 }
     }
 
     func next(canPlay: (Video) -> Bool = { $0.isOnline }) -> Video? {
         guard let latest else { return nil }
         if !latest.isWatched { return canPlay(latest) ? latest : nil }
         guard let index = episodes.firstIndex(where: { $0.id == latest.id }) else { return nil }
+        // Progression is by logical episode, not by file. A watched copy
+        // satisfies that episode even when another encoding remains unwatched.
+        let watchedEpisodes = Set(episodes.compactMap { video -> EpisodeKey? in
+            guard video.isWatched, let number = video.episodeNumber else { return nil }
+            return EpisodeKey(season: video.seasonNumber, number: number)
+        })
         return episodes.dropFirst(index + 1).first { candidate in
-            let sameEpisode = latest.episodeNumber != nil && candidate.seasonNumber == latest.seasonNumber
-                && candidate.episodeNumber == latest.episodeNumber
-            return !sameEpisode && !candidate.isWatched && canPlay(candidate)
+            guard !candidate.isWatched, canPlay(candidate) else { return false }
+            guard let number = candidate.episodeNumber else { return true }
+            return !watchedEpisodes.contains(EpisodeKey(season: candidate.seasonNumber, number: number))
         }
+    }
+
+    private struct EpisodeKey: Hashable {
+        let season: Int?
+        let number: Int
     }
 
     func featured(canPlay: (Video) -> Bool = { $0.isOnline }) -> Video? {
