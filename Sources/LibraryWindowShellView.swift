@@ -34,6 +34,7 @@ final class LibraryWindowShellView: NSView {
         return toolbar
     }()
     private(set) var isPlaybackActive = false
+    private(set) var hasDeferredLibraryToolbar = false
 
     init(playerContainer: NSView, scanner: LibraryScanActions,
          startLocation: LibraryStartLocation = LibraryStartLocation(
@@ -64,13 +65,22 @@ final class LibraryWindowShellView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
-    func setPlaybackActive(_ active: Bool) {
+    func setPlaybackActive(_ active: Bool, deferLibraryToolbar: Bool = false) {
         let wasPlaying = isPlaybackActive
         if active && !wasPlaying && !library.isHidden { libraryResponder = window?.firstResponder }
         isPlaybackActive = active
+        hasDeferredLibraryToolbar = !active && deferLibraryToolbar
         if !active && wasPlaying { showingIdlePlayer = false }
         updateVisibility()
         if !active, wasPlaying, let responder = libraryResponder { window?.makeFirstResponder(responder) }
+    }
+
+    /// The native fullscreen title bar is a separate AppKit window. Do not
+    /// mount the Library toolbar while the player Space is animating out.
+    func finishDeferredLibraryToolbar() {
+        guard hasDeferredLibraryToolbar else { return }
+        hasDeferredLibraryToolbar = false
+        updateVisibility()
     }
 
     func showLibrary() {
@@ -100,7 +110,7 @@ final class LibraryWindowShellView: NSView {
             window.toolbar = nil
             if let previousMinimum { window.minSize = previousMinimum }
             previousMinimum = nil
-        } else if !showPlayer, window.toolbar !== libraryToolbar {
+        } else if !showPlayer, !hasDeferredLibraryToolbar, window.toolbar !== libraryToolbar {
             previousMinimum = window.minSize
             window.toolbar = libraryToolbar
             window.toolbarStyle = .unified
