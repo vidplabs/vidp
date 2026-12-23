@@ -4,20 +4,35 @@
 import AppKit
 import SwiftUI
 
-/// A native split-view column width is a preference, not its final allocation.
-/// Some system versions add native outer chrome. Calibrate the preference once
-/// against the actual detail origin rather than hardcoding an OS-specific inset.
+/// The modern native overlay sidebar can add outer chrome to its preferred
+/// column width. Calibrate once from the actual detail origin. Classic split
+/// views already allocate the requested width plus their native divider, so
+/// their transient detail origins must never change the column preference.
 struct LibrarySidebarWidthCalibration: Equatable {
     static let target: CGFloat = 220
+    private let calibratesNativeChrome: Bool
     private(set) var preferredWidth = target
     private var didCorrect = false
 
+    init() {
+        if #available(macOS 26, *) {
+            self.init(calibratesNativeChrome: true)
+        } else {
+            self.init(calibratesNativeChrome: false)
+        }
+    }
+
+    init(calibratesNativeChrome: Bool) {
+        self.calibratesNativeChrome = calibratesNativeChrome
+    }
+
     mutating func observe(detailFrame: CGRect) {
-        guard !didCorrect, detailFrame.width >= 400, detailFrame.minX.isFinite else { return }
+        guard calibratesNativeChrome, !didCorrect, detailFrame.width >= 400,
+              detailFrame.minX.isFinite else { return }
         let discrepancy = detailFrame.minX - Self.target
         // Ignore rounding and transient/collapsed layout. A large discrepancy
-        // is not the small native wrapper inset this calibration addresses.
-        guard abs(discrepancy) > 1, abs(discrepancy) <= Self.target / 10 else { return }
+        // or a smaller-than-requested inset is not added native outer chrome.
+        guard discrepancy > 1, discrepancy <= Self.target / 10 else { return }
         preferredWidth = Self.target - discrepancy
         didCorrect = true
     }

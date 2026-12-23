@@ -92,17 +92,35 @@ final class LibraryWindowShellTests: XCTestCase {
             }
             let insets = detail.safeAreaInsets
             let viewport = detail.bounds.width - insets.left - insets.right
-            XCTAssertEqual(split.bounds.width, width, accuracy: 1)
-            XCTAssertEqual(split.bounds.width - viewport, 220, accuracy: 1)
+            let resizeGeometry = "sidebar \(sidebar.frame), detail \(detail.frame), detail insets \(insets), split \(split.bounds)"
+            print("Library split resized to \(width): \(resizeGeometry)")
+            if let controller = split.delegate as? NSSplitViewController {
+                print("Library resized native item thickness: \(controller.splitViewItems.map { ($0.minimumThickness, $0.maximumThickness) })")
+            }
+            XCTAssertEqual(split.bounds.width, width, accuracy: 1, resizeGeometry)
+            XCTAssertEqual(split.bounds.width - viewport, 220, accuracy: 1, resizeGeometry)
         }
     }
 
+    func testClassicSidebarKeepsNativePreferredWidthDuringResize() {
+        var calibration = LibrarySidebarWidthCalibration(calibratesNativeChrome: false)
+        // macOS 15 uses an inline 220-point sidebar plus a one-point divider.
+        // Re-layout can produce transient detail origins that must not shrink it.
+        calibration.observe(detailFrame: CGRect(x: 221, y: 0, width: 999, height: 720))
+        calibration.observe(detailFrame: CGRect(x: 223, y: 0, width: 777, height: 720))
+        calibration.observe(detailFrame: CGRect(x: 218, y: 0, width: 782, height: 720))
+        XCTAssertEqual(calibration.preferredWidth, 220)
+        calibration.observe(detailFrame: CGRect(x: 228, y: 0, width: 992, height: 720))
+        XCTAssertEqual(calibration.preferredWidth, 220)
+    }
+
     func testSidebarCalibrationUsesActualNativeAllocation() {
-        var calibration = LibrarySidebarWidthCalibration()
+        var calibration = LibrarySidebarWidthCalibration(calibratesNativeChrome: true)
         XCTAssertEqual(calibration.preferredWidth, 220)
         calibration.observe(detailFrame: CGRect(x: 0, y: 0, width: 100, height: 100))
         calibration.observe(detailFrame: CGRect(x: 228, y: 0, width: 0, height: 720))
         calibration.observe(detailFrame: CGRect(x: 221, y: 0, width: 999, height: 720))
+        calibration.observe(detailFrame: CGRect(x: 218, y: 0, width: 1002, height: 720))
         XCTAssertEqual(calibration.preferredWidth, 220)
         calibration.observe(detailFrame: CGRect(x: 228, y: 0, width: 992, height: 720))
         XCTAssertEqual(calibration.preferredWidth, 212)
