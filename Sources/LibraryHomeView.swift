@@ -222,6 +222,7 @@ struct LibraryHomeView: View {
     let openDestination: (LibraryDestination) -> Void
     let updateContinueWatching: (LibraryFolderStore.IndexedVideo, LibraryFolderStore.ContinueWatchingAction) -> Void
     let markPortraitWatched: ([Int64], Bool) -> Void
+    let fileInfo: (LibraryFolderStore.IndexedVideo) -> [String]
 
     private var watching: [LibraryContinueWatchingEntry] { Self.visibleContinueWatching(in: videos, hero: hero) }
     private var hero: LibraryFolderStore.IndexedVideo? { Self.featuredVideo(in: videos) }
@@ -254,7 +255,7 @@ struct LibraryHomeView: View {
                 if let hero {
                     LibraryHeroPlaybackControls(video: hero, play: play, info: { openInfo(hero) }, loadTracks: loadTracks,
                                                 watchedTarget: LibraryHeroWatchedTarget(video: hero, allVideos: videos),
-                                                markWatched: markPortraitWatched)
+                                                markWatched: markPortraitWatched, fileInfo: fileInfo(hero))
                 } else {
                     Text(hasFolders ? "Your videos will appear here after scanning." : "Add a folder to get started.")
                         .font(.subheadline).foregroundStyle(.secondary)
@@ -477,6 +478,24 @@ enum LibraryDisplayMetadata {
         return [year, includeGenres && !genres.isEmpty ? genres.joined(separator: ", ") : nil].compactMap { $0 }
     }
 
+    /// Facts about the actual indexed file, using only the known library root
+    /// and validated relative path. No extra filesystem access is needed.
+    static func fileInfo(relativePath: String, fileSize: Int64?, folderPath: String?) -> [String] {
+        let components = relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        guard let filename = components.last,
+              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return [] }
+        let format = (String(filename) as NSString).pathExtension.uppercased()
+        let size = fileSize.flatMap { $0 >= 0 ? ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) : nil }
+        let location: String? = folderPath.flatMap { root in
+            guard root.hasPrefix("/") else { return nil }
+            let folder = components.dropLast().reduce(URL(fileURLWithPath: root, isDirectory: true)) {
+                $0.appendingPathComponent(String($1), isDirectory: true)
+            }
+            return (folder.standardizedFileURL.path as NSString).abbreviatingWithTildeInPath
+        }
+        return [format.isEmpty ? nil : format, size, location].compactMap { $0 }
+    }
+
     static func runtime(_ video: LibraryFolderStore.IndexedVideo) -> String? {
         runtime(seconds: [video.mediaDuration, video.playbackDuration].compactMap({ $0 }).first(where: { $0.isFinite && $0 > 0 }))
     }
@@ -542,6 +561,7 @@ struct LibraryHeroPlaybackControls: View {
     var loadTracks: ((LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?)? = nil
     var watchedTarget: LibraryHeroWatchedTarget? = nil
     var markWatched: (([Int64], Bool) -> Void)? = nil
+    var fileInfo: [String] = []
     @State private var loadedTracks: (key: String, details: LibraryTrackDetails)?
     private var trackKey: String {
         "\(video.id):\(video.folderID):\(video.relativePath):\(video.isOnline):\(video.fileSize ?? -1):\(video.fileModifiedAt ?? -1):\(video.fileFingerprint?.base64EncodedString() ?? "-")"
@@ -579,13 +599,14 @@ struct LibraryHeroPlaybackControls: View {
             let metadataRows = Self.metadataRows(for: video, probedDuration: tracks?.duration)
             let audio = tracks?.audio ?? []
             let subtitles = tracks?.subtitles ?? []
-            if !metadataRows.isEmpty || !audio.isEmpty || !subtitles.isEmpty {
+            if !metadataRows.isEmpty || !audio.isEmpty || !subtitles.isEmpty || !fileInfo.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(Array(metadataRows.enumerated()), id: \.offset) { _, row in
                         Text(row.joined(separator: " · "))
                     }
                     if !audio.isEmpty { trackRow("Audio:", values: audio) }
                     if !subtitles.isEmpty { trackRow("Subtitles:", values: subtitles) }
+                    if !fileInfo.isEmpty { Text(fileInfo.joined(separator: " · ")) }
                 }
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
@@ -869,6 +890,7 @@ struct LibrarySeriesPage: View {
     let back: () -> Void
     let loadTracks: (LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?
     let markWatched: ([Int64], Bool) -> Void
+    let fileInfo: (LibraryFolderStore.IndexedVideo) -> [String]
 
     static func seasons(for episodes: [LibraryFolderStore.IndexedVideo]) -> [Season] {
         Dictionary(grouping: episodes, by: \.seasonNumber).map { Season(id: $0.key, episodes: $0.value) }
@@ -900,7 +922,7 @@ struct LibrarySeriesPage: View {
                 if let episode = featured {
                     LibraryHeroPlaybackControls(video: episode, play: play, loadTracks: loadTracks,
                                                 watchedTarget: LibraryHeroWatchedTarget(video: episode, allVideos: episodes),
-                                                markWatched: markWatched)
+                                                markWatched: markWatched, fileInfo: fileInfo(episode))
                 } else {
                     Text(episodes.isEmpty ? "No episodes available" : "Episodes are offline")
                         .font(.subheadline).foregroundStyle(.secondary)
@@ -983,6 +1005,7 @@ struct LibraryMoviePage: View {
     let back: () -> Void
     let loadTracks: (LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?
     let markWatched: ([Int64], Bool) -> Void
+    let fileInfo: (LibraryFolderStore.IndexedVideo) -> [String]
 
     var body: some View {
         LibraryHeroPage(heroHeight: $heroHeight, scrollOffset: $scrollOffset, posterStyle: video.map(LibraryPosterStyle.init(video:))) {
@@ -990,7 +1013,7 @@ struct LibraryMoviePage: View {
                 if let video {
                     LibraryHeroPlaybackControls(video: video, play: play, canPlay: canPlay(video), loadTracks: loadTracks,
                                                 watchedTarget: LibraryHeroWatchedTarget(video: video, allVideos: [video]),
-                                                markWatched: markWatched)
+                                                markWatched: markWatched, fileInfo: fileInfo(video))
                 }
             }
         } top: {

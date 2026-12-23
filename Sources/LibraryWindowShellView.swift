@@ -223,13 +223,13 @@ private struct LibraryShellContent: View {
                     LibrarySeriesPage(episodes: LibraryPosterEntry.episodes(videos, showID: showID),
                                       heroHeight: $seriesHeroHeight, scrollOffset: $seriesOffset,
                                       canPlay: canPlay, play: play, back: { navigation.goBack() }, loadTracks: loadTracks,
-                                      markWatched: markPortraitWatched)
+                                      markWatched: markPortraitWatched, fileInfo: heroFileInfo)
                         .id(target)
                 case .video(let videoID):
                     LibraryMoviePage(video: videos.first { $0.id == videoID },
                                      heroHeight: $seriesHeroHeight, scrollOffset: $seriesOffset,
                                      canPlay: canPlay, play: play, back: { navigation.goBack() }, loadTracks: loadTracks,
-                                     markWatched: markPortraitWatched)
+                                     markWatched: markPortraitWatched, fileInfo: heroFileInfo)
                         .id(target)
                 }
             } else if navigation.destination == .home {
@@ -237,7 +237,8 @@ private struct LibraryShellContent: View {
                 LibraryHomeView(videos: videos, hasFolders: !folders.isEmpty, canAddFolder: canAddFolder,
                                 heroHeight: $heroHeight, scrollOffset: $homeOffset,
                                 play: play, addFolder: chooseFolder, openPoster: openPoster, openInfo: openInfo, loadTracks: loadTracks, openDestination: selectDestination,
-                                updateContinueWatching: updateContinueWatching, markPortraitWatched: markPortraitWatched)
+                                updateContinueWatching: updateContinueWatching, markPortraitWatched: markPortraitWatched,
+                                fileInfo: heroFileInfo)
             } else if navigation.destination == .recentlyAdded {
                 LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openPoster: openPoster,
                                          markPortraitWatched: markPortraitWatched, titleFilter: titleFilter, filterField: AnyView(titleFilterField),
@@ -357,6 +358,11 @@ private struct LibraryShellContent: View {
         seriesOffset = 0
         seriesHeroHeight = 0
         navigation.openDetail(showID)
+    }
+
+    private func heroFileInfo(_ video: LibraryFolderStore.IndexedVideo) -> [String] {
+        LibraryDisplayMetadata.fileInfo(relativePath: video.relativePath, fileSize: video.fileSize,
+                                        folderPath: folders.first { $0.id == video.folderID }?.path)
     }
 
     private func loadTracks(_ video: LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails? {

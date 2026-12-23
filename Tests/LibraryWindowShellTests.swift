@@ -651,6 +651,18 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertNil(LibraryTrackProbe.inspect(broken))
     }
 
+    func testHeroFileInfoUsesIndexedFactsAndContainingDirectory() {
+        let root = NSHomeDirectory() + "/Desktop"
+        let facts = LibraryDisplayMetadata.fileInfo(relativePath: "Movie.mkv", fileSize: 2_400_000_000, folderPath: root)
+        XCTAssertEqual(facts, ["MKV", ByteCountFormatter.string(fromByteCount: 2_400_000_000, countStyle: .file), "~/Desktop"])
+        let nested = LibraryDisplayMetadata.fileInfo(relativePath: "Show/Season 1/Episode.mp4", fileSize: nil, folderPath: root)
+        XCTAssertEqual(nested, ["MP4", "~/Desktop/Show/Season 1"])
+        XCTAssertEqual(LibraryDisplayMetadata.fileInfo(relativePath: "Show/Episode.mkv", fileSize: nil, folderPath: "/Volumes/External"), ["MKV", "/Volumes/External/Show"])
+        XCTAssertEqual(LibraryDisplayMetadata.fileInfo(relativePath: "Episode.mkv", fileSize: nil, folderPath: nil), ["MKV"])
+        XCTAssertEqual(LibraryDisplayMetadata.fileInfo(relativePath: "../Episode.mkv", fileSize: 1, folderPath: root), [])
+        XCTAssertEqual(LibraryDisplayMetadata.fileInfo(relativePath: "/Episode.mkv", fileSize: 1, folderPath: root), [])
+    }
+
     func testTechnicalMetadataTrackLabelsAreNotInvented() {
         XCTAssertEqual(LibraryTrackDetails.label(language: "eng"), "English")
         XCTAssertNil(LibraryTrackDetails.label(language: "unknown"))
