@@ -33,11 +33,31 @@ final class LibraryWindowShellTests: XCTestCase {
         }
         let split = try XCTUnwrap(findNativeSplitView(library))
         let sidebar = try XCTUnwrap(split.arrangedSubviews.first)
-        XCTAssertEqual(sidebar.frame.width, 220, accuracy: 1)
         let detail = try XCTUnwrap(split.arrangedSubviews.last)
+        // Geometry-driven calibration may need a subsequent SwiftUI layout.
+        // Allow the actual native allocation to settle before asserting it.
+        for _ in 0..<30 {
+            let insets = detail.safeAreaInsets
+            let viewport = detail.bounds.width - insets.left - insets.right
+            if abs(split.bounds.width - viewport - 220) <= 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+            shell.layoutSubtreeIfNeeded()
+        }
+        // The native split can overlay its detail frame on the sidebar and
+        // reserve space via safe-area insets (rather than disjoint frames).
+        // Test the usable content geometry in either presentation.
+        let insets = detail.safeAreaInsets
+        let viewport = detail.bounds.width - insets.left - insets.right
+        let effectiveSidebarWidth = split.bounds.width - viewport
+        let geometry = "sidebar \(sidebar.frame), detail \(detail.frame), detail insets \(insets), split \(split.bounds)"
+        print("Library split geometry: \(geometry)")
+        if let controller = split.delegate as? NSSplitViewController {
+            print("Library native item thickness: \(controller.splitViewItems.map { ($0.minimumThickness, $0.maximumThickness) })")
+        }
+        XCTAssertEqual(effectiveSidebarWidth, 220, accuracy: 1, geometry)
         let fiveCardWidth = 5 * LibraryHomeLayout.posterCard.width + 4 * LibrarySpacing.cardGap
-        XCTAssertGreaterThanOrEqual(detail.frame.width - 2 * LibrarySpacing.contentInset, fiveCardWidth - 1)
-        try assertFivePostersFit(width: detail.frame.width - 2 * LibrarySpacing.contentInset)
+        XCTAssertGreaterThanOrEqual(viewport - 2 * LibrarySpacing.contentInset, fiveCardWidth - 1, geometry)
+        try assertFivePostersFit(width: viewport - 2 * LibrarySpacing.contentInset)
         XCTAssertFalse(library.isHidden)
         XCTAssertTrue(player.isHidden)
         XCTAssertEqual(window.toolbarStyle, .unified)
@@ -56,6 +76,57 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertTrue(shell.subviews.last === library)
         XCTAssertTrue(player.superview === shell)
         XCTAssertNotNil(window.toolbar)
+
+        // Calibration must survive restoration of the same shell and ordinary
+        // resizing: the detail viewport should continue to reserve the target.
+        for width: CGFloat in [1000, 1220] {
+            window.setContentSize(NSSize(width: width, height: 720))
+            shell.layoutSubtreeIfNeeded()
+            for _ in 0..<30 {
+                let insets = detail.safeAreaInsets
+                let viewport = detail.bounds.width - insets.left - insets.right
+                if abs(split.bounds.width - width) <= 1,
+                   abs(split.bounds.width - viewport - 220) <= 1 { break }
+                try await Task.sleep(for: .milliseconds(20))
+                shell.layoutSubtreeIfNeeded()
+            }
+            let insets = detail.safeAreaInsets
+            let viewport = detail.bounds.width - insets.left - insets.right
+            let resizeGeometry = "sidebar \(sidebar.frame), detail \(detail.frame), detail insets \(insets), split \(split.bounds)"
+            print("Library split resized to \(width): \(resizeGeometry)")
+            if let controller = split.delegate as? NSSplitViewController {
+                print("Library resized native item thickness: \(controller.splitViewItems.map { ($0.minimumThickness, $0.maximumThickness) })")
+            }
+            XCTAssertEqual(split.bounds.width, width, accuracy: 1, resizeGeometry)
+            XCTAssertEqual(split.bounds.width - viewport, 220, accuracy: 1, resizeGeometry)
+        }
+    }
+
+    func testClassicSidebarKeepsNativePreferredWidthDuringResize() {
+        var calibration = LibrarySidebarWidthCalibration(calibratesNativeChrome: false)
+        // macOS 15 uses an inline 220-point sidebar plus a one-point divider.
+        // Re-layout can produce transient detail origins that must not shrink it.
+        calibration.observe(detailFrame: CGRect(x: 221, y: 0, width: 999, height: 720))
+        calibration.observe(detailFrame: CGRect(x: 223, y: 0, width: 777, height: 720))
+        calibration.observe(detailFrame: CGRect(x: 218, y: 0, width: 782, height: 720))
+        XCTAssertEqual(calibration.preferredWidth, 220)
+        calibration.observe(detailFrame: CGRect(x: 228, y: 0, width: 992, height: 720))
+        XCTAssertEqual(calibration.preferredWidth, 220)
+    }
+
+    func testSidebarCalibrationUsesActualNativeAllocation() {
+        var calibration = LibrarySidebarWidthCalibration(calibratesNativeChrome: true)
+        XCTAssertEqual(calibration.preferredWidth, 220)
+        calibration.observe(detailFrame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        calibration.observe(detailFrame: CGRect(x: 228, y: 0, width: 0, height: 720))
+        calibration.observe(detailFrame: CGRect(x: 221, y: 0, width: 999, height: 720))
+        calibration.observe(detailFrame: CGRect(x: 218, y: 0, width: 1002, height: 720))
+        XCTAssertEqual(calibration.preferredWidth, 220)
+        calibration.observe(detailFrame: CGRect(x: 228, y: 0, width: 992, height: 720))
+        XCTAssertEqual(calibration.preferredWidth, 212)
+        calibration.observe(detailFrame: CGRect(x: 220, y: 0, width: 1000, height: 720))
+        calibration.observe(detailFrame: CGRect(x: 228, y: 0, width: 992, height: 720))
+        XCTAssertEqual(calibration.preferredWidth, 212, "Do not repeatedly shrink the native sidebar")
     }
 
     @MainActor
