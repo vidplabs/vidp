@@ -42,7 +42,7 @@ enum LibraryLocalGroupingStore {
     }
 
     static func assign(mediaID: Int64, path: String, folderName: String, hint: LibraryLocalGrouping.Hint,
-                       in db: Database) throws {
+                       inferenceYear: Int, in db: Database) throws {
         let row = try Row.fetchOne(db, sql: """
             SELECT m.item_id, m.local_grouping_context, i.local_grouping, i.locked, i.provider, i.match_state
             FROM media_file m LEFT JOIN item i ON i.id = m.item_id WHERE m.id = ?
@@ -56,13 +56,16 @@ enum LibraryLocalGroupingStore {
                   (row["match_state"] as String?) != "manual" else { return }
         }
         // Bump the version if changed inference rules need to refresh prior rows.
-        let context = ["2", hint.rawValue, folderName, path].joined(separator: "\\u{0}")
+        // Year-sensitive parsing must also re-run at the first scan in a new Gregorian year.
+        let context = ["2", String(inferenceYear), hint.rawValue, folderName, path].joined(separator: "\\u{0}")
         if itemID != nil, (row["local_grouping_context"] as String?) == context { return }
 
         let components = path.split(separator: "/").map(String.init)
         guard let filename = components.last else { return }
-        let grouping = LibraryLocalGrouping.classify(filename: filename,
-            folders: [folderName] + components.dropLast(), hint: hint)
+        let grouping = LibraryInferenceYear.$snapshot.withValue(inferenceYear) {
+            LibraryLocalGrouping.classify(filename: filename,
+                folders: [folderName] + components.dropLast(), hint: hint)
+        }
         let name = grouping.name
         let title = name.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? filename : name.title
 

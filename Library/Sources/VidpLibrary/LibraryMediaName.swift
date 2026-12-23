@@ -273,7 +273,7 @@ extension MediaNameParser {
             || (seasonFolder != nil && showHint != nil && (contextualEpisode != nil || titled?.episode != nil))
 
         var title = legacy.title
-        let currentYear = Calendar(identifier: .gregorian).component(.year, from: Date())
+        let currentYear = LibraryInferenceYear.current
         var year = legacy.year
         var season = legacy.season
         var episodes = legacy.episode.map { [$0] } ?? []

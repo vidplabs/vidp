@@ -75,6 +75,7 @@ enum LibraryScanIndex {
                       observationRevision: Int64? = nil, in db: Database) throws -> Report {
         let revision = try observationRevision ?? LibraryPlaybackStore.nextObservationRevision(in: db)
         let timestamp = now.timeIntervalSince1970
+        let inferenceYear = LibraryInferenceYear.year(at: now)
         var report = Report()
         var available: [Input] = []
         var scanned: Set<Int64> = []
@@ -434,7 +435,8 @@ enum LibraryScanIndex {
             }
             let mediaID = matchID ?? db.lastInsertedRowID
             try LibraryLocalGroupingStore.assign(mediaID: mediaID, path: file.path,
-                folderName: entry.root.url.lastPathComponent, hint: hints[entry.root.id] ?? .mixed, in: db)
+                folderName: entry.root.url.lastPathComponent, hint: hints[entry.root.id] ?? .mixed,
+                inferenceYear: inferenceYear, in: db)
         }
         report.indexed = currentByAbsolute.count
 

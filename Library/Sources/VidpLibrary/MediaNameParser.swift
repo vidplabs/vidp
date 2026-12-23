@@ -46,6 +46,18 @@ public struct ParsedMedia: Sendable {
     }
 }
 
+/// Keep a library scan's inference year fixed through nested filename/folder parses.
+/// Direct parses use the same Gregorian year rule without modifying the HUD path.
+enum LibraryInferenceYear {
+    @TaskLocal static var snapshot: Int?
+
+    static func year(at date: Date) -> Int {
+        Calendar(identifier: .gregorian).component(.year, from: date)
+    }
+
+    static var current: Int { snapshot ?? year(at: Date()) }
+}
+
 public enum MediaNameParser {
     private static let sxxexx = try! NSRegularExpression(pattern: "^(.+?)[.\\s_\\-]+[Ss](\\d{1,2})[Ee](\\d{1,3})\\b")
     private static let nxm = try! NSRegularExpression(pattern: "^(.+?)[.\\s_\\-]+(\\d{1,2})[xX](\\d{1,3})\\b")
@@ -120,7 +132,7 @@ public enum MediaNameParser {
     private static func splitYear(_ s: String, libraryYearInference: Bool) -> (String, Int?) {
         guard let m = match(s, yearPat), let y = Int(m[1]) else { return (s, nil) }
         guard libraryYearInference else { return (m[0], y) }
-        let currentYear = Calendar(identifier: .gregorian).component(.year, from: Date())
+        let currentYear = LibraryInferenceYear.current
         // A future-looking number in a local release name can be part of its
         // title. A following plausible year is stronger evidence, e.g.
         // "Example 2099 2026". Preserve the whole preceding title.
@@ -152,7 +164,7 @@ public enum MediaNameParser {
         guard let r = sOnly.firstMatch(in: base, range: NSRange(base.startIndex..., in: base)) else { return nil }
         let suffix = (base as NSString).substring(from: r.range.location + r.range.length)
         if let m = match(suffix, anyYear), let y = Int(m[0]),
-           !libraryYearInference || y <= Calendar(identifier: .gregorian).component(.year, from: Date()) {
+           !libraryYearInference || y <= LibraryInferenceYear.current {
             return y
         }
         return nil
