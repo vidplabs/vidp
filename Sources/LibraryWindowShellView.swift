@@ -11,10 +11,19 @@ enum LibraryStartLocation: String {
     static let defaultsKey = "libraryStartLocation"
 }
 
+/// Explicit command from the native app menu; ordinary playback return
+/// changes visibility without requesting a navigation reset.
+@MainActor
+private final class LibraryHomeNavigationRequest: ObservableObject {
+    @Published private(set) var generation = 0
+    func requestHome() { generation += 1 }
+}
+
 @MainActor
 final class LibraryWindowShellView: NSView {
     private let playerContainer: NSView
     private let library: NSHostingView<LibraryShellContent>
+    private let homeRequest: LibraryHomeNavigationRequest
     private let openFiles: ([String]) -> Void
     private var showingIdlePlayer: Bool
     private weak var libraryResponder: NSResponder?
@@ -34,7 +43,9 @@ final class LibraryWindowShellView: NSView {
         self.playerContainer = playerContainer
         self.openFiles = openFiles
         showingIdlePlayer = startLocation == .player
-        library = NSHostingView(rootView: LibraryShellContent(scanner: scanner, openFiles: openFiles))
+        let request = LibraryHomeNavigationRequest()
+        homeRequest = request
+        library = NSHostingView(rootView: LibraryShellContent(scanner: scanner, homeRequest: request, openFiles: openFiles))
         super.init(frame: .zero)
         for surface in [playerContainer, library] {
             surface.translatesAutoresizingMaskIntoConstraints = false
@@ -66,6 +77,7 @@ final class LibraryWindowShellView: NSView {
         guard !isPlaybackActive else { return }
         showingIdlePlayer = false
         updateVisibility()
+        homeRequest.requestHome()
     }
 
     func showIdlePlayer() {
@@ -120,6 +132,7 @@ final class LibraryWindowShellView: NSView {
 
 private struct LibraryShellContent: View {
     @ObservedObject var scanner: LibraryScanActions
+    @ObservedObject var homeRequest: LibraryHomeNavigationRequest
     let openFiles: ([String]) -> Void
     @State private var navigation = LibraryNavigation()
     @State private var folders: [LibraryFolderStore.Folder] = []
@@ -197,6 +210,13 @@ private struct LibraryShellContent: View {
         // The native split view extends into the title bar; clipping this stack
         // would cut off that region, including the first sidebar rows.
         .task(id: RefreshKey(scan: scanner.revision, playback: scanner.playbackRevision)) { await refresh() }
+        .onChange(of: homeRequest.generation) { _, _ in
+            navigation.resetToHome()
+            selectedGenre = nil
+            homeOffset = 0
+            seriesOffset = 0
+            seriesHeroHeight = 0
+        }
         .alert("Library", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button("OK") { errorMessage = nil }
         } message: { Text(errorMessage ?? "") }
@@ -205,7 +225,7 @@ private struct LibraryShellContent: View {
         ), presenting: pendingRemoval) { folder in
             Button("Remove \(folder.name)", role: .destructive) {
                 edits.enqueue {
-                    do { try await scanner.store.remove(folder.id); await refresh() }
+                    do { try await scanner.removeFolder(folder.id) }
                     catch { errorMessage = error.localizedDescription }
                 }
             }
@@ -233,7 +253,7 @@ private struct LibraryShellContent: View {
                 LibraryHomeView(videos: videos, hasFolders: !folders.isEmpty, canAddFolder: canAddFolder,
                                 heroHeight: $heroHeight, scrollOffset: $homeOffset,
                                 play: play, addFolder: chooseFolder, openPoster: openPoster, openInfo: openInfo, loadTracks: loadTracks, openDestination: selectDestination,
-                                updateContinueWatching: updateContinueWatching)
+                                updateContinueWatching: updateContinueWatching, canPlay: canPlay)
             } else if navigation.destination == .recentlyAdded && !folders.isEmpty {
                 LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openPoster: openPoster)
             } else {

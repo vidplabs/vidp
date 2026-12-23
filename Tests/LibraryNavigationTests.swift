@@ -74,6 +74,23 @@ final class LibraryNavigationTests: XCTestCase {
         XCTAssertEqual(navigation.destination, .home)
     }
 
+    func testExplicitHomeAlwaysClearsDetailAndBackForwardHistory() {
+        for destination: LibraryDestination in [.home, .search, .folder(5), .tvShows] {
+            var navigation = LibraryNavigation()
+            navigation.select(destination)
+            navigation.openDetail(.video(1))
+            navigation.openDetail(2)
+            navigation.goBack()
+            XCTAssertTrue(navigation.canGoBack)
+            XCTAssertTrue(navigation.canGoForward)
+            navigation.resetToHome()
+            XCTAssertEqual(navigation.destination, .home)
+            XCTAssertNil(navigation.detail)
+            XCTAssertFalse(navigation.canGoBack)
+            XCTAssertFalse(navigation.canGoForward)
+        }
+    }
+
     func testRemovedFolderAndEmptyReviewReturnHome() {
         var navigation = LibraryNavigation()
         navigation.select(.folder(5))
