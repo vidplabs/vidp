@@ -223,9 +223,19 @@ struct LibraryHomeView: View {
     let updateContinueWatching: (LibraryFolderStore.IndexedVideo, LibraryFolderStore.ContinueWatchingAction) -> Void
     let markPortraitWatched: ([Int64], Bool) -> Void
     let fileInfo: (LibraryFolderStore.IndexedVideo) -> [String]
+    let canPlay: (LibraryFolderStore.IndexedVideo) -> Bool
+    let isScanning: Bool
+    let allFoldersOffline: Bool
+
+    static func emptyMessage(hasFolders: Bool, isScanning: Bool, allFoldersOffline: Bool) -> String {
+        if !hasFolders { return "Add a folder to get started." }
+        if isScanning { return "Your videos will appear here after scanning." }
+        if allFoldersOffline { return "Your Library folders are offline." }
+        return "No videos available."
+    }
 
     private var watching: [LibraryContinueWatchingEntry] { Self.visibleContinueWatching(in: videos, hero: hero) }
-    private var hero: LibraryFolderStore.IndexedVideo? { Self.featuredVideo(in: videos) }
+    private var hero: LibraryFolderStore.IndexedVideo? { Self.featuredVideo(in: videos, canPlay: canPlay) }
 
     static func visibleContinueWatching(in videos: [LibraryFolderStore.IndexedVideo],
                                         hero: LibraryFolderStore.IndexedVideo?) -> [LibraryContinueWatchingEntry] {
@@ -236,14 +246,15 @@ struct LibraryHomeView: View {
         return entries.filter { $0.video.id != hero.id }
     }
 
-    static func featuredVideo(in videos: [LibraryFolderStore.IndexedVideo]) -> LibraryFolderStore.IndexedVideo? {
-        let lastPlayed = videos.lazy.filter { $0.isOnline && $0.lastPlayedAt != nil }.max { lhs, rhs in
+    static func featuredVideo(in videos: [LibraryFolderStore.IndexedVideo],
+                              canPlay: @escaping (LibraryFolderStore.IndexedVideo) -> Bool = { $0.isOnline }) -> LibraryFolderStore.IndexedVideo? {
+        let lastPlayed = videos.lazy.filter { canPlay($0) && $0.lastPlayedAt != nil }.max { lhs, rhs in
             let left = lhs.lastPlayedAt ?? .distantPast, right = rhs.lastPlayedAt ?? .distantPast
             return left == right ? lhs.id < rhs.id : left < right
         }
-        guard let selected = lastPlayed ?? videos.first(where: \.isOnline) else { return nil }
+        guard let selected = lastPlayed ?? videos.first(where: canPlay) else { return nil }
         if selected.kind == "episode", let showID = selected.showID {
-            return LibrarySeriesProgress(LibraryPosterEntry.episodes(videos, showID: showID)).featured() ?? selected
+            return LibrarySeriesProgress(LibraryPosterEntry.episodes(videos, showID: showID)).featured(canPlay: canPlay) ?? selected
         }
         return selected
     }
@@ -253,11 +264,11 @@ struct LibraryHomeView: View {
             LibraryHeroCopy(title: hero?.showTitle ?? hero?.title ?? "Your Library", subtitle: hero.flatMap(LibraryHeroPlaybackControls.episodeSubtitle(for:)),
                             posterStyle: hero.map(LibraryPosterStyle.init(video:))) {
                 if let hero {
-                    LibraryHeroPlaybackControls(video: hero, play: play, info: { openInfo(hero) }, loadTracks: loadTracks,
+                    LibraryHeroPlaybackControls(video: hero, play: play, info: { openInfo(hero) }, canPlay: canPlay(hero), loadTracks: loadTracks,
                                                 watchedTarget: LibraryHeroWatchedTarget(video: hero, allVideos: videos),
                                                 markWatched: markPortraitWatched, fileInfo: fileInfo(hero))
                 } else {
-                    Text(hasFolders ? "Your videos will appear here after scanning." : "Add a folder to get started.")
+                    Text(Self.emptyMessage(hasFolders: hasFolders, isScanning: isScanning, allFoldersOffline: allFoldersOffline))
                         .font(.subheadline).foregroundStyle(.secondary)
                     if !hasFolders {
                         LibraryHeroButton(title: "Add Folder", symbol: "plus", action: addFolder).disabled(!canAddFolder)
@@ -270,7 +281,7 @@ struct LibraryHomeView: View {
             LibraryCardShelf(title: "Continue Watching", heading: .system(size: 19, weight: .bold),
                              emptyMessage: watching.isEmpty ? "Videos you start watching appear here." : nil) {
                 ForEach(watching) { entry in
-                    LibraryVideoCard.continueWatching(video: entry.video, title: entry.title, episodeLabel: entry.episodeLabel, hasMenu: true) { play(entry.video) }
+                    LibraryVideoCard.continueWatching(video: entry.video, title: entry.title, episodeLabel: entry.episodeLabel, hasMenu: true, canPlay: canPlay(entry.video)) { play(entry.video) }
                         .overlay(alignment: .bottomTrailing) {
                             LibraryContinueWatchingMenu(title: entry.title ?? entry.video.title, select: { action in
                                 switch action {
@@ -300,7 +311,7 @@ struct LibraryHomeView: View {
         LibraryCardShelf(title: title, heading: .title2.bold(), emptyMessage: entries.isEmpty ? emptyMessage : nil,
                          openSection: { openDestination(destination) }) {
             ForEach(entries) { entry in
-                LibraryPortraitCard(entry: entry, showType: destination.showsCardType,
+                LibraryPortraitCard(entry: entry, showType: destination.showsCardType, canPlay: canPlay(entry.video),
                                     markWatched: markPortraitWatched) { openPoster(entry) }
             }
         }
@@ -562,13 +573,21 @@ struct LibraryHeroPlaybackControls: View {
     var watchedTarget: LibraryHeroWatchedTarget? = nil
     var markWatched: (([Int64], Bool) -> Void)? = nil
     var fileInfo: [String] = []
+    var unavailableReason: String? = nil
     @State private var loadedTracks: (key: String, details: LibraryTrackDetails)?
     private var trackKey: String {
-        "\(video.id):\(video.folderID):\(video.relativePath):\(video.isOnline):\(video.fileSize ?? -1):\(video.fileModifiedAt ?? -1):\(video.fileFingerprint?.base64EncodedString() ?? "-")"
+        "\(video.id):\(video.folderID):\(video.relativePath):\(video.isOnline):\(video.fileSize ?? -1):\(video.fileModifiedAt ?? -1):\(video.fileFingerprint?.base64EncodedString() ?? "-"):\(canPlay)"
     }
     private var tracks: LibraryTrackDetails? {
         if let loadedTracks, loadedTracks.key == trackKey { return loadedTracks.details }
         return video.trackMetadata
+    }
+
+    static func availabilityReason(for video: LibraryFolderStore.IndexedVideo, folderAvailable: Bool) -> String? {
+        if !folderAvailable { return "Folder is offline" }
+        if video.isMissing { return "File is missing" }
+        if !video.isOnline { return "Folder is offline" }
+        return nil
     }
 
     static func episodeSubtitle(for video: LibraryFolderStore.IndexedVideo) -> String? {
@@ -599,7 +618,7 @@ struct LibraryHeroPlaybackControls: View {
             let metadataRows = Self.metadataRows(for: video, probedDuration: tracks?.duration)
             let audio = tracks?.audio ?? []
             let subtitles = tracks?.subtitles ?? []
-            if !metadataRows.isEmpty || !audio.isEmpty || !subtitles.isEmpty || !fileInfo.isEmpty {
+            if !metadataRows.isEmpty || !audio.isEmpty || !subtitles.isEmpty || !fileInfo.isEmpty || unavailableReason != nil {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(Array(metadataRows.enumerated()), id: \.offset) { _, row in
                         Text(row.joined(separator: " · "))
@@ -607,6 +626,7 @@ struct LibraryHeroPlaybackControls: View {
                     if !audio.isEmpty { trackRow("Audio:", values: audio) }
                     if !subtitles.isEmpty { trackRow("Subtitles:", values: subtitles) }
                     if !fileInfo.isEmpty { Text(fileInfo.joined(separator: " · ")) }
+                    if let unavailableReason { Text(unavailableReason) }
                 }
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
@@ -615,7 +635,7 @@ struct LibraryHeroPlaybackControls: View {
             }
             HStack(spacing: LibrarySpacing.controlGap) {
                 LibraryHeroButton(title: LibraryVideoCard.isInProgress(video) ? "Resume" : "Play", symbol: "play.fill", horizontalPadding: 24) { play(video) }
-                    .disabled(!canPlay)
+                    .disabled(!canPlay || !video.isOnline)
                 if let info {
                     LibraryHeroInfoButton(action: info)
                 }
@@ -625,7 +645,7 @@ struct LibraryHeroPlaybackControls: View {
             }
         }
         .task(id: trackKey) {
-            guard let loadTracks, video.isOnline else { return }
+            guard let loadTracks, canPlay, video.isOnline else { return }
             let key = trackKey
             if let result = await loadTracks(video), !Task.isCancelled {
                 loadedTracks = (key, result)
@@ -891,6 +911,7 @@ struct LibrarySeriesPage: View {
     let loadTracks: (LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?
     let markWatched: ([Int64], Bool) -> Void
     let fileInfo: (LibraryFolderStore.IndexedVideo) -> [String]
+    let availabilityReason: (LibraryFolderStore.IndexedVideo) -> String?
 
     static func seasons(for episodes: [LibraryFolderStore.IndexedVideo]) -> [Season] {
         Dictionary(grouping: episodes, by: \.seasonNumber).map { Season(id: $0.key, episodes: $0.value) }
@@ -912,7 +933,12 @@ struct LibrarySeriesPage: View {
     }
 
     private var featured: LibraryFolderStore.IndexedVideo? {
-        LibrarySeriesProgress(episodes).featured(canPlay: canPlay)
+        Self.featuredEpisode(in: episodes, canPlay: canPlay)
+    }
+
+    static func featuredEpisode(in episodes: [LibraryFolderStore.IndexedVideo], canPlay: (LibraryFolderStore.IndexedVideo) -> Bool) -> LibraryFolderStore.IndexedVideo? {
+        let progress = LibrarySeriesProgress(episodes)
+        return progress.featured(canPlay: canPlay) ?? progress.featured(canPlay: { _ in true })
     }
 
     var body: some View {
@@ -920,15 +946,12 @@ struct LibrarySeriesPage: View {
             LibraryHeroCopy(title: episodes.first?.showTitle ?? "TV Show", subtitle: featured.flatMap(LibraryHeroPlaybackControls.episodeSubtitle(for:)),
                             posterStyle: episodes.first.map(LibraryPosterStyle.init(video:))) {
                 if let episode = featured {
-                    LibraryHeroPlaybackControls(video: episode, play: play, loadTracks: loadTracks,
+                    LibraryHeroPlaybackControls(video: episode, play: play, canPlay: canPlay(episode), loadTracks: loadTracks,
                                                 watchedTarget: LibraryHeroWatchedTarget(video: episode, allVideos: episodes),
-                                                markWatched: markWatched, fileInfo: fileInfo(episode))
+                                                markWatched: markWatched, fileInfo: fileInfo(episode), unavailableReason: availabilityReason(episode))
                 } else {
-                    Text(episodes.isEmpty ? "No episodes available" : "Episodes are offline")
+                    Text("No episodes available")
                         .font(.subheadline).foregroundStyle(.secondary)
-                    if let first = episodes.first, let target = LibraryHeroWatchedTarget(video: first, allVideos: episodes) {
-                        LibraryHeroWatchedMenu(target: target, markWatched: markWatched)
-                    }
                 }
             }
         } top: {
@@ -959,7 +982,7 @@ struct LibraryEpisodeCard: View {
     @State private var loadedDuration: (key: String, seconds: Double)?
 
     private var versionKey: String {
-        "\(episode.id):\(episode.folderID):\(episode.relativePath):\(episode.fileSize ?? -1):\(episode.fileModifiedAt ?? -1):\(episode.fileFingerprint?.base64EncodedString() ?? "-"):\(episode.isOnline)"
+        "\(episode.id):\(episode.folderID):\(episode.relativePath):\(episode.fileSize ?? -1):\(episode.fileModifiedAt ?? -1):\(episode.fileFingerprint?.base64EncodedString() ?? "-"):\(episode.isOnline):\(canPlay)"
     }
 
     static func totalRuntime(for episode: LibraryFolderStore.IndexedVideo, probed: Double? = nil) -> String? {
@@ -986,7 +1009,7 @@ struct LibraryEpisodeCard: View {
                     .padding(.bottom, 8)
             }
             .task(id: versionKey) {
-                guard episode.isOnline, !episode.isWatched, episode.lastPlayedAt == nil,
+                guard canPlay, episode.isOnline, !episode.isWatched, episode.lastPlayedAt == nil,
                       (episode.resumePosition ?? 0) == 0, totalRuntime == nil, let loadTracks else { return }
                 let key = versionKey
                 if let duration = await loadTracks(episode)?.duration, !Task.isCancelled {
@@ -1006,6 +1029,7 @@ struct LibraryMoviePage: View {
     let loadTracks: (LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?
     let markWatched: ([Int64], Bool) -> Void
     let fileInfo: (LibraryFolderStore.IndexedVideo) -> [String]
+    let availabilityReason: (LibraryFolderStore.IndexedVideo) -> String?
 
     var body: some View {
         LibraryHeroPage(heroHeight: $heroHeight, scrollOffset: $scrollOffset, posterStyle: video.map(LibraryPosterStyle.init(video:))) {
@@ -1013,7 +1037,7 @@ struct LibraryMoviePage: View {
                 if let video {
                     LibraryHeroPlaybackControls(video: video, play: play, canPlay: canPlay(video), loadTracks: loadTracks,
                                                 watchedTarget: LibraryHeroWatchedTarget(video: video, allVideos: [video]),
-                                                markWatched: markWatched, fileInfo: fileInfo(video))
+                                                markWatched: markWatched, fileInfo: fileInfo(video), unavailableReason: availabilityReason(video))
                 }
             }
         } top: {

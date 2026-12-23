@@ -250,11 +250,25 @@ public actor LibraryFolderStore {
         public let isContinueWatchingDismissed: Bool
         public let needsReview: Bool
         public let isOnline: Bool
+        public let isMissing: Bool
     }
 
-    /// Excludes standalone playback history and files removed from the Library.
-    public func indexedVideos() async throws -> [IndexedVideo] {
-        try await pool().read { db in
+    public enum DetailScope: Sendable {
+        case video(Int64)
+        case show(Int64)
+    }
+
+    /// Ordinary browse excludes missing and removed files. Only a currently
+    /// selected known detail may retain its missing rows during scanner grace.
+    public func indexedVideos(includingMissingFor scope: DetailScope? = nil) async throws -> [IndexedVideo] {
+        let videoID: Int64?
+        let showID: Int64?
+        switch scope {
+        case .video(let id): videoID = id; showID = nil
+        case .show(let id): videoID = nil; showID = id
+        case nil: videoID = nil; showID = nil
+        }
+        return try await pool().read { db in
             let rows = try Row.fetchAll(db, sql: """
                 SELECT m.id, m.folder_id, m.rel_path, m.added_at, m.finder_added_at, m.state, i.title, i.kind,
                        i.year, i.genres, i.match_state, i.show_id, i.season_number, i.episode_number, s.title AS show_title,
@@ -265,9 +279,10 @@ public actor LibraryFolderStore {
                 FROM media_file m JOIN library_folder f ON f.id = m.folder_id
                 LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
                 LEFT JOIN playback_state p ON p.media_file_id = m.id
-                WHERE f.enabled = 1 AND m.state IN ('present', 'offline')
+                WHERE f.enabled = 1 AND (m.state IN ('present', 'offline')
+                    OR (m.state = 'missing' AND (m.id = ? OR (i.kind = 'episode' AND i.show_id = ?))))
                 ORDER BY m.added_at DESC, m.id DESC
-                """)
+                """, arguments: [videoID, showID])
             return rows.map { row in
                 let path: String = row["rel_path"]
                 let genres: String? = row["genres"]
@@ -286,7 +301,8 @@ public actor LibraryFolderStore {
                     isWatched: (row["watched"] as Bool?) ?? false,
                     isContinueWatchingDismissed: (row["continue_watching_dismissed"] as Bool?) ?? false,
                     needsReview: (row["match_state"] as String?) == "needs_review",
-                    isOnline: (row["state"] as String) == "present")
+                    isOnline: (row["state"] as String) == "present",
+                    isMissing: (row["state"] as String) == "missing")
             }
         }
     }

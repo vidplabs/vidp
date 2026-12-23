@@ -630,6 +630,116 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertFalse(isWhite(23, 10), "A tiny value must not fill beyond the end cap")
     }
 
+    @MainActor
+    func testUnavailableDetailsRetainKnownMetadataAndRestorePlayback() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("Videos")
+        let season = folder.appendingPathComponent("Audit Series/Season 01")
+        try FileManager.default.createDirectory(at: season, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let movieURL = folder.appendingPathComponent("Audit Movie (2024).mkv")
+        let episodeURL = season.appendingPathComponent("Audit Series S01E01.mkv")
+        try Data(repeating: 7, count: 1_100_001).write(to: movieURL)
+        try Data(repeating: 8, count: 1_100_002).write(to: episodeURL)
+        let db = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: db)
+        try await store.add(folder)
+        _ = try await store.scan()
+        let initial = try await store.indexedVideos()
+        let movie = try XCTUnwrap(initial.first { $0.kind == "movie" })
+        let episode = try XCTUnwrap(initial.first { $0.kind == "episode" })
+        let showID = try XCTUnwrap(episode.showID)
+        let defaultsName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let session = LibraryPlaybackSession(defaults: defaults, databaseURL: db)
+        session.savePosition(path: movieURL.path, position: 120, duration: 2400)
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        for row in initial {
+            let saved = try await store.saveTrackMetadata(.init(audio: ["English"], subtitles: ["English"], duration: 2400), for: row)
+            XCTAssertTrue(saved)
+        }
+        // Mock an unavailable drive without changing actual mounted volumes.
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        process.arguments = [db.path, "UPDATE media_file SET state = 'offline'"]
+        try process.run(); process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        let offline = try await store.indexedVideos()
+        XCTAssertTrue(offline.allSatisfy { !$0.isOnline && !$0.isMissing && $0.mediaDuration == 2400 })
+        let offlineMovie = try XCTUnwrap(offline.first { $0.id == movie.id })
+        let offlineEpisode = try XCTUnwrap(offline.first { $0.id == episode.id })
+        XCTAssertNil(LibraryHomeView.featuredVideo(in: offline))
+        XCTAssertEqual(LibraryHomeView.emptyMessage(hasFolders: true, isScanning: false, allFoldersOffline: true), "Your Library folders are offline.")
+        XCTAssertEqual(LibraryHomeView.emptyMessage(hasFolders: true, isScanning: false, allFoldersOffline: false), "No videos available.")
+        XCTAssertEqual(LibrarySeriesPage.featuredEpisode(in: [offlineEpisode], canPlay: { $0.isOnline })?.id, episode.id)
+        XCTAssertEqual(LibraryHeroPlaybackControls.availabilityReason(for: offlineMovie, folderAvailable: false), "Folder is offline")
+
+        func facts(_ row: LibraryFolderStore.IndexedVideo) -> [String] {
+            LibraryDisplayMetadata.fileInfo(relativePath: row.relativePath, fileSize: row.fileSize, folderPath: folder.path)
+        }
+        func render<V: View>(_ view: V) throws {
+            let host = NSHostingView(rootView: view.frame(width: 1000, height: 720))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            defer { window.close() }
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            XCTAssertGreaterThan(try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).count, 1000)
+        }
+        func moviePage(_ row: LibraryFolderStore.IndexedVideo, folderAvailable: Bool) -> some View {
+            LibraryMoviePage(video: row, heroHeight: .constant(0), scrollOffset: .constant(0),
+                             canPlay: { folderAvailable && $0.isOnline }, play: { _ in XCTFail("Rendering cannot start playback") },
+                             back: {}, loadTracks: { _ in nil }, markWatched: { _,_ in }, fileInfo: facts,
+                             availabilityReason: { LibraryHeroPlaybackControls.availabilityReason(for: $0, folderAvailable: folderAvailable) })
+        }
+        func seriesPage(_ row: LibraryFolderStore.IndexedVideo, folderAvailable: Bool) -> some View {
+            LibrarySeriesPage(episodes: [row], heroHeight: .constant(0), scrollOffset: .constant(0),
+                              canPlay: { folderAvailable && $0.isOnline }, play: { _ in XCTFail("Rendering cannot start playback") },
+                              back: {}, loadTracks: { _ in nil }, markWatched: { _,_ in }, fileInfo: facts,
+                              availabilityReason: { LibraryHeroPlaybackControls.availabilityReason(for: $0, folderAvailable: folderAvailable) })
+        }
+        try render(moviePage(offlineMovie, folderAvailable: false))
+        try render(seriesPage(offlineEpisode, folderAvailable: false))
+        _ = try await store.scan()
+        let restored = try await store.indexedVideos()
+        XCTAssertTrue(restored.allSatisfy { $0.isOnline && $0.mediaDuration == 2400 })
+        let heldMovie = root.appendingPathComponent("held-movie.mkv")
+        let heldEpisode = root.appendingPathComponent("held-episode.mkv")
+        try FileManager.default.moveItem(at: movieURL, to: heldMovie)
+        try FileManager.default.moveItem(at: episodeURL, to: heldEpisode)
+        _ = try await store.scan()
+        let ordinary = try await store.indexedVideos()
+        XCTAssertTrue(ordinary.isEmpty, "Missing records must not reappear in ordinary browse")
+        let movieDetailRows = try await store.indexedVideos(includingMissingFor: .video(movie.id))
+        let seriesDetailRows = try await store.indexedVideos(includingMissingFor: .show(showID))
+        XCTAssertEqual(movieDetailRows.map(\.id), [movie.id])
+        XCTAssertEqual(seriesDetailRows.map(\.id), [episode.id])
+        let missingMovie = try XCTUnwrap(movieDetailRows.first)
+        let missingEpisode = try XCTUnwrap(seriesDetailRows.first)
+        XCTAssertTrue(missingMovie.isMissing && missingEpisode.isMissing)
+        XCTAssertEqual(missingMovie.title, movie.title)
+        XCTAssertEqual(missingMovie.resumePosition, 120)
+        XCTAssertEqual(missingMovie.trackMetadata?.audio, ["English"])
+        XCTAssertEqual(missingEpisode.mediaDuration, 2400)
+        XCTAssertEqual(LibraryHeroPlaybackControls.availabilityReason(for: missingMovie, folderAvailable: true), "File is missing")
+        XCTAssertEqual(LibrarySeriesPage.featuredEpisode(in: [missingEpisode], canPlay: { $0.isOnline })?.id, episode.id)
+        try render(moviePage(missingMovie, folderAvailable: true))
+        try render(seriesPage(missingEpisode, folderAvailable: true))
+        try FileManager.default.moveItem(at: heldMovie, to: movieURL)
+        try FileManager.default.moveItem(at: heldEpisode, to: episodeURL)
+        _ = try await store.scan()
+        let recovered = try await store.indexedVideos()
+        XCTAssertEqual(Set(recovered.map(\.id)), Set(initial.map(\.id)))
+        XCTAssertTrue(recovered.allSatisfy { $0.isOnline && !$0.isMissing && $0.mediaDuration == 2400 })
+        let recoveredMovie = try XCTUnwrap(recovered.first { $0.id == movie.id })
+        XCTAssertEqual(recoveredMovie.resumePosition, 120)
+        XCTAssertNil(LibraryHeroPlaybackControls.availabilityReason(for: recoveredMovie, folderAvailable: true))
+        try render(moviePage(recoveredMovie, folderAvailable: true))
+    }
+
     func testTechnicalProbeReadsDurationFromLocalMediaWithoutPlayback() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

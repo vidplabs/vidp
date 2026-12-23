@@ -124,6 +124,7 @@ private struct LibraryShellContent: View {
     @State private var navigation = LibraryNavigation()
     @State private var folders: [LibraryFolderStore.Folder] = []
     @State private var videos: [LibraryFolderStore.IndexedVideo] = []
+    @State private var missingDetailVideos: [LibraryFolderStore.IndexedVideo] = []
     @State private var query = ""
     @State private var titleFilter = LibraryTitleFilter()
     @State private var titleFilterFocused = false
@@ -141,6 +142,7 @@ private struct LibraryShellContent: View {
     private struct RefreshKey: Equatable {
         let scan: Int
         let playback: Int
+        let detail: LibraryDetailDestination?
     }
 
     private enum Sort: String, CaseIterable { case recent = "Date Added", title = "Title", year = "Release Year" }
@@ -152,14 +154,16 @@ private struct LibraryShellContent: View {
     private var canAddFolder: Bool { !edits.isBusy && !scanner.isScanning }
     private var genreNames: [String] { Set(videos.flatMap(\.genres)).sorted() }
 
+    private var detailVideos: [LibraryFolderStore.IndexedVideo] { videos + missingDetailVideos }
+
     private var activeHeroPosterStyle: LibraryPosterStyle? {
         switch navigation.detail {
         case .series(let showID):
-            return LibraryPosterEntry.episodes(videos, showID: showID).first.map(LibraryPosterStyle.init(video:))
+            return LibraryPosterEntry.episodes(detailVideos, showID: showID).first.map(LibraryPosterStyle.init(video:))
         case .video(let videoID):
-            return videos.first { $0.id == videoID }.map(LibraryPosterStyle.init(video:))
+            return detailVideos.first { $0.id == videoID }.map(LibraryPosterStyle.init(video:))
         case nil:
-            return LibraryHomeView.featuredVideo(in: videos).map(LibraryPosterStyle.init(video:))
+            return LibraryHomeView.featuredVideo(in: videos, canPlay: canPlay).map(LibraryPosterStyle.init(video:))
         }
     }
 
@@ -198,7 +202,7 @@ private struct LibraryShellContent: View {
         }
         // The native split view extends into the title bar; clipping this stack
         // would cut off that region, including the first sidebar rows.
-        .task(id: RefreshKey(scan: scanner.revision, playback: scanner.playbackRevision)) { await refresh() }
+        .task(id: RefreshKey(scan: scanner.revision, playback: scanner.playbackRevision, detail: navigation.detail)) { await refresh() }
         .alert("Library", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button("OK") { errorMessage = nil }
         } message: { Text(errorMessage ?? "") }
@@ -220,16 +224,16 @@ private struct LibraryShellContent: View {
                 LibraryNativeWindowBackdrop()
                 switch target {
                 case .series(let showID):
-                    LibrarySeriesPage(episodes: LibraryPosterEntry.episodes(videos, showID: showID),
+                    LibrarySeriesPage(episodes: LibraryPosterEntry.episodes(detailVideos, showID: showID),
                                       heroHeight: $seriesHeroHeight, scrollOffset: $seriesOffset,
                                       canPlay: canPlay, play: play, back: { navigation.goBack() }, loadTracks: loadTracks,
-                                      markWatched: markPortraitWatched, fileInfo: heroFileInfo)
+                                      markWatched: markPortraitWatched, fileInfo: heroFileInfo, availabilityReason: availabilityReason)
                         .id(target)
                 case .video(let videoID):
-                    LibraryMoviePage(video: videos.first { $0.id == videoID },
+                    LibraryMoviePage(video: detailVideos.first { $0.id == videoID },
                                      heroHeight: $seriesHeroHeight, scrollOffset: $seriesOffset,
                                      canPlay: canPlay, play: play, back: { navigation.goBack() }, loadTracks: loadTracks,
-                                     markWatched: markPortraitWatched, fileInfo: heroFileInfo)
+                                     markWatched: markPortraitWatched, fileInfo: heroFileInfo, availabilityReason: availabilityReason)
                         .id(target)
                 }
             } else if navigation.destination == .home {
@@ -238,7 +242,8 @@ private struct LibraryShellContent: View {
                                 heroHeight: $heroHeight, scrollOffset: $homeOffset,
                                 play: play, addFolder: chooseFolder, openPoster: openPoster, openInfo: openInfo, loadTracks: loadTracks, openDestination: selectDestination,
                                 updateContinueWatching: updateContinueWatching, markPortraitWatched: markPortraitWatched,
-                                fileInfo: heroFileInfo)
+                                fileInfo: heroFileInfo, canPlay: canPlay, isScanning: scanner.isScanning,
+                                allFoldersOffline: !folders.isEmpty && folders.allSatisfy { !$0.isAvailable })
             } else if navigation.destination == .recentlyAdded {
                 LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openPoster: openPoster,
                                          markPortraitWatched: markPortraitWatched, titleFilter: titleFilter, filterField: AnyView(titleFilterField),
@@ -352,6 +357,10 @@ private struct LibraryShellContent: View {
 
     private func canPlay(_ video: LibraryFolderStore.IndexedVideo) -> Bool {
         video.isOnline && folders.contains { $0.id == video.folderID && $0.isAvailable }
+    }
+
+    private func availabilityReason(_ video: LibraryFolderStore.IndexedVideo) -> String? {
+        LibraryHeroPlaybackControls.availabilityReason(for: video, folderAvailable: folders.first { $0.id == video.folderID }?.isAvailable == true)
     }
 
     private func openShow(_ showID: Int64) {
@@ -585,6 +594,10 @@ private struct LibraryShellContent: View {
                 let base = URL(fileURLWithPath: folder.path, isDirectory: true).resolvingSymlinksInPath()
                 let file = base.appendingPathComponent(video.relativePath).resolvingSymlinksInPath()
                 guard file.path.hasPrefix(base.path == "/" ? "/" : base.path + "/") else { return }
+                guard (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else {
+                    scanner.scan(folder.id)
+                    return
+                }
                 openFiles([file.path])
             } catch { errorMessage = error.localizedDescription }
         }
@@ -628,11 +641,19 @@ private struct LibraryShellContent: View {
 
     private func refresh() async {
         do {
+            let target = navigation.detail
+            let scope: LibraryFolderStore.DetailScope?
+            switch target {
+            case .video(let id): scope = .video(id)
+            case .series(let id): scope = .show(id)
+            case nil: scope = nil
+            }
             let updatedFolders = try await scanner.store.folders()
-            let updatedVideos = try await scanner.store.indexedVideos()
-            guard !Task.isCancelled else { return }
+            let rows = try await scanner.store.indexedVideos(includingMissingFor: scope)
+            guard !Task.isCancelled, navigation.detail == target else { return }
             folders = updatedFolders
-            videos = updatedVideos
+            missingDetailVideos = rows.filter(\.isMissing)
+            videos = rows.filter { !$0.isMissing }
             navigation.reconcile(folders: Set(updatedFolders.map(\.id)), needsReviewCount: needsReviewCount)
         } catch {
             if !Task.isCancelled { errorMessage = error.localizedDescription }
