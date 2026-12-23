@@ -859,6 +859,36 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertNil(noYear.year)
     }
 
+    func testExplicitYearRangeKeepsFirstYearWithoutLosingNumericTitle() {
+        LibraryInferenceYear.$snapshot.withValue(2026) {
+            let seriesCases: [(String, [String], String, Int)] = [
+                ("Breaking Bad 2008-2013 S01E01.mkv", [], "Breaking Bad", 2008),
+                ("Breaking Bad 2008 - 2013 S01E01.mkv", [], "Breaking Bad", 2008),
+                ("Breaking Bad 2008–2013 S01E01.mkv", [], "Breaking Bad", 2008),
+                ("Breaking Bad [2008-2013] S01E01.mkv", [], "Breaking Bad", 2008),
+                ("S01E01.mkv", ["Breaking Bad 2008-2013", "Season 1"], "Breaking Bad", 2008),
+                ("Example Show 1999 2008-2013 S01E01.mkv", [], "Example Show 1999", 2008),
+                ("Example Show 2099 2008-2013 S01E01.mkv", [], "Example Show 2099", 2008),
+                ("Example 2008-2099 S01E01.mkv", [], "Example", 2008),
+                ("Example 2013-2008 S01E01.mkv", [], "Example", 2013),
+                ("Example Show 1999-(2026) S01E01.mkv", [], "Example Show 1999", 2026),
+            ]
+            for (filename, folders, title, year) in seriesCases {
+                let parsed = MediaNameParser.parse(filename: filename, folders: folders)
+                XCTAssertEqual(parsed.title, title, filename)
+                XCTAssertEqual(parsed.year, year, filename)
+                XCTAssertEqual(parsed.season, 1, filename)
+                XCTAssertEqual(parsed.episodes, [1], filename)
+            }
+            let movieRange = MediaNameParser.parse(filename: "ABC 2015-2025.mkv", folders: [])
+            XCTAssertEqual(movieRange.title, "ABC")
+            XCTAssertEqual(movieRange.year, 2015)
+            let numericMovie = MediaNameParser.parse(filename: "2012-2012.mkv", folders: [])
+            XCTAssertEqual(numericMovie.title, "2012")
+            XCTAssertEqual(numericMovie.year, 2012)
+        }
+    }
+
     func testNumericMovieTitleWithExplicitOrAdjacentReleaseYear() {
         let cases: [(String, String, Int?)] = [
             ("2012.mkv", "2012", nil),

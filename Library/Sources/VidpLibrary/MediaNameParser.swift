@@ -128,6 +128,7 @@ public enum MediaNameParser {
     private static let yearCandidates = try! NSRegularExpression(
         pattern: #"[\. \t_\-(\[]*(19[0-9]{2}|20[0-9]{2})\b"#)
     private static let adjacentYearSeparator = try! NSRegularExpression(pattern: #"^[.\s_()\[\]-]*$"#)
+    private static let yearRangeSeparator = try! NSRegularExpression(pattern: #"^[.\s_]*-[.\s_]*$"#)
 
     private static func splitYear(_ s: String, libraryYearInference: Bool) -> (String, Int?) {
         guard let m = match(s, yearPat), let y = Int(m[1]) else { return (s, nil) }
@@ -147,6 +148,12 @@ public enum MediaNameParser {
             if let previous = chosen {
                 // An explicitly marked year or bracketed series range is stronger evidence.
                 if previous.marked { break }
+                // A bare dash between two valid year tokens marks an explicit range.
+                // Include the candidate's leading separators, which its regex consumes.
+                let between = NSRange(location: previous.end, length: candidate.range(at: 1).location - previous.end)
+                if between.length > 0,
+                   yearRangeSeparator.firstMatch(in: ns.substring(with: between),
+                       range: NSRange(location: 0, length: between.length)) != nil { break }
                 let gap = NSRange(location: previous.end, length: candidate.range.location - previous.end)
                 guard gap.length >= 0,
                       adjacentYearSeparator.firstMatch(in: ns.substring(with: gap),
