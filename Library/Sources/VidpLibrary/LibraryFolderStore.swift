@@ -211,9 +211,11 @@ public actor LibraryFolderStore {
     public struct TrackMetadata: Sendable, Equatable {
         public let audio: [String]
         public let subtitles: [String]
-        public init(audio: [String], subtitles: [String]) {
+        public let duration: Double?
+        public init(audio: [String], subtitles: [String], duration: Double? = nil) {
             self.audio = audio
             self.subtitles = subtitles
+            self.duration = duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         }
     }
 
@@ -239,6 +241,7 @@ public actor LibraryFolderStore {
         public let mediaDuration: Double?
         public let fileSize: Int64?
         public let fileModifiedAt: Double?
+        public let fileFingerprint: Data?
         public let trackMetadata: TrackMetadata?
         public let resumePosition: Double?
         public let playbackDuration: Double?
@@ -256,7 +259,7 @@ public actor LibraryFolderStore {
                 SELECT m.id, m.folder_id, m.rel_path, m.added_at, m.finder_added_at, m.state, i.title, i.kind,
                        i.year, i.genres, i.match_state, i.show_id, i.season_number, i.episode_number, s.title AS show_title,
                        s.year AS show_year, s.genres AS show_genres, m.duration AS media_duration,
-                       m.size, m.mtime, m.audio_langs, m.sub_langs,
+                       m.size, m.mtime, m.fingerprint, m.audio_langs, m.sub_langs,
                        p.position, p.duration, p.last_played_at, p.watched,
                        p.continue_watching_dismissed_at >= coalesce(p.last_played_at, 0) AS continue_watching_dismissed
                 FROM media_file m JOIN library_folder f ON f.id = m.folder_id
@@ -277,7 +280,7 @@ public actor LibraryFolderStore {
                     genres: genres.flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
                     showGenres: (row["show_genres"] as String?).flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
                     mediaDuration: row["media_duration"], fileSize: row["size"], fileModifiedAt: row["mtime"],
-                    trackMetadata: Self.decodeTracks(row),
+                    fileFingerprint: row["fingerprint"], trackMetadata: Self.decodeTracks(row),
                     resumePosition: row["position"], playbackDuration: row["duration"],
                     lastPlayedAt: (row["last_played_at"] as Double?).map(Date.init(timeIntervalSince1970:)),
                     isWatched: (row["watched"] as Bool?) ?? false,
@@ -292,16 +295,16 @@ public actor LibraryFolderStore {
         guard let audio: String = row["audio_langs"], let subtitles: String = row["sub_langs"],
               let audioNames = try? JSONDecoder().decode([String].self, from: Data(audio.utf8)),
               let subtitleNames = try? JSONDecoder().decode([String].self, from: Data(subtitles.utf8)) else { return nil }
-        return TrackMetadata(audio: audioNames, subtitles: subtitleNames)
+        return TrackMetadata(audio: audioNames, subtitles: subtitleNames, duration: row["media_duration"])
     }
 
     public func cachedTrackMetadata(for video: IndexedVideo) async throws -> TrackMetadata? {
         try await pool().read { db in
             guard let row = try Row.fetchOne(db, sql: """
-                SELECT m.audio_langs, m.sub_langs FROM media_file m JOIN library_folder f ON f.id = m.folder_id
-                WHERE m.id = ? AND m.folder_id = ? AND m.rel_path = ? AND m.size IS ? AND m.mtime IS ? AND f.enabled = 1
+                SELECT m.audio_langs, m.sub_langs, m.duration AS media_duration FROM media_file m JOIN library_folder f ON f.id = m.folder_id
+                WHERE m.id = ? AND m.folder_id = ? AND m.rel_path = ? AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND f.enabled = 1
                 AND m.state IN ('present','offline')
-                """, arguments: [video.id, video.folderID, video.relativePath, video.fileSize, video.fileModifiedAt]) else { return nil }
+                """, arguments: [video.id, video.folderID, video.relativePath, video.fileSize, video.fileModifiedAt, video.fileFingerprint]) else { return nil }
             return Self.decodeTracks(row)
         }
     }
@@ -312,11 +315,11 @@ public actor LibraryFolderStore {
         let subtitles = String(decoding: try JSONEncoder().encode(tracks.subtitles), as: UTF8.self)
         return try await pool().write { db in
             try db.execute(sql: """
-                UPDATE media_file SET audio_langs = ?, sub_langs = ?, probed_at = ?
-                WHERE id = ? AND folder_id = ? AND rel_path = ? AND size IS ? AND mtime IS ?
+                UPDATE media_file SET audio_langs = ?, sub_langs = ?, duration = coalesce(?, duration), probed_at = ?
+                WHERE id = ? AND folder_id = ? AND rel_path = ? AND size IS ? AND mtime IS ? AND fingerprint IS ?
                   AND state = 'present' AND EXISTS(SELECT 1 FROM library_folder WHERE id = media_file.folder_id AND enabled = 1)
-                """, arguments: [audio, subtitles, Date().timeIntervalSince1970, video.id, video.folderID,
-                                    video.relativePath, video.fileSize, video.fileModifiedAt])
+                """, arguments: [audio, subtitles, tracks.duration, Date().timeIntervalSince1970, video.id, video.folderID,
+                                    video.relativePath, video.fileSize, video.fileModifiedAt, video.fileFingerprint])
             return db.changesCount == 1
         }
     }
@@ -328,8 +331,8 @@ public actor LibraryFolderStore {
             guard let row = try Row.fetchOne(db, sql: """
                 SELECT f.bookmark, f.is_security_scoped, f.volume_uuid, m.rel_path
                 FROM media_file m JOIN library_folder f ON f.id = m.folder_id
-                WHERE m.id = ? AND m.folder_id = ? AND f.enabled = 1 AND m.state = 'present'
-                """, arguments: [video.id, video.folderID]),
+                WHERE m.id = ? AND m.folder_id = ? AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND f.enabled = 1 AND m.state = 'present'
+                """, arguments: [video.id, video.folderID, video.fileSize, video.fileModifiedAt, video.fileFingerprint]),
                 (row["rel_path"] as String) == video.relativePath else { return nil }
             return (Grant(data: row["bookmark"], scoped: row["is_security_scoped"]), row["volume_uuid"], row["rel_path"])
         }
@@ -345,9 +348,19 @@ public actor LibraryFolderStore {
             if let volume, try identify(root) != volume { return nil }
             let base = root.resolvingSymlinksInPath().standardizedFileURL
             let file = base.appendingPathComponent(relative).resolvingSymlinksInPath().standardizedFileURL
-            guard file.path.hasPrefix(base.path == "/" ? "/" : base.path + "/"),
-                  (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return nil }
-            return inspect(file)
+            func matchesVersion() -> Bool {
+                guard let values = try? URL(fileURLWithPath: file.path).resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                      values.isRegularFile == true else { return false }
+                guard values.fileSize.map(Int64.init) == video.fileSize,
+                      (values.contentModificationDate?.timeIntervalSince1970 ?? 0) == video.fileModifiedAt else { return false }
+                if let fingerprint = video.fileFingerprint {
+                    return LibraryScanWalk.playbackFingerprint(at: file.path) == fingerprint
+                }
+                return true
+            }
+            guard file.path.hasPrefix(base.path == "/" ? "/" : base.path + "/"), matchesVersion() else { return nil }
+            guard let result = inspect(file), !Task.isCancelled, matchesVersion() else { return nil }
+            return result
         }
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }

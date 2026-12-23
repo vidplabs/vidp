@@ -22,6 +22,23 @@ extension LibraryTrackDetails {
     }
 }
 
+/// Bound concurrent local probes across hero and visible episode cards.
+actor LibraryTrackProbeGate {
+    static let shared = LibraryTrackProbeGate()
+    private var active = 0
+
+    func run(_ operation: @Sendable () async -> LibraryTrackDetails?) async -> LibraryTrackDetails? {
+        while active >= 2 {
+            guard !Task.isCancelled else { return nil }
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return nil }
+        }
+        guard !Task.isCancelled else { return nil }
+        active += 1
+        defer { active -= 1 }
+        return await operation()
+    }
+}
+
 /// Separate, paused libmpv instance. No window, audio output, user configuration,
 /// external subtitle auto-loading or interaction with the actual player.
 enum LibraryTrackProbe {
@@ -59,7 +76,10 @@ enum LibraryTrackProbe {
                     guard let label = LibraryTrackDetails.label(language: string(prefix + "lang")) else { continue }
                     if type == "audio" { audio.append(label) } else { subtitles.append(label) }
                 }
-                return LibraryTrackDetails(audio: LibraryTrackDetails.unique(audio), subtitles: LibraryTrackDetails.unique(subtitles))
+                var duration: Double = 0
+                let hasDuration = mpv_get_property(handle, "duration", MPV_FORMAT_DOUBLE, &duration) >= 0
+                return LibraryTrackDetails(audio: LibraryTrackDetails.unique(audio), subtitles: LibraryTrackDetails.unique(subtitles),
+                                           duration: hasDuration ? duration : nil)
             }
             if event.event_id == MPV_EVENT_END_FILE || event.event_id == MPV_EVENT_SHUTDOWN { return nil }
         }

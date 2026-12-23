@@ -222,12 +222,14 @@ private struct LibraryShellContent: View {
                 case .series(let showID):
                     LibrarySeriesPage(episodes: LibraryPosterEntry.episodes(videos, showID: showID),
                                       heroHeight: $seriesHeroHeight, scrollOffset: $seriesOffset,
-                                      canPlay: canPlay, play: play, back: { navigation.goBack() }, loadTracks: loadTracks)
+                                      canPlay: canPlay, play: play, back: { navigation.goBack() }, loadTracks: loadTracks,
+                                      markWatched: markPortraitWatched)
                         .id(target)
                 case .video(let videoID):
                     LibraryMoviePage(video: videos.first { $0.id == videoID },
                                      heroHeight: $seriesHeroHeight, scrollOffset: $seriesOffset,
-                                     canPlay: canPlay, play: play, back: { navigation.goBack() }, loadTracks: loadTracks)
+                                     canPlay: canPlay, play: play, back: { navigation.goBack() }, loadTracks: loadTracks,
+                                     markWatched: markPortraitWatched)
                         .id(target)
                 }
             } else if navigation.destination == .home {
@@ -358,11 +360,19 @@ private struct LibraryShellContent: View {
     }
 
     private func loadTracks(_ video: LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails? {
-        if let cached = video.trackMetadata { return cached }
-        if let cached = try? await scanner.store.cachedTrackMetadata(for: video) { return cached }
-        guard let tracks = try? await scanner.store.inspectVideo(video, inspect: { LibraryTrackProbe.inspect($0) }) else { return nil }
-        guard (try? await scanner.store.saveTrackMetadata(tracks, for: video)) == true else { return nil }
-        return tracks
+        if let cached = video.trackMetadata, cached.duration != nil { return cached }
+        let store = scanner.store
+        return await LibraryTrackProbeGate.shared.run {
+            // Recheck after waiting so another visible view's successful probe
+            // can satisfy this request without opening another mpv instance.
+            let cached = try? await store.cachedTrackMetadata(for: video)
+            if let cached, cached.duration != nil { return cached }
+            guard !Task.isCancelled,
+                  let tracks = try? await store.inspectVideo(video, inspect: { LibraryTrackProbe.inspect($0) }),
+                  !Task.isCancelled else { return cached }
+            guard (try? await store.saveTrackMetadata(tracks, for: video)) == true else { return cached }
+            return tracks
+        }
     }
 
     private func openPoster(_ entry: LibraryPosterEntry) {
