@@ -186,7 +186,7 @@ private struct LibraryShellContent: View {
         ), presenting: pendingRemoval) { folder in
             Button("Remove \(folder.name)", role: .destructive) {
                 edits.enqueue {
-                    do { try await scanner.store.remove(folder.id); await refresh() }
+                    do { try await scanner.removeFolder(folder.id) }
                     catch { errorMessage = error.localizedDescription }
                 }
             }
@@ -205,7 +205,8 @@ private struct LibraryShellContent: View {
                 LibraryNativeWindowBackdrop()
                 LibraryHomeView(videos: videos, hasFolders: !folders.isEmpty, canAddFolder: canAddFolder,
                                 heroHeight: $heroHeight, scrollOffset: $homeOffset,
-                                play: play, addFolder: chooseFolder, openShow: openShow, openDestination: selectDestination)
+                                play: play, addFolder: chooseFolder, openShow: openShow, openDestination: selectDestination,
+                                canPlay: canPlay)
             } else if navigation.destination == .recentlyAdded && !folders.isEmpty {
                 LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openShow: openShow)
             } else {

@@ -93,6 +93,19 @@ final class LibraryScanActions: ObservableObject {
         }
     }
 
+    /// Publish the committed folder removal to every Library/Settings view.
+    func removeFolder(_ id: Int64) async throws {
+        try await store.remove(id)
+        revision += 1
+    }
+
+    /// Re-read folder availability immediately; a full scan may be queued or
+    /// take time to settle the indexed media state on a disconnected volume.
+    func volumeChanged() {
+        revision += 1
+        scan()
+    }
+
     /// Refresh shelves after the final checkpoint, without rescanning any folders.
     func reloadAfterPlayback(using session: LibraryPlaybackSession) {
         session.flush { [weak self] in
@@ -259,7 +272,7 @@ private struct LibrarySettingsView: View {
             set: { if !$0 { pendingRemoval = nil } }
         ), titleVisibility: .visible, presenting: pendingRemoval) { folder in
             Button("Remove \(folder.name)", role: .destructive) {
-                update { try await store.remove(folder.id) }
+                update { try await scanner.removeFolder(folder.id) }
             }
             Button("Cancel", role: .cancel) {}
         } message: { _ in

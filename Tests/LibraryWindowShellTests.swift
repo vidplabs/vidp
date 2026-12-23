@@ -9,6 +9,52 @@ import XCTest
 
 final class LibraryWindowShellTests: XCTestCase {
     @MainActor
+    func testFolderRemovalPublishesRefreshWithoutRescan() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("Videos")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data(repeating: 9, count: 1_100_000).write(to: folder.appendingPathComponent("Example Movie (2024).mkv"))
+        let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite"))
+        try await store.add(folder)
+        _ = try await store.scan()
+        let scanner = LibraryScanActions(store: store)
+        let initial = try await store.indexedVideos()
+        XCTAssertEqual(initial.count, 1)
+        let available = try await store.folders()
+        let folderID = try XCTUnwrap(available.first?.id)
+        try await scanner.removeFolder(folderID)
+        XCTAssertEqual(scanner.revision, 1)
+        XCTAssertFalse(scanner.isScanning)
+        let removed = try await store.indexedVideos()
+        XCTAssertTrue(removed.isEmpty)
+    }
+
+    @MainActor
+    func testHomeFiltersStaleOnlineRowsUsingCurrentFolderAvailability() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("Videos")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data(repeating: 7, count: 1_100_001).write(to: folder.appendingPathComponent("Example Movie (2024).mkv"))
+        let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite"))
+        try await store.add(folder)
+        _ = try await store.scan()
+        let rows = try await store.indexedVideos()
+        XCTAssertTrue(try XCTUnwrap(rows.first).isOnline)
+        XCTAssertNotNil(LibraryHomeView.featuredVideo(in: rows))
+        XCTAssertNil(LibraryHomeView.featuredVideo(in: rows, canPlay: { _ in false }))
+        let scanner = LibraryScanActions(store: store)
+        scanner.volumeChanged()
+        XCTAssertGreaterThanOrEqual(scanner.revision, 1, "Availability refresh is published before asynchronous rescan finishes")
+        for _ in 0..<100 {
+            if !scanner.isScanning { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(scanner.isScanning)
+    }
+
+    @MainActor
     func testLibraryKeepsSameViewAndPlayerWhenPlaybackStartsAndEnds() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

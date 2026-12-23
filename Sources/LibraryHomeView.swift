@@ -85,22 +85,24 @@ struct LibraryHomeView: View {
     let addFolder: () -> Void
     let openShow: (Int64) -> Void
     let openDestination: (LibraryDestination) -> Void
+    let canPlay: (LibraryFolderStore.IndexedVideo) -> Bool
 
     private var watching: [LibraryFolderStore.IndexedVideo] {
-        videos.filter { $0.isOnline && !$0.isWatched && ($0.resumePosition ?? 0) > 0 }
+        videos.filter { canPlay($0) && !$0.isWatched && ($0.resumePosition ?? 0) > 0 }
             .sorted { a, b in
                 let left = a.lastPlayedAt ?? .distantPast, right = b.lastPlayedAt ?? .distantPast
                 return left == right ? a.id > b.id : left > right
             }
     }
-    private var hero: LibraryFolderStore.IndexedVideo? { Self.featuredVideo(in: videos) }
+    private var hero: LibraryFolderStore.IndexedVideo? { Self.featuredVideo(in: videos, canPlay: canPlay) }
 
-    static func featuredVideo(in videos: [LibraryFolderStore.IndexedVideo]) -> LibraryFolderStore.IndexedVideo? {
-        let lastPlayed = videos.lazy.filter { $0.isOnline && $0.lastPlayedAt != nil }.max { lhs, rhs in
+    static func featuredVideo(in videos: [LibraryFolderStore.IndexedVideo],
+                              canPlay: @escaping (LibraryFolderStore.IndexedVideo) -> Bool = { $0.isOnline }) -> LibraryFolderStore.IndexedVideo? {
+        let lastPlayed = videos.lazy.filter { canPlay($0) && $0.lastPlayedAt != nil }.max { lhs, rhs in
             let left = lhs.lastPlayedAt ?? .distantPast, right = rhs.lastPlayedAt ?? .distantPast
             return left == right ? lhs.id < rhs.id : left < right
         }
-        return lastPlayed ?? videos.first(where: \.isOnline)
+        return lastPlayed ?? videos.first(where: canPlay)
     }
 
     var body: some View {
@@ -112,6 +114,7 @@ struct LibraryHomeView: View {
                         Text(detail).font(.subheadline).foregroundStyle(.secondary)
                     }
                     LibraryHeroButton(title: canResume ? "Resume" : "Play", symbol: "play.fill") { play(hero) }
+                        .disabled(!canPlay(hero))
                 } else {
                     Text(hasFolders ? "Your videos will appear here after scanning." : "Add a folder to get started.")
                         .font(.subheadline).foregroundStyle(.secondary)
@@ -126,7 +129,7 @@ struct LibraryHomeView: View {
             LibraryCardShelf(title: "Continue Watching", heading: .system(size: 19, weight: .bold),
                              emptyMessage: watching.isEmpty ? "Videos you start watching appear here." : nil) {
                 ForEach(watching) { video in
-                    LibraryVideoCard.continueWatching(video: video) { play(video) }
+                    LibraryVideoCard.continueWatching(video: video, canPlay: canPlay(video)) { play(video) }
                 }
             }
             TimelineView(.everyMinute) { context in
@@ -144,7 +147,7 @@ struct LibraryHomeView: View {
         LibraryCardShelf(title: title, heading: .title2.bold(), emptyMessage: entries.isEmpty ? emptyMessage : nil,
                          openSection: { openDestination(destination) }) {
             ForEach(entries) { entry in
-                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle) {
+                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, canPlay: canPlay(entry.video)) {
                     if case .show(let showID) = entry.id { openShow(showID) }
                     else { play(entry.video) }
                 }
