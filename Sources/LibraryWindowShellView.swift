@@ -305,7 +305,7 @@ private struct LibraryShellContent: View {
                         } else {
                             LibraryPosterGrid {
                                 ForEach(visibleEntries) { entry in
-                                    LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata, showType: navigation.destination.showsCardType, canPlay: canPlay(entry.video)) {
+                                    LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata, portraitStatus: entry.portraitStatus, showType: navigation.destination.showsCardType, canPlay: canPlay(entry.video)) {
                                         openPoster(entry)
                                     }
                                 }

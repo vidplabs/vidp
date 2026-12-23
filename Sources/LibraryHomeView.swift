@@ -28,6 +28,21 @@ enum LibrarySpacing {
     static let compactControlLabelHeight: CGFloat = 16
 }
 
+/// Portrait status is conservative: playback history, not shelf visibility,
+/// distinguishes a genuinely new title from a partially played one.
+enum LibraryPortraitStatus: String {
+    case new = "New"
+    case watched = "Watched"
+
+    static func status(for videos: [LibraryFolderStore.IndexedVideo]) -> Self? {
+        guard !videos.isEmpty else { return nil }
+        if videos.allSatisfy(\.isWatched) { return .watched }
+        if videos.allSatisfy({ !$0.isWatched && $0.lastPlayedAt == nil &&
+            ($0.resumePosition ?? 0) == 0 && !$0.isContinueWatchingDismissed }) { return .new }
+        return nil
+    }
+}
+
 /// A show takes the position of its first matching video in the caller’s sorted list.
 struct LibraryPosterEntry: Identifiable {
     enum ID: Hashable { case video(Int64), show(Int64) }
@@ -35,6 +50,12 @@ struct LibraryPosterEntry: Identifiable {
     let id: ID
     let video: LibraryFolderStore.IndexedVideo
     var seriesMetadata: [String]? = nil
+    var groupedStatus: LibraryPortraitStatus? = nil
+
+    var portraitStatus: LibraryPortraitStatus? {
+        if case .show = id { return groupedStatus }
+        return LibraryPortraitStatus.status(for: [video])
+    }
 
     var showTitle: String? {
         if case .show = id { return video.showTitle ?? video.title }
@@ -57,7 +78,8 @@ struct LibraryPosterEntry: Identifiable {
             }
             guard seenShows.insert(showID).inserted else { return nil }
             return Self(id: .show(showID), video: video,
-                        seriesMetadata: LibraryDisplayMetadata.series(episodesByShow[showID] ?? [video]))
+                        seriesMetadata: LibraryDisplayMetadata.series(episodesByShow[showID] ?? [video]),
+                        groupedStatus: LibraryPortraitStatus.status(for: episodesByShow[showID] ?? [video]))
         }
     }
 
@@ -189,8 +211,17 @@ struct LibraryHomeView: View {
     let openDestination: (LibraryDestination) -> Void
     let updateContinueWatching: (LibraryFolderStore.IndexedVideo, LibraryFolderStore.ContinueWatchingAction) -> Void
 
-    private var watching: [LibraryContinueWatchingEntry] { LibraryContinueWatchingEntry.entries(from: videos) }
+    private var watching: [LibraryContinueWatchingEntry] { Self.visibleContinueWatching(in: videos, hero: hero) }
     private var hero: LibraryFolderStore.IndexedVideo? { Self.featuredVideo(in: videos) }
+
+    static func visibleContinueWatching(in videos: [LibraryFolderStore.IndexedVideo],
+                                        hero: LibraryFolderStore.IndexedVideo?) -> [LibraryContinueWatchingEntry] {
+        let entries = LibraryContinueWatchingEntry.entries(from: videos)
+        guard let hero, hero.isOnline, LibraryVideoCard.isInProgress(hero) else { return entries }
+        // Omit only the playback target already represented by Resume in the hero.
+        // A show may nominate another episode, so show identity alone is insufficient.
+        return entries.filter { $0.video.id != hero.id }
+    }
 
     static func featuredVideo(in videos: [LibraryFolderStore.IndexedVideo]) -> LibraryFolderStore.IndexedVideo? {
         let lastPlayed = videos.lazy.filter { $0.isOnline && $0.lastPlayedAt != nil }.max { lhs, rhs in
@@ -253,7 +284,7 @@ struct LibraryHomeView: View {
         LibraryCardShelf(title: title, heading: .title2.bold(), emptyMessage: entries.isEmpty ? emptyMessage : nil,
                          openSection: { openDestination(destination) }) {
             ForEach(entries) { entry in
-                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata, showType: destination.showsCardType) {
+                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata, portraitStatus: entry.portraitStatus, showType: destination.showsCardType) {
                     openPoster(entry)
                 }
             }
@@ -697,7 +728,7 @@ struct LibraryRecentlyAddedView: View {
                                          emptyAction: shelf == .thisWeek ? emptyLibraryAction : nil) {
                             ForEach(entries) { entry in
                                 LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata,
-                                                 canPlay: canPlay(entry.video)) {
+                                                 portraitStatus: entry.portraitStatus, canPlay: canPlay(entry.video)) {
                                     openPoster(entry)
                                 }
                             }
@@ -883,6 +914,7 @@ struct LibraryVideoCard: View {
     var showProgress = false
     var showTitle: String?
     var seriesMetadata: [String]?
+    var portraitStatus: LibraryPortraitStatus?
     var titleOverride: String?
     var episodeLabel: String?
     var hasMenu = false
@@ -907,6 +939,11 @@ struct LibraryVideoCard: View {
         case "episode": "TV Series"
         default: "Video"
         }
+    }
+
+    static func typeSymbol(for kind: String?) -> String {
+        let destination: LibraryDestination = kind == "movie" ? .movies : (kind == "episode" ? .tvShows : .otherVideos)
+        return destination.sidebarLabel!.symbol
     }
 
     private var typeLabel: String { Self.typeLabel(for: video.kind) }
@@ -947,16 +984,25 @@ struct LibraryVideoCard: View {
             .frame(width: size.width, height: size.height)
             .clipShape(RoundedRectangle(cornerRadius: 12))
             .overlay(alignment: .topTrailing) {
-                if showType {
-                    Text(typeLabel)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(.regularMaterial, in: Capsule())
+                if wide && showType {
+                    typeBadgePill { typeBadgeSymbol(Self.typeSymbol(for: video.kind)) }
                         .padding(8)
                         .accessibilityHidden(true)
                         .allowsHitTesting(false)
+                } else if !wide {
+                    HStack(spacing: 6) {
+                        if showType {
+                            typeBadgePill { typeBadgeSymbol(Self.typeSymbol(for: video.kind)) }
+                        }
+                        if let portraitStatus {
+                            typeBadgePill {
+                                Text(portraitStatus.rawValue)
+                            }
+                        }
+                    }
+                    .padding(8)
+                    .accessibilityHidden(true)
+                    .allowsHitTesting(false)
                 }
             }
             .overlay {
@@ -969,8 +1015,25 @@ struct LibraryVideoCard: View {
         .buttonStyle(.plain)
         .libraryActionCursor()
         .disabled(!opensDetails && (!canPlay || !video.isOnline))
-        .accessibilityLabel([title, episodeLabel, showType ? typeLabel : nil].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityLabel([title, episodeLabel, showType ? typeLabel : nil, wide ? nil : portraitStatus?.rawValue].compactMap { $0 }.joined(separator: ", "))
         .accessibilityHint(opensDetails ? (showTitle != nil ? "Opens episodes" : "Opens details") : "Plays video")
+    }
+
+    private func typeBadgePill<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(.regularMaterial, in: Capsule())
+    }
+
+    private func typeBadgeSymbol(_ name: String) -> some View {
+        // Reserve the original caption text's line height rather than allowing
+        // different symbol metrics to enlarge or shrink the existing pill.
+        Text("I").hidden()
+            .frame(width: 12)
+            .overlay { Image(systemName: name).font(.system(size: 10, weight: .semibold)) }
     }
 
     private var opensDetails: Bool { !wide && (showTitle != nil || video.kind == "movie") }
