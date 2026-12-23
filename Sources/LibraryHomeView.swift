@@ -51,6 +51,12 @@ struct LibraryPosterEntry: Identifiable {
     let video: LibraryFolderStore.IndexedVideo
     var seriesMetadata: [String]? = nil
     var groupedStatus: LibraryPortraitStatus? = nil
+    var groupedEpisodeIDs: [Int64] = []
+
+    var watchedTargetIDs: [Int64] {
+        if case .show = id { return groupedEpisodeIDs }
+        return [video.id]
+    }
 
     var portraitStatus: LibraryPortraitStatus? {
         if case .show = id { return groupedStatus }
@@ -79,7 +85,8 @@ struct LibraryPosterEntry: Identifiable {
             guard seenShows.insert(showID).inserted else { return nil }
             return Self(id: .show(showID), video: video,
                         seriesMetadata: LibraryDisplayMetadata.series(episodesByShow[showID] ?? [video]),
-                        groupedStatus: LibraryPortraitStatus.status(for: episodesByShow[showID] ?? [video]))
+                        groupedStatus: LibraryPortraitStatus.status(for: episodesByShow[showID] ?? [video]),
+                        groupedEpisodeIDs: (episodesByShow[showID] ?? [video]).map(\.id))
         }
     }
 
@@ -210,6 +217,7 @@ struct LibraryHomeView: View {
     let loadTracks: (LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?
     let openDestination: (LibraryDestination) -> Void
     let updateContinueWatching: (LibraryFolderStore.IndexedVideo, LibraryFolderStore.ContinueWatchingAction) -> Void
+    let markPortraitWatched: ([Int64], Bool) -> Void
 
     private var watching: [LibraryContinueWatchingEntry] { Self.visibleContinueWatching(in: videos, hero: hero) }
     private var hero: LibraryFolderStore.IndexedVideo? { Self.featuredVideo(in: videos) }
@@ -256,12 +264,12 @@ struct LibraryHomeView: View {
                 ForEach(watching) { entry in
                     LibraryVideoCard.continueWatching(video: entry.video, title: entry.title, episodeLabel: entry.episodeLabel, hasMenu: true) { play(entry.video) }
                         .overlay(alignment: .bottomTrailing) {
-                            LibraryContinueWatchingMenu(title: entry.title ?? entry.video.title) { action in
+                            LibraryContinueWatchingMenu(title: entry.title ?? entry.video.title, select: { action in
                                 switch action {
                                 case .remove: updateContinueWatching(entry.activity, action)
                                 case .markWatched: updateContinueWatching(entry.video, action)
                                 }
-                            }
+                            })
                             .padding(.trailing, 12)
                             .padding(.bottom, 8)
                         }
@@ -284,9 +292,8 @@ struct LibraryHomeView: View {
         LibraryCardShelf(title: title, heading: .title2.bold(), emptyMessage: entries.isEmpty ? emptyMessage : nil,
                          openSection: { openDestination(destination) }) {
             ForEach(entries) { entry in
-                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata, portraitStatus: entry.portraitStatus, showType: destination.showsCardType) {
-                    openPoster(entry)
-                }
+                LibraryPortraitCard(entry: entry, showType: destination.showsCardType,
+                                    markWatched: markPortraitWatched) { openPoster(entry) }
             }
         }
     }
@@ -297,10 +304,16 @@ struct LibraryHomeView: View {
 private struct LibraryContinueWatchingMenu: View {
     let title: String
     let select: (LibraryFolderStore.ContinueWatchingAction) -> Void
+    var portraitActionTitle: String? = nil
+    var onMenuOpen: (Bool) -> Void = { _ in }
     @State private var presenter = Presenter()
 
     var body: some View {
-        Button { presenter.open(select: select) } label: {
+        Button {
+            onMenuOpen(true)
+            presenter.open(portraitActionTitle: portraitActionTitle, select: select)
+            onMenuOpen(false)
+        } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.white)
@@ -318,12 +331,13 @@ private struct LibraryContinueWatchingMenu: View {
         weak var anchor: NSView?
         private var select: ((LibraryFolderStore.ContinueWatchingAction) -> Void)?
 
-        func open(select: @escaping (LibraryFolderStore.ContinueWatchingAction) -> Void) {
+        func open(portraitActionTitle: String? = nil, select: @escaping (LibraryFolderStore.ContinueWatchingAction) -> Void) {
             guard let anchor, anchor.window != nil else { return }
             self.select = select
             defer { self.select = nil }
             let menu = NSMenu()
-            for (tag, label) in ["Remove from Continue Watching", "Mark as Watched"].enumerated() {
+            let options = portraitActionTitle.map { [(1, $0)] } ?? [(0, "Remove from Continue Watching"), (1, "Mark as Watched")]
+            for (tag, label) in options {
                 let item = NSMenuItem(title: label, action: #selector(chosen(_:)), keyEquivalent: "")
                 item.target = self
                 item.tag = tag
@@ -707,6 +721,7 @@ struct LibraryRecentlyAddedView: View {
     let canPlay: (LibraryFolderStore.IndexedVideo) -> Bool
     let play: (LibraryFolderStore.IndexedVideo) -> Void
     let openPoster: (LibraryPosterEntry) -> Void
+    let markPortraitWatched: ([Int64], Bool) -> Void
     var titleFilter = LibraryTitleFilter()
     var filterField: AnyView? = nil
     var emptyLibraryAction: AnyView? = nil
@@ -727,10 +742,8 @@ struct LibraryRecentlyAddedView: View {
                                          trailingHeader: shelf == .thisWeek ? filterField : nil,
                                          emptyAction: shelf == .thisWeek ? emptyLibraryAction : nil) {
                             ForEach(entries) { entry in
-                                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata,
-                                                 portraitStatus: entry.portraitStatus, canPlay: canPlay(entry.video)) {
-                                    openPoster(entry)
-                                }
+                                LibraryPortraitCard(entry: entry, canPlay: canPlay(entry.video),
+                                                    markWatched: markPortraitWatched) { openPoster(entry) }
                             }
                         }
                     }
@@ -904,6 +917,56 @@ struct LibraryShelfChevronShape: Shape {
         path.addLine(to: CGPoint(x: tip, y: rect.midY))
         path.addLine(to: CGPoint(x: back, y: rect.maxY))
         return path
+    }
+}
+
+/// Hover and keyboard focus reveal an independent native menu button, not a
+/// nested control inside the poster's primary play/details button.
+struct LibraryPortraitCard: View {
+    let entry: LibraryPosterEntry
+    var showType = true
+    var canPlay = true
+    let markWatched: ([Int64], Bool) -> Void
+    let action: () -> Void
+    @State private var hovered = false
+    @State private var menuOpen = false
+    @State private var confirmSeries = false
+    @State private var pendingWatched = true
+    @FocusState private var focused: Focus?
+    private enum Focus: Hashable { case poster, menu }
+    private var nextWatched: Bool { entry.portraitStatus != .watched }
+    private var actionTitle: String { nextWatched ? "Mark as Watched" : "Mark as Unwatched" }
+
+    var body: some View {
+        LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata,
+                         portraitStatus: entry.portraitStatus, showType: showType, canPlay: canPlay, action: action)
+            .focused($focused, equals: .poster)
+            .accessibilityAction(named: Text(actionTitle), mark)
+            .overlay(alignment: .bottomTrailing) {
+                if hovered || focused != nil || menuOpen {
+                    LibraryContinueWatchingMenu(title: entry.showTitle ?? entry.video.title,
+                                                select: { _ in mark() }, portraitActionTitle: actionTitle,
+                                                onMenuOpen: { menuOpen = $0 })
+                        .focused($focused, equals: .menu)
+                        .padding(.trailing, 12)
+                        .padding(.bottom, 8)
+                }
+            }
+            .onHover { hovered = $0 }
+            .alert(pendingWatched ? "Mark all episodes as watched?" : "Mark all episodes as unwatched?", isPresented: $confirmSeries) {
+                Button("Cancel", role: .cancel) {}
+                Button(pendingWatched ? "Mark as Watched" : "Mark as Unwatched") { markWatched(entry.watchedTargetIDs, pendingWatched) }
+            } message: {
+                Text("Mark all \(entry.watchedTargetIDs.count) library episodes of \(entry.showTitle ?? entry.video.title) as \(pendingWatched ? "watched" : "unwatched")? Resume positions will be cleared, but playback history is kept.")
+            }
+    }
+
+    private func mark() {
+        guard !entry.watchedTargetIDs.isEmpty else { return }
+        if case .show = entry.id {
+            pendingWatched = nextWatched
+            confirmSeries = true
+        } else { markWatched(entry.watchedTargetIDs, nextWatched) }
     }
 }
 

@@ -235,10 +235,10 @@ private struct LibraryShellContent: View {
                 LibraryHomeView(videos: videos, hasFolders: !folders.isEmpty, canAddFolder: canAddFolder,
                                 heroHeight: $heroHeight, scrollOffset: $homeOffset,
                                 play: play, addFolder: chooseFolder, openPoster: openPoster, openInfo: openInfo, loadTracks: loadTracks, openDestination: selectDestination,
-                                updateContinueWatching: updateContinueWatching)
+                                updateContinueWatching: updateContinueWatching, markPortraitWatched: markPortraitWatched)
             } else if navigation.destination == .recentlyAdded {
                 LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openPoster: openPoster,
-                                         titleFilter: titleFilter, filterField: AnyView(titleFilterField),
+                                         markPortraitWatched: markPortraitWatched, titleFilter: titleFilter, filterField: AnyView(titleFilterField),
                                          emptyLibraryAction: folders.isEmpty ? AnyView(Button("Add Folder", systemImage: "plus", action: chooseFolder)
                                             .libraryActionCursor().disabled(!canAddFolder)) : nil)
             } else {
@@ -305,7 +305,8 @@ private struct LibraryShellContent: View {
                         } else {
                             LibraryPosterGrid {
                                 ForEach(visibleEntries) { entry in
-                                    LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata, portraitStatus: entry.portraitStatus, showType: navigation.destination.showsCardType, canPlay: canPlay(entry.video)) {
+                                    LibraryPortraitCard(entry: entry, showType: navigation.destination.showsCardType,
+                                                        canPlay: canPlay(entry.video), markWatched: markPortraitWatched) {
                                         openPoster(entry)
                                     }
                                 }
@@ -595,6 +596,15 @@ private struct LibraryShellContent: View {
         edits.enqueue {
             do {
                 try await scanner.store.updateContinueWatching(video.id, action: action)
+                await refresh()
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func markPortraitWatched(_ ids: [Int64], _ watched: Bool) {
+        edits.enqueue {
+            do {
+                try await scanner.store.setWatched(ids, watched: watched)
                 await refresh()
             } catch { errorMessage = error.localizedDescription }
         }
