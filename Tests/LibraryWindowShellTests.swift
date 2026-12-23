@@ -363,6 +363,21 @@ final class LibraryWindowShellTests: XCTestCase {
         let show = try XCTUnwrap(posters.first { $0.showTitle != nil })
         XCTAssertEqual(show.showTitle, "Example Show")
         XCTAssertEqual(show.seriesMetadata, ["S1–S2"])
+        var titleFilter = LibraryTitleFilter(query: "sHoW")
+        for destination: LibraryDestination in [.tvShows, .recentlyAdded, .needsReview, .folder(1)] {
+            XCTAssertEqual(titleFilter.entries(posters, for: destination).map(\.id), [show.id])
+        }
+        for destination: LibraryDestination in [.home, .search, .genres] {
+            XCTAssertEqual(titleFilter.entries(posters, for: destination).map(\.id), posters.map(\.id))
+        }
+        XCTAssertEqual(LibraryRecentWindow.Shelf.allCases.flatMap { titleFilter.entries(tabRows[$0, default: []], for: .recentlyAdded) }.map(\.id), [show.id])
+        titleFilter.query = "Pilot"
+        XCTAssertTrue(titleFilter.entries(posters, for: .tvShows).isEmpty, "Match grouped show title, not individual episode title")
+        titleFilter.query = "movie"
+        let movie = try XCTUnwrap(posters.first { $0.video.kind == "movie" })
+        XCTAssertEqual(titleFilter.entries(posters, for: .movies).map(\.id), [movie.id])
+        titleFilter.clear()
+        XCTAssertEqual(titleFilter.entries(posters, for: .recentlyAdded).map(\.id), posters.map(\.id))
         XCTAssertEqual(LibraryPosterEntry.grouped([show.video], allVideos: videos).first?.seriesMetadata, ["S1–S2"])
         XCTAssertEqual(LibraryPosterEntry.grouped([show.video]).first?.seriesMetadata,
                        show.video.seasonNumber.map { ["Season \($0)"] })

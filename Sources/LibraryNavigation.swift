@@ -5,6 +5,22 @@ enum LibraryDestination: Hashable {
     case search, home, recentlyAdded, movies, tvShows, otherVideos, genres, needsReview
     case folder(Int64)
 
+    var supportsTitleFilter: Bool {
+        switch self {
+        case .movies, .tvShows, .otherVideos, .recentlyAdded, .needsReview, .folder: true
+        case .home, .search, .genres: false
+        }
+    }
+
+    var titleFilterPlaceholder: String {
+        switch self {
+        case .movies: "Filter movies"
+        case .tvShows: "Filter TV shows"
+        case .otherVideos: "Filter videos"
+        default: "Filter titles"
+        }
+    }
+
     var showsCardType: Bool {
         switch self {
         case .movies, .tvShows, .otherVideos: false

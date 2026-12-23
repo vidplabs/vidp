@@ -541,11 +541,12 @@ struct LibraryCardShelf<Content: View>: View {
     let heading: Font
     var emptyMessage: String?
     var openSection: (() -> Void)? = nil
+    var trailingHeader: AnyView? = nil
+    var emptyAction: AnyView? = nil
     @ViewBuilder let content: () -> Content
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
-            Group {
+    private var headingContent: some View {
+        Group {
                 if let openSection {
                     Button(action: openSection) {
                         HStack(spacing: 6) {
@@ -562,11 +563,28 @@ struct LibraryCardShelf<Content: View>: View {
                 } else {
                     Text(title).font(heading)
                 }
+        }
+        .accessibilityAddTraits(.isHeader)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
+            if let trailingHeader {
+                HStack(alignment: .top, spacing: LibrarySpacing.controlGap) {
+                    headingContent
+                    Spacer()
+                    trailingHeader
+                }
+                .padding(.horizontal, LibrarySpacing.contentInset)
+            } else {
+                headingContent.padding(.horizontal, LibrarySpacing.contentInset)
             }
-            .padding(.horizontal, LibrarySpacing.contentInset)
-            .accessibilityAddTraits(.isHeader)
             if let emptyMessage {
-                Text(emptyMessage).foregroundStyle(.secondary).padding(.horizontal, LibrarySpacing.contentInset)
+                VStack(alignment: .leading, spacing: LibrarySpacing.controlGap) {
+                    Text(emptyMessage).foregroundStyle(.secondary)
+                    if let emptyAction { emptyAction }
+                }
+                .padding(.horizontal, LibrarySpacing.contentInset)
             } else {
                 ScrollView(.horizontal) {
                     LazyHStack(alignment: .top, spacing: LibrarySpacing.cardGap, content: content)
@@ -658,6 +676,9 @@ struct LibraryRecentlyAddedView: View {
     let canPlay: (LibraryFolderStore.IndexedVideo) -> Bool
     let play: (LibraryFolderStore.IndexedVideo) -> Void
     let openPoster: (LibraryPosterEntry) -> Void
+    var titleFilter = LibraryTitleFilter()
+    var filterField: AnyView? = nil
+    var emptyLibraryAction: AnyView? = nil
 
     var body: some View {
         TimelineView(.everyMinute) { context in
@@ -665,9 +686,15 @@ struct LibraryRecentlyAddedView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: LibrarySpacing.sectionGap) {
                     ForEach(LibraryRecentWindow.Shelf.allCases) { shelf in
-                        let entries = rows[shelf, default: []]
+                        let original = rows[shelf, default: []]
+                        let entries = titleFilter.entries(original, for: .recentlyAdded)
+                        let emptyMessage: String = !original.isEmpty && titleFilter.hasQuery
+                            ? "No matching titles in this period."
+                            : (shelf == .thisWeek && emptyLibraryAction != nil ? "Add a folder to bring in more videos." : "No additions in this period.")
                         LibraryCardShelf(title: shelf.rawValue, heading: .title2.bold(),
-                                         emptyMessage: entries.isEmpty ? "No additions in this period." : nil) {
+                                         emptyMessage: entries.isEmpty ? emptyMessage : nil,
+                                         trailingHeader: shelf == .thisWeek ? filterField : nil,
+                                         emptyAction: shelf == .thisWeek ? emptyLibraryAction : nil) {
                             ForEach(entries) { entry in
                                 LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata,
                                                  canPlay: canPlay(entry.video)) {
