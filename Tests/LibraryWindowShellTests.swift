@@ -148,6 +148,56 @@ final class LibraryWindowShellTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testFullscreenReturnDefersNativeLibraryToolbarUntilWindowRestored() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scanner = LibraryScanActions(store: LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite")))
+        let player = NSView()
+        let shell = LibraryWindowShellView(playerContainer: player, scanner: scanner, startLocation: .library) { _ in }
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: LibraryHomeLayout.windowSize),
+                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = shell
+        defer { window.close() }
+        XCTAssertNotNil(window.toolbar)
+        shell.setPlaybackActive(true)
+        XCTAssertNil(window.toolbar)
+        let playbackMinimum = window.minSize
+
+        // In fullscreen, changing mode must not mount a toolbar whose native
+        // titlebar would be an independent visible window during Space exit.
+        shell.setPlaybackActive(false, deferLibraryToolbar: true)
+        XCTAssertTrue(shell.hasDeferredLibraryToolbar)
+        XCTAssertFalse(shell.isPlaybackActive)
+        XCTAssertNil(window.toolbar)
+        XCTAssertEqual(window.minSize, playbackMinimum)
+        shell.showLibrary()
+        XCTAssertNil(window.toolbar, "Explicit Home must not mount the deferred toolbar early")
+
+        window.setContentSize(LibraryHomeLayout.windowSize)
+        shell.finishDeferredLibraryToolbar()
+        XCTAssertFalse(shell.hasDeferredLibraryToolbar)
+        XCTAssertNotNil(window.toolbar)
+        XCTAssertEqual(window.minSize.width, LibraryHomeLayout.minimumWindowSize.width)
+        let toolbar = window.toolbar
+        shell.finishDeferredLibraryToolbar()
+        XCTAssertTrue(toolbar === window.toolbar)
+
+        // A new playback request cancels an unfinished Library return.
+        shell.setPlaybackActive(true)
+        shell.setPlaybackActive(false, deferLibraryToolbar: true)
+        shell.setPlaybackActive(true)
+        shell.finishDeferredLibraryToolbar()
+        XCTAssertTrue(shell.isPlaybackActive)
+        XCTAssertFalse(shell.hasDeferredLibraryToolbar)
+        XCTAssertNil(window.toolbar)
+        shell.setPlaybackActive(false)
+        XCTAssertNotNil(window.toolbar, "Ordinary windowed return stays immediate")
+    }
+
     func testClassicSidebarKeepsNativePreferredWidthDuringResize() {
         var calibration = LibrarySidebarWidthCalibration(calibratesNativeChrome: false)
         // macOS 15 uses an inline 220-point sidebar plus a one-point divider.
