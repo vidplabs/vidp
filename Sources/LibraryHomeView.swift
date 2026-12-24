@@ -174,6 +174,13 @@ struct LibraryContinueWatchingEntry: Identifiable {
         }
     }
 
+    func target(for action: LibraryFolderStore.ContinueWatchingAction) -> Video {
+        switch action {
+        case .remove: activity
+        case .markWatched: video
+        }
+    }
+
     static func entries(from videos: [Video], canPlay: (Video) -> Bool = { $0.isOnline }) -> [Self] {
         var shows: [Int64: [Video]] = [:]
         var entries: [Self] = []
@@ -235,39 +242,74 @@ struct LibraryHomeView: View {
     let canPlay: (LibraryFolderStore.IndexedVideo) -> Bool
     let markPortraitWatched: ([Int64], Bool) -> Void
 
-    private var watching: [LibraryContinueWatchingEntry] { Self.visibleContinueWatching(in: videos, hero: hero, canPlay: canPlay) }
     private var hero: LibraryFolderStore.IndexedVideo? { Self.featuredVideo(in: videos, canPlay: canPlay) }
 
     static func visibleContinueWatching(in videos: [LibraryFolderStore.IndexedVideo],
                                         hero: LibraryFolderStore.IndexedVideo?,
                                         canPlay: (LibraryFolderStore.IndexedVideo) -> Bool = { $0.isOnline }) -> [LibraryContinueWatchingEntry] {
+        continueWatchingPresentation(in: videos, hero: hero, canPlay: canPlay).shelf
+    }
+
+    static func continueWatchingPresentation(in videos: [LibraryFolderStore.IndexedVideo],
+                                             hero: LibraryFolderStore.IndexedVideo?,
+                                             canPlay: (LibraryFolderStore.IndexedVideo) -> Bool = { $0.isOnline })
+        -> (shelf: [LibraryContinueWatchingEntry], featured: LibraryContinueWatchingEntry?) {
         let entries = LibraryContinueWatchingEntry.entries(from: videos, canPlay: canPlay)
-        guard let hero, canPlay(hero), LibraryVideoCard.isInProgress(hero) else { return entries }
-        // Omit only the playback target already represented by Resume in the hero.
-        // A show may nominate another episode, so show identity alone is insufficient.
-        return entries.filter { $0.video.id != hero.id }
+        guard let hero, canPlay(hero) else { return (entries, nil) }
+        let identity: LibraryPosterEntry.ID
+        if hero.kind == "episode", let showID = hero.showID {
+            identity = .show(showID)
+        } else {
+            identity = .video(hero.id)
+        }
+        // The featured title has one Home representation, whether its current
+        // action is Play or Resume. Move the queue entry's actions to the hero.
+        guard let featured = entries.first(where: { $0.id == identity }) else { return (entries, nil) }
+        return (entries.filter { $0.id != identity }, featured)
     }
 
     static func featuredVideo(in videos: [LibraryFolderStore.IndexedVideo],
                               canPlay: @escaping (LibraryFolderStore.IndexedVideo) -> Bool = { $0.isOnline }) -> LibraryFolderStore.IndexedVideo? {
-        let lastPlayed = videos.lazy.filter { canPlay($0) && $0.lastPlayedAt != nil }.max { lhs, rhs in
+        // The hero represents the first eligible Continue Watching entry, not
+        // independently the latest playback history (which includes dismissals).
+        if let first = LibraryContinueWatchingEntry.entries(from: videos, canPlay: canPlay).first {
+            return first.video
+        }
+
+        // Without an active queue, fall back to legitimate playable content.
+        // A dismissed series activity suppresses that show's Home feature, but
+        // does not change the direct series detail page's progression.
+        let progressByShow = Dictionary(grouping: videos.filter { $0.kind == "episode" && $0.showID != nil }, by: \.showID)
+            .mapValues(LibrarySeriesProgress.init)
+        func eligible(_ video: LibraryFolderStore.IndexedVideo) -> Bool {
+            guard canPlay(video), !video.isContinueWatchingDismissed, !LibraryVideoCard.isInProgress(video) else { return false }
+            if video.kind == "episode", let showID = video.showID {
+                return progressByShow[showID]?.latest?.isContinueWatchingDismissed != true
+            }
+            return true
+        }
+        let lastPlayed = videos.lazy.filter { eligible($0) && $0.lastPlayedAt != nil }.max { lhs, rhs in
             let left = lhs.lastPlayedAt ?? .distantPast, right = rhs.lastPlayedAt ?? .distantPast
             return left == right ? lhs.id < rhs.id : left < right
         }
-        guard let selected = lastPlayed ?? videos.first(where: canPlay) else { return nil }
-        if selected.kind == "episode", let showID = selected.showID {
-            return LibrarySeriesProgress(LibraryPosterEntry.episodes(videos, showID: showID)).featured(canPlay: canPlay) ?? selected
+        guard let selected = lastPlayed ?? videos.first(where: eligible) else { return nil }
+        if selected.kind == "episode", let showID = selected.showID,
+           let featured = progressByShow[showID]?.featured(canPlay: eligible) {
+            return featured
         }
         return selected
     }
 
     var body: some View {
+        let presentation = Self.continueWatchingPresentation(in: videos, hero: hero, canPlay: canPlay)
+        let watching = presentation.shelf
         LibraryHeroPage(heroHeight: $heroHeight, scrollOffset: $scrollOffset, posterStyle: hero.map(LibraryPosterStyle.init(video:))) {
             LibraryHeroCopy(title: hero?.showTitle ?? hero?.title ?? "Your Library", posterStyle: hero.map(LibraryPosterStyle.init(video:))) {
                 if let hero {
-                    LibraryHeroPlaybackControls(video: hero, play: play, info: { openInfo(hero) }, canPlay: canPlay(hero), loadTracks: loadTracks)
+                    LibraryHeroPlaybackControls(video: hero, play: play, info: { openInfo(hero) }, canPlay: canPlay(hero), loadTracks: loadTracks,
+                                                continueWatchingEntry: presentation.featured, updateContinueWatching: updateContinueWatching)
                 } else {
-                    Text(hasFolders ? "Your videos will appear here after scanning." : "Add a folder to get started.")
+                    Text(hasFolders ? (videos.isEmpty ? "Your videos will appear here after scanning." : "No featured videos available.") : "Add a folder to get started.")
                         .font(.subheadline).foregroundStyle(.secondary)
                     if !hasFolders {
                         LibraryHeroButton(title: "Add Folder", symbol: "plus", action: addFolder).disabled(!canAddFolder)
@@ -283,10 +325,7 @@ struct LibraryHomeView: View {
                     LibraryVideoCard.continueWatching(video: entry.video, title: entry.title, episodeLabel: entry.episodeLabel, hasMenu: true, canPlay: canPlay(entry.video)) { play(entry.video) }
                         .overlay(alignment: .bottomTrailing) {
                             LibraryContinueWatchingMenu(title: entry.title ?? entry.video.title, select: { action in
-                                switch action {
-                                case .remove: updateContinueWatching(entry.activity, action)
-                                case .markWatched: updateContinueWatching(entry.video, action)
-                                }
+                                updateContinueWatching(entry.target(for: action), action)
                             })
                             .padding(.trailing, 12)
                             .padding(.bottom, 8)
@@ -324,9 +363,18 @@ private struct LibraryContinueWatchingMenu: View {
     let select: (LibraryFolderStore.ContinueWatchingAction) -> Void
     var portraitActionTitle: String? = nil
     var onMenuOpen: (Bool) -> Void = { _ in }
+    var heroStyle = false
     @State private var presenter = Presenter()
 
     var body: some View {
+        if heroStyle {
+            menuButton.modifier(LibraryFloatingChevron.Surface(outline: AnyShape(Circle())))
+        } else {
+            menuButton
+        }
+    }
+
+    private var menuButton: some View {
         Button {
             onMenuOpen(true)
             presenter.open(portraitActionTitle: portraitActionTitle, select: select)
@@ -335,7 +383,7 @@ private struct LibraryContinueWatchingMenu: View {
             Image(systemName: "ellipsis")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 24, height: 20)
+                .frame(width: heroStyle ? 36 : 24, height: heroStyle ? 36 : 20)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -475,6 +523,8 @@ struct LibraryHeroPlaybackControls: View {
     var info: (() -> Void)? = nil
     var canPlay = true
     var loadTracks: ((LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?)? = nil
+    var continueWatchingEntry: LibraryContinueWatchingEntry? = nil
+    var updateContinueWatching: ((LibraryFolderStore.IndexedVideo, LibraryFolderStore.ContinueWatchingAction) -> Void)? = nil
     @State private var loadedTracks: (key: String, details: LibraryTrackDetails)?
     private var trackKey: String {
         "\(video.id):\(video.folderID):\(video.relativePath):\(video.isOnline):\(video.fileSize ?? -1):\(video.fileModifiedAt ?? -1)"
@@ -520,6 +570,11 @@ struct LibraryHeroPlaybackControls: View {
                     .disabled(!canPlay)
                 if let info {
                     LibraryHeroInfoButton(action: info)
+                }
+                if let entry = continueWatchingEntry, let updateContinueWatching {
+                    LibraryContinueWatchingMenu(title: entry.title ?? entry.video.title,
+                                                select: { action in updateContinueWatching(entry.target(for: action), action) },
+                                                heroStyle: true)
                 }
             }
         }
