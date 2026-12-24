@@ -99,8 +99,26 @@ final class LibraryNavigationTests: XCTestCase {
             (view as? NSSearchField) ?? view.subviews.lazy.compactMap(findSearchField).first
         }
         let field = try XCTUnwrap(findSearchField(host))
-        XCTAssertEqual(field.frame.width, 160, accuracy: 1)
-        XCTAssertEqual(field.frame.height, 24, accuracy: 1)
+        // The SwiftUI frame defines the compact row allocation. AppKit owns
+        // the regular NSSearchField bezel, whose native height varies by macOS.
+        let rowHeight = LibrarySpacing.compactControlHeight
+        XCTAssertEqual(host.fittingSize.width, 160, accuracy: 1)
+        XCTAssertEqual(host.fittingSize.height, rowHeight, accuracy: 1)
+        XCTAssertEqual(field.controlSize, .regular)
+        let native = NSSearchField()
+        native.controlSize = .regular
+        native.placeholderString = "Filter titles"
+        let nativeHeight = native.intrinsicContentSize.height
+        XCTAssertGreaterThan(nativeHeight, 0)
+        XCTAssertLessThanOrEqual(nativeHeight, rowHeight)
+        XCTAssertEqual(field.intrinsicContentSize.height, nativeHeight, accuracy: 1)
+        let frame = field.convert(field.bounds, to: host)
+        XCTAssertEqual(frame.width, 160, accuracy: 1)
+        XCTAssertEqual(frame.height, nativeHeight, accuracy: 1)
+        XCTAssertEqual(frame.midX, host.bounds.midX, accuracy: 1)
+        XCTAssertEqual(frame.midY, host.bounds.midY, accuracy: 1)
+        XCTAssertTrue(host.bounds.contains(frame))
+        XCTAssertGreaterThanOrEqual(frame.height, field.fittingSize.height - 1)
         XCTAssertFalse(focused)
         XCTAssertTrue(field.sendsSearchStringImmediately)
         XCTAssertFalse(field.sendsWholeSearchString)
