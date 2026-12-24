@@ -29,6 +29,11 @@ jobs:
       - name: Select the latest stable Xcode installed on this runner
         run: bash scripts/select-stable-xcode.sh
 
+      # Keep the independent Library build before the app's libmpv install.
+      - name: Build the Library target with resolved dependencies
+        if: matrix.runner == 'macos-latest'
+        run: swift build --target VidpLibrary --disable-automatic-resolution
+
       # The parser's standalone checks do not need libmpv installed.
       - run: ./scripts/test-parser.sh
       - name: Require observed filename coverage and 95% accuracy
@@ -103,29 +108,13 @@ jobs:
         if: matrix.runner == 'macos-15'
         run: bash scripts/smoke-macos15-bundle.sh vidp.app
 
-
-  library-foundation:
-    if: github.actor != 'github-actions[bot]'
-    name: Library foundation (macOS 26)
-    runs-on: macos-26
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Select the latest stable Xcode installed on this runner
-        run: bash scripts/select-stable-xcode.sh
-      - name: Build the Library target with resolved dependencies
-        run: swift build --target VidpLibrary --disable-automatic-resolution
-
   # Preserve the existing required check name while requiring all macOS checks.
   test:
     if: always() && github.actor != 'github-actions[bot]'
-    needs: [test-matrix, library-foundation]
+    needs: [test-matrix]
     runs-on: ubuntu-latest
     steps:
       - name: Require all macOS checks
         env:
           MATRIX_RESULT: ${{ needs.test-matrix.result }}
-          LIBRARY_RESULT: ${{ needs.library-foundation.result }}
-        run: test "$MATRIX_RESULT" = success && test "$LIBRARY_RESULT" = success
+        run: test "$MATRIX_RESULT" = success
