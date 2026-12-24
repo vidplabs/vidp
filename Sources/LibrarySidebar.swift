@@ -117,7 +117,7 @@ extension View {
     }
 }
 
-private extension LibraryDestination {
+extension LibraryDestination {
     var sidebarLabel: (title: String, symbol: String)? {
         switch self {
         case .search: ("Search", "magnifyingglass")
