@@ -138,6 +138,101 @@ final class LibraryScannerTests: XCTestCase {
         }
     }
 
+    func testParserUpgradeReparsesIndexedSeriesWithoutLosingProgress() async throws {
+        let (root, _) = try fixture()
+        let folder = root.appendingPathComponent("TV Shows")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        let filename = "Example Show 2099 2026 S01E01.mkv"
+        try video(folder.appendingPathComponent(filename))
+        _ = try await store.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let mediaID = try await pool.write { db in
+            let id = try XCTUnwrap(Int64.fetchOne(db, sql: "SELECT id FROM media_file"))
+            try db.execute(sql: "UPDATE media_file SET local_grouping_context = 'legacy'")
+            try db.execute(sql: "UPDATE item SET year = 2099")
+            try db.execute(sql: "UPDATE show SET title = 'Example Show', year = 2099, local_group_key = 'old'")
+            try db.execute(sql: "INSERT INTO playback_state (media_file_id, position, updated_at) VALUES (?, 42, 0)", arguments: [id])
+            return id
+        }
+        _ = try await store.scan()
+        try await pool.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT m.id AS media_id, s.title AS show_title,
+                       COALESCE(s.year, i.year) AS display_year, p.position
+                FROM media_file m
+                JOIN item i ON i.id = m.item_id
+                JOIN show s ON s.id = i.show_id
+                LEFT JOIN playback_state p ON p.media_file_id = m.id
+                """)
+            XCTAssertEqual(rows.count, 1)
+            let row = try XCTUnwrap(rows.first)
+            XCTAssertEqual(row["media_id"] as Int64, mediaID)
+            XCTAssertEqual(row["show_title"] as String, "Example Show 2099")
+            XCTAssertEqual(row["display_year"] as Int?, 2026)
+            XCTAssertEqual(row["position"] as Double?, 42)
+        }
+    }
+
+    func testCalendarYearRolloverReparsesUnchangedLocalInferenceWithoutLosingProgress() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        for (index, name) in ["Example", "Manual", "Locked"].enumerated() {
+            try video(folder.appendingPathComponent("\(name) (2027).mkv"), size: 1_100_000 + UInt64(index))
+        }
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let registered = try await pool.read { db -> (Int64, String, Data, String?) in
+            let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT id, last_known_path, bookmark, volume_uuid FROM library_folder"))
+            return (row[0], row[1], row[2], row[3])
+        }
+        let result = try LibraryScanWalk.walk(
+            .init(id: registered.0, url: URL(fileURLWithPath: registered.1), volume: registered.3),
+            control: LibraryScanControl())
+        let input = LibraryScanIndex.Input(result: result, registeredPath: registered.1, bookmark: registered.2)
+        let calendar = Calendar(identifier: .gregorian)
+        let previousYear = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 12)))
+        let newYear = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 1, day: 1, hour: 12)))
+        let (mediaID, previousContext) = try await pool.write { db -> (Int64, String) in
+            _ = try LibraryScanIndex.apply([input], at: previousYear, in: db)
+            let row = try XCTUnwrap(Row.fetchOne(db, sql: """
+                SELECT m.id, m.local_grouping_context, i.title, i.year
+                FROM media_file m JOIN item i ON i.id = m.item_id WHERE m.rel_path = 'Example (2027).mkv'
+                """))
+            XCTAssertEqual(row["title"] as String, "Example (2027)")
+            XCTAssertNil(row["year"] as Int?)
+            let id: Int64 = row["id"]
+            try db.execute(sql: "INSERT INTO playback_state (media_file_id, position, updated_at) VALUES (?, 42, 0)", arguments: [id])
+            try db.execute(sql: "UPDATE item SET title = 'Manual choice', year = 2030, match_state = 'manual' WHERE title = 'Manual (2027)'")
+            try db.execute(sql: "UPDATE item SET title = 'Locked choice', year = 2031, locked = 1 WHERE title = 'Locked (2027)'")
+            return (id, row["local_grouping_context"])
+        }
+        try await pool.write { db in
+            // The exact same discovery snapshot (including path, mtime and fingerprint) is reused.
+            _ = try LibraryScanIndex.apply([input], at: newYear, in: db)
+            let row = try XCTUnwrap(Row.fetchOne(db, sql: """
+                SELECT m.id, m.local_grouping_context, i.title, i.year, p.position
+                FROM media_file m JOIN item i ON i.id = m.item_id
+                LEFT JOIN playback_state p ON p.media_file_id = m.id
+                WHERE m.rel_path = 'Example (2027).mkv'
+                """))
+            XCTAssertEqual(row["id"] as Int64, mediaID)
+            XCTAssertNotEqual(row["local_grouping_context"] as String, previousContext)
+            XCTAssertEqual(row["title"] as String, "Example")
+            XCTAssertEqual(row["year"] as Int?, 2027)
+            XCTAssertEqual(row["position"] as Double?, 42)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT year FROM item WHERE title = 'Manual choice' AND match_state = 'manual'"), 2030)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT year FROM item WHERE title = 'Locked choice' AND locked = 1"), 2031)
+        }
+        LibraryInferenceYear.$snapshot.withValue(2026) {
+            // HUD filename parsing intentionally remains independent of the library's year cutoff.
+            XCTAssertEqual(MediaNameParser.parse(filename: "Example (2027).mkv").year, 2027)
+        }
+    }
+
     func testMovePreservesMediaIDAndPlaybackPosition() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")
