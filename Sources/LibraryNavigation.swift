@@ -5,19 +5,34 @@ enum LibraryDestination: Hashable {
     case search, home, recentlyAdded, movies, tvShows, otherVideos, genres, needsReview
     case folder(Int64)
 
+    var showsCardType: Bool {
+        switch self {
+        case .movies, .tvShows, .otherVideos: false
+        default: true
+        }
+    }
+
     static func librarySections(needsReviewCount: Int) -> [Self] {
         [.recentlyAdded, .movies, .tvShows, .otherVideos, .genres]
             + (needsReviewCount > 0 ? [.needsReview] : [])
     }
 }
 
+enum LibraryDetailDestination: Hashable {
+    case series(Int64), video(Int64)
+}
+
 /// Top-level sidebar selections never populate the Back/Forward history.
 /// History is for navigation within the current sidebar destination.
 struct LibraryNavigation {
     private(set) var destination: LibraryDestination = .home
-    private(set) var detailID: Int64?
-    private var backStack: [Int64?] = []
-    private var forwardStack: [Int64?] = []
+    private(set) var detail: LibraryDetailDestination?
+    var detailID: Int64? {
+        if case .series(let id) = detail { return id }
+        return nil
+    }
+    private var backStack: [LibraryDetailDestination?] = []
+    private var forwardStack: [LibraryDetailDestination?] = []
 
     var canGoBack: Bool { !backStack.isEmpty }
     var canGoForward: Bool { !forwardStack.isEmpty }
@@ -25,7 +40,7 @@ struct LibraryNavigation {
     mutating func select(_ destination: LibraryDestination) {
         guard destination != self.destination else { return }
         self.destination = destination
-        detailID = nil
+        detail = nil
         backStack.removeAll()
         forwardStack.removeAll()
     }
@@ -34,28 +49,32 @@ struct LibraryNavigation {
     /// Library Home command always returns to the root and clears history.
     mutating func resetToHome() {
         destination = .home
-        detailID = nil
+        detail = nil
         backStack.removeAll()
         forwardStack.removeAll()
     }
 
     mutating func openDetail(_ id: Int64) {
-        guard id != detailID else { return }
-        backStack.append(detailID)
-        detailID = id
+        openDetail(.series(id))
+    }
+
+    mutating func openDetail(_ target: LibraryDetailDestination) {
+        guard target != detail else { return }
+        backStack.append(detail)
+        detail = target
         forwardStack.removeAll()
     }
 
     mutating func goBack() {
         guard !backStack.isEmpty else { return }
-        forwardStack.append(detailID)
-        detailID = backStack.removeLast()
+        forwardStack.append(detail)
+        detail = backStack.removeLast()
     }
 
     mutating func goForward() {
         guard !forwardStack.isEmpty else { return }
-        backStack.append(detailID)
-        detailID = forwardStack.removeLast()
+        backStack.append(detail)
+        detail = forwardStack.removeLast()
     }
 
     mutating func reconcile(folders: Set<Int64>, needsReviewCount: Int) {

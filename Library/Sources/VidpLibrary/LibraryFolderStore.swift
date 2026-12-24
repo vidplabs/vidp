@@ -208,6 +208,15 @@ public actor LibraryFolderStore {
         }
     }
 
+    public struct TrackMetadata: Sendable, Equatable {
+        public let audio: [String]
+        public let subtitles: [String]
+        public init(audio: [String], subtitles: [String]) {
+            self.audio = audio
+            self.subtitles = subtitles
+        }
+    }
+
     public struct IndexedVideo: Identifiable, Sendable {
         public let id: Int64
         public let folderID: Int64
@@ -219,14 +228,23 @@ public actor LibraryFolderStore {
         public let seasonNumber: Int?
         public let episodeNumber: Int?
         public let year: Int?
+        public let showYear: Int?
+        public var displayYear: Int? { kind == "episode" ? showYear ?? year : year }
         public let addedAt: Date
         public let finderAddedAt: Date?
         public var recentAddedAt: Date { finderAddedAt ?? addedAt }
         public let genres: [String]
+        public let showGenres: [String]
+        public var displayGenres: [String] { kind == "episode" && !showGenres.isEmpty ? showGenres : genres }
+        public let mediaDuration: Double?
+        public let fileSize: Int64?
+        public let fileModifiedAt: Double?
+        public let trackMetadata: TrackMetadata?
         public let resumePosition: Double?
         public let playbackDuration: Double?
         public let lastPlayedAt: Date?
         public let isWatched: Bool
+        public let isContinueWatchingDismissed: Bool
         public let needsReview: Bool
         public let isOnline: Bool
     }
@@ -237,7 +255,10 @@ public actor LibraryFolderStore {
             let rows = try Row.fetchAll(db, sql: """
                 SELECT m.id, m.folder_id, m.rel_path, m.added_at, m.finder_added_at, m.state, i.title, i.kind,
                        i.year, i.genres, i.match_state, i.show_id, i.season_number, i.episode_number, s.title AS show_title,
-                       p.position, p.duration, p.last_played_at, p.watched
+                       s.year AS show_year, s.genres AS show_genres, m.duration AS media_duration,
+                       m.size, m.mtime, m.audio_langs, m.sub_langs,
+                       p.position, p.duration, p.last_played_at, p.watched,
+                       p.continue_watching_dismissed_at >= coalesce(p.last_played_at, 0) AS continue_watching_dismissed
                 FROM media_file m JOIN library_folder f ON f.id = m.folder_id
                 LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
                 LEFT JOIN playback_state p ON p.media_file_id = m.id
@@ -250,15 +271,107 @@ public actor LibraryFolderStore {
                 return IndexedVideo(id: row["id"], folderID: row["folder_id"], relativePath: path,
                     title: (row["title"] as String?) ?? ((path as NSString).lastPathComponent as NSString).deletingPathExtension,
                     kind: row["kind"], showTitle: row["show_title"], showID: row["show_id"],
-                    seasonNumber: row["season_number"], episodeNumber: row["episode_number"], year: row["year"],
+                    seasonNumber: row["season_number"], episodeNumber: row["episode_number"], year: row["year"], showYear: row["show_year"],
                     addedAt: Date(timeIntervalSince1970: row["added_at"]),
                     finderAddedAt: (row["finder_added_at"] as Double?).map(Date.init(timeIntervalSince1970:)),
                     genres: genres.flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
+                    showGenres: (row["show_genres"] as String?).flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
+                    mediaDuration: row["media_duration"], fileSize: row["size"], fileModifiedAt: row["mtime"],
+                    trackMetadata: Self.decodeTracks(row),
                     resumePosition: row["position"], playbackDuration: row["duration"],
                     lastPlayedAt: (row["last_played_at"] as Double?).map(Date.init(timeIntervalSince1970:)),
                     isWatched: (row["watched"] as Bool?) ?? false,
+                    isContinueWatchingDismissed: (row["continue_watching_dismissed"] as Bool?) ?? false,
                     needsReview: (row["match_state"] as String?) == "needs_review",
                     isOnline: (row["state"] as String) == "present")
+            }
+        }
+    }
+
+    private static func decodeTracks(_ row: Row) -> TrackMetadata? {
+        guard let audio: String = row["audio_langs"], let subtitles: String = row["sub_langs"],
+              let audioNames = try? JSONDecoder().decode([String].self, from: Data(audio.utf8)),
+              let subtitleNames = try? JSONDecoder().decode([String].self, from: Data(subtitles.utf8)) else { return nil }
+        return TrackMetadata(audio: audioNames, subtitles: subtitleNames)
+    }
+
+    public func cachedTrackMetadata(for video: IndexedVideo) async throws -> TrackMetadata? {
+        try await pool().read { db in
+            guard let row = try Row.fetchOne(db, sql: """
+                SELECT m.audio_langs, m.sub_langs FROM media_file m JOIN library_folder f ON f.id = m.folder_id
+                WHERE m.id = ? AND m.folder_id = ? AND m.rel_path = ? AND m.size IS ? AND m.mtime IS ? AND f.enabled = 1
+                AND m.state IN ('present','offline')
+                """, arguments: [video.id, video.folderID, video.relativePath, video.fileSize, video.fileModifiedAt]) else { return nil }
+            return Self.decodeTracks(row)
+        }
+    }
+
+    /// A successful probe can only update the exact indexed file version it read.
+    public func saveTrackMetadata(_ tracks: TrackMetadata, for video: IndexedVideo) async throws -> Bool {
+        let audio = String(decoding: try JSONEncoder().encode(tracks.audio), as: UTF8.self)
+        let subtitles = String(decoding: try JSONEncoder().encode(tracks.subtitles), as: UTF8.self)
+        return try await pool().write { db in
+            try db.execute(sql: """
+                UPDATE media_file SET audio_langs = ?, sub_langs = ?, probed_at = ?
+                WHERE id = ? AND folder_id = ? AND rel_path = ? AND size IS ? AND mtime IS ?
+                  AND state = 'present' AND EXISTS(SELECT 1 FROM library_folder WHERE id = media_file.folder_id AND enabled = 1)
+                """, arguments: [audio, subtitles, Date().timeIntervalSince1970, video.id, video.folderID,
+                                    video.relativePath, video.fileSize, video.fileModifiedAt])
+            return db.changesCount == 1
+        }
+    }
+
+    /// Inspect one registered online file while its read-only bookmark remains active.
+    public func inspectVideo<T: Sendable>(_ video: IndexedVideo,
+                                         inspect: @escaping @Sendable (URL) -> T?) async throws -> T? {
+        let saved = try await pool().read { db -> (Grant, String?, String)? in
+            guard let row = try Row.fetchOne(db, sql: """
+                SELECT f.bookmark, f.is_security_scoped, f.volume_uuid, m.rel_path
+                FROM media_file m JOIN library_folder f ON f.id = m.folder_id
+                WHERE m.id = ? AND m.folder_id = ? AND f.enabled = 1 AND m.state = 'present'
+                """, arguments: [video.id, video.folderID]),
+                (row["rel_path"] as String) == video.relativePath else { return nil }
+            return (Grant(data: row["bookmark"], scoped: row["is_security_scoped"]), row["volume_uuid"], row["rel_path"])
+        }
+        guard let (grant, volume, relative) = saved else { return nil }
+        let identify = volumeUUID
+        let task = Task.detached(priority: .utility) {
+            let parts = relative.split(separator: "/", omittingEmptySubsequences: false)
+            guard !Task.isCancelled, !parts.isEmpty,
+                  parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil as T? }
+            let (root, _) = try grant.resolve()
+            let accessing = root.startAccessingSecurityScopedResource()
+            defer { if accessing { root.stopAccessingSecurityScopedResource() } }
+            if let volume, try identify(root) != volume { return nil }
+            let base = root.resolvingSymlinksInPath().standardizedFileURL
+            let file = base.appendingPathComponent(relative).resolvingSymlinksInPath().standardizedFileURL
+            guard file.path.hasPrefix(base.path == "/" ? "/" : base.path + "/"),
+                  (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return nil }
+            return inspect(file)
+        }
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    public enum ContinueWatchingAction: Sendable { case remove, markWatched }
+
+    /// Remove only the shelf entry, or mark it watched and clear its resume point.
+    /// Neither action changes the media file, track preferences or last-played date.
+    public func updateContinueWatching(_ id: Int64, action: ContinueWatchingAction, now: Date = Date()) async throws {
+        let timestamp = now.timeIntervalSince1970
+        try await pool().write { db in
+            switch action {
+            case .remove:
+                try db.execute(sql: """
+                    UPDATE playback_state SET continue_watching_dismissed_at = max(coalesce(continue_watching_dismissed_at, ?), ?)
+                    WHERE media_file_id = ?
+                    """, arguments: [timestamp, timestamp, id])
+            case .markWatched:
+                try db.execute(sql: """
+                    INSERT INTO playback_state (media_file_id, position, watched, updated_at, position_updated_at)
+                    SELECT id, 0, 1, ?, ? FROM media_file WHERE id = ?
+                    ON CONFLICT(media_file_id) DO UPDATE SET position = 0, watched = 1,
+                        updated_at = excluded.updated_at, position_updated_at = excluded.position_updated_at
+                    """, arguments: [timestamp, timestamp, id])
             }
         }
     }

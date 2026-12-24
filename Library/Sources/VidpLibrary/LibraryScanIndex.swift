@@ -75,6 +75,7 @@ enum LibraryScanIndex {
                       observationRevision: Int64? = nil, in db: Database) throws -> Report {
         let revision = try observationRevision ?? LibraryPlaybackStore.nextObservationRevision(in: db)
         let timestamp = now.timeIntervalSince1970
+        let inferenceYear = LibraryInferenceYear.year(at: now)
         var report = Report()
         var available: [Input] = []
         var scanned: Set<Int64> = []
@@ -416,6 +417,11 @@ enum LibraryScanIndex {
                 // proving what happened at the original, unscanned source.
                 let provisional = !fullyObserved
                     && (assigned[entry.path].map { provisionalIDs.contains($0) } ?? (detached == nil))
+                // Track metadata belongs to this file version, not its path or show.
+                try db.execute(sql: """
+                    UPDATE media_file SET audio_langs = NULL, sub_langs = NULL, probed_at = NULL
+                    WHERE id = ? AND (size IS NOT ? OR mtime IS NOT ? OR fingerprint IS NOT ?)
+                    """, arguments: [id, file.size, file.mtime, file.fingerprint])
                 try db.execute(sql: """
                     UPDATE media_file SET folder_id = ?, rel_path = ?, size = ?, mtime = ?,
                       file_resource_id = ?, fingerprint = ?, state = 'present', missing_since = NULL,
@@ -435,7 +441,8 @@ enum LibraryScanIndex {
             }
             let mediaID = matchID ?? db.lastInsertedRowID
             try LibraryLocalGroupingStore.assign(mediaID: mediaID, path: file.path,
-                folderName: entry.root.url.lastPathComponent, hint: hints[entry.root.id] ?? .mixed, in: db)
+                folderName: entry.root.url.lastPathComponent, hint: hints[entry.root.id] ?? .mixed,
+                inferenceYear: inferenceYear, in: db)
         }
         report.indexed = currentByAbsolute.count
 

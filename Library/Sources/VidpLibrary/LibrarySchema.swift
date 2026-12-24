@@ -174,6 +174,9 @@ enum LibrarySchema {
         migrator.registerMigration("library-v9-finder-date-added") { db in
             try db.execute(sql: "ALTER TABLE media_file ADD COLUMN finder_added_at REAL")
         }
+        migrator.registerMigration("library-v10-continue-watching-dismissal") { db in
+            try db.execute(sql: "ALTER TABLE playback_state ADD COLUMN continue_watching_dismissed_at REAL")
+        }
         return migrator
     }
 
