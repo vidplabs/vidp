@@ -8,13 +8,38 @@ on:
 permissions:
   contents: read
 
+# Superseded PR runs share a group; main pushes never cancel each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   dco:
     if: github.event_name == 'pull_request'
     uses: vidplabs/.github/.github/workflows/dco.yml@f2f3b77a62c29fe4c23a0a16081a48e44b3b79bb
 
+  classify-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test documentation classification
+        run: python3 scripts/test-ci-changes.py
+      - name: Classify changes
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/ci-changes.py >> "$GITHUB_OUTPUT"
+
   test-matrix:
-    if: github.actor != 'github-actions[bot]'
+    needs: [classify-changes]
+    if: github.actor != 'github-actions[bot]' && needs.classify-changes.outputs.docs_only == 'false'
     name: ${{ matrix.runner == 'macos-15' && 'macOS Legacy' || 'macOS Latest' }}
     strategy:
       fail-fast: false
@@ -108,13 +133,20 @@ jobs:
         if: matrix.runner == 'macos-15'
         run: bash scripts/smoke-macos15-bundle.sh vidp.app
 
-  # Preserve the existing required check name while requiring all macOS checks.
+  # Preserve the required check; only a verified docs-only PR may skip macOS.
   test:
     if: always() && github.actor != 'github-actions[bot]'
-    needs: [test-matrix]
+    needs: [classify-changes, test-matrix]
     runs-on: ubuntu-latest
     steps:
-      - name: Require all macOS checks
+      - name: Require successful classification and appropriate macOS checks
         env:
+          CLASSIFY_RESULT: ${{ needs.classify-changes.result }}
+          DOCS_ONLY: ${{ needs.classify-changes.outputs.docs_only }}
           MATRIX_RESULT: ${{ needs.test-matrix.result }}
-        run: test "$MATRIX_RESULT" = success
+        run: |
+          test "$CLASSIFY_RESULT" = success
+          case "$DOCS_ONLY:$MATRIX_RESULT" in
+            true:skipped|false:success) ;;
+            *) exit 1 ;;
+          esac
