@@ -46,6 +46,18 @@ public struct ParsedMedia: Sendable {
     }
 }
 
+/// Keep a library scan's inference year fixed through nested filename/folder parses.
+/// Direct parses use the same Gregorian year rule without modifying the HUD path.
+enum LibraryInferenceYear {
+    @TaskLocal static var snapshot: Int?
+
+    static func year(at date: Date) -> Int {
+        Calendar(identifier: .gregorian).component(.year, from: date)
+    }
+
+    static var current: Int { snapshot ?? year(at: Date()) }
+}
+
 public enum MediaNameParser {
     private static let sxxexx = try! NSRegularExpression(pattern: "^(.+?)[.\\s_\\-]+[Ss](\\d{1,2})[Ee](\\d{1,3})\\b")
     private static let nxm = try! NSRegularExpression(pattern: "^(.+?)[.\\s_\\-]+(\\d{1,2})[xX](\\d{1,3})\\b")
@@ -63,17 +75,22 @@ public enum MediaNameParser {
         pattern: "(?i)[\\s.\\-_]+\\b(ts|tc|proper|rerepack|repack|multi)\\s*$")
 
     public static func parse(filename: String) -> ParsedMedia {
+        parse(filename: filename, libraryYearInference: false)
+    }
+
+    // Library-only inference. Preserve existing HUD formatting independently.
+    static func parse(filename: String, libraryYearInference: Bool) -> ParsedMedia {
         let base = (filename as NSString).deletingPathExtension
 
         // TV: Show.S01E02 / Show_s1e2 / Show 1x02 — check before movie year.
         if let m = match(base, sxxexx) {
-            let (title, year) = splitYear(m[0])
+            let (title, year) = splitYear(m[0], libraryYearInference: libraryYearInference)
             return ParsedMedia(title: clean(title),
                                year: year, season: Int(m[1]), episode: Int(m[2]),
                                episodeTitle: explicitEpisodeTitle(in: base, after: sxxexx))
         }
         if let m = match(base, nxm) {
-            let (title, year) = splitYear(m[0])
+            let (title, year) = splitYear(m[0], libraryYearInference: libraryYearInference)
             return ParsedMedia(title: clean(title),
                                year: year, season: Int(m[1]), episode: Int(m[2]),
                                episodeTitle: explicitEpisodeTitle(in: base, after: nxm))
@@ -81,18 +98,16 @@ public enum MediaNameParser {
         // Season pack: Show.S01 / Show.S01.COMPLETE — everything from the marker
         // on is junk except a year (Show.S01.2020).
         if let m = match(base, sOnly) {
-            let (title, year) = splitYear(m[0])
+            let (title, year) = splitYear(m[0], libraryYearInference: libraryYearInference)
             return ParsedMedia(title: clean(title),
-                               year: year ?? yearAfterSeason(in: base), season: Int(m[1]), episode: nil)
+                               year: year ?? yearAfterSeason(in: base, libraryYearInference: libraryYearInference), season: Int(m[1]), episode: nil)
         }
         // Movie: Title.2024 / Title (2009) / Title [2024] / Title2024.
         // The cleaned title must be non-empty (bare "2012" is a name, not a year).
-        if let m = match(base, yearPat) {
-            let t = clean(m[0])
-            if !t.isEmpty {
-                return ParsedMedia(title: t,
-                                   year: Int(m[1]), season: nil, episode: nil)
-            }
+        let (movieTitle, movieYear) = splitYear(base, libraryYearInference: libraryYearInference)
+        if let movieYear, !clean(movieTitle).isEmpty {
+            return ParsedMedia(title: clean(movieTitle),
+                               year: movieYear, season: nil, episode: nil)
         }
         return ParsedMedia(title: clean(base),
                            year: nil, season: nil, episode: nil)
@@ -110,18 +125,53 @@ public enum MediaNameParser {
     }
 
     /// Trailing year inside a TV title part (Show.2012.S01E02) for remake disambiguation.
-    private static func splitYear(_ s: String) -> (String, Int?) {
-        if let m = match(s, yearPat), let y = Int(m[1]) {
-            return (m[0], y)
+    private static let yearCandidates = try! NSRegularExpression(
+        pattern: #"[\. \t_\-(\[]*(19[0-9]{2}|20[0-9]{2})\b"#)
+    private static let adjacentYearSeparator = try! NSRegularExpression(pattern: #"^[.\s_()\[\]-]*$"#)
+    private static let yearRangeSeparator = try! NSRegularExpression(pattern: #"^[.\s_]*-[.\s_]*$"#)
+
+    private static func splitYear(_ s: String, libraryYearInference: Bool) -> (String, Int?) {
+        guard let m = match(s, yearPat), let y = Int(m[1]) else { return (s, nil) }
+        guard libraryYearInference else { return (m[0], y) }
+        let currentYear = LibraryInferenceYear.current
+        // A future-looking number in a local release name can be part of its
+        // title. A following plausible year is stronger evidence, e.g.
+        // "Example 2099 2026". Preserve the whole preceding title.
+        let ns = s as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        var chosen: (title: String, year: Int, end: Int, marked: Bool)?
+        for candidate in yearCandidates.matches(in: s, range: range) {
+            let prefix = ns.substring(to: candidate.range.location)
+            guard !clean(prefix).isEmpty,
+                  let year = Int(ns.substring(with: candidate.range(at: 1))),
+                  year <= currentYear else { continue }
+            if let previous = chosen {
+                // An explicitly marked year or bracketed series range is stronger evidence.
+                if previous.marked { break }
+                // A bare dash between two valid year tokens marks an explicit range.
+                // Include the candidate's leading separators, which its regex consumes.
+                let between = NSRange(location: previous.end, length: candidate.range(at: 1).location - previous.end)
+                if between.length > 0,
+                   yearRangeSeparator.firstMatch(in: ns.substring(with: between),
+                       range: NSRange(location: 0, length: between.length)) != nil { break }
+                let gap = NSRange(location: previous.end, length: candidate.range.location - previous.end)
+                guard gap.length >= 0,
+                      adjacentYearSeparator.firstMatch(in: ns.substring(with: gap),
+                          range: NSRange(location: 0, length: gap.length)) != nil else { break }
+            }
+            let separator = ns.substring(with: NSRange(location: candidate.range.location, length: candidate.range(at: 1).location - candidate.range.location))
+            chosen = (prefix, year, NSMaxRange(candidate.range), separator.contains("[") || separator.contains("("))
         }
+        if let chosen { return (chosen.title, chosen.year) }
         return (s, nil)
     }
 
     /// Year after the season marker (Show.S01.2020) — prefix year wins.
-    private static func yearAfterSeason(in base: String) -> Int? {
+    private static func yearAfterSeason(in base: String, libraryYearInference: Bool) -> Int? {
         guard let r = sOnly.firstMatch(in: base, range: NSRange(base.startIndex..., in: base)) else { return nil }
         let suffix = (base as NSString).substring(from: r.range.location + r.range.length)
-        if let m = match(suffix, anyYear), let y = Int(m[0]) {
+        if let m = match(suffix, anyYear), let y = Int(m[0]),
+           !libraryYearInference || y <= LibraryInferenceYear.current {
             return y
         }
         return nil
