@@ -121,21 +121,36 @@ struct LibrarySeriesProgress {
             let order = lhs.relativePath.localizedStandardCompare(rhs.relativePath)
             return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
         }
+        // Legacy playback migration preserves the resume position but has no
+        // historical play date. Marking an undated episode watched clears that
+        // position, so the watched flag must still anchor progression. Use
+        // undated evidence only when no dated activity is known.
         latest = episodes.filter { $0.lastPlayedAt != nil }.max {
             let a = $0.lastPlayedAt ?? .distantPast, b = $1.lastPlayedAt ?? .distantPast
             return a == b ? $0.id < $1.id : a < b
-        }
+        } ?? self.episodes.last { $0.isWatched || ($0.resumePosition ?? 0) > 0 }
     }
 
     func next(canPlay: (Video) -> Bool = { $0.isOnline }) -> Video? {
         guard let latest else { return nil }
         if !latest.isWatched { return canPlay(latest) ? latest : nil }
         guard let index = episodes.firstIndex(where: { $0.id == latest.id }) else { return nil }
+        // Progression is by logical episode, not by file. A watched copy
+        // satisfies that episode even when another encoding remains unwatched.
+        let watchedEpisodes = Set(episodes.compactMap { video -> EpisodeKey? in
+            guard video.isWatched, let number = video.episodeNumber else { return nil }
+            return EpisodeKey(season: video.seasonNumber, number: number)
+        })
         return episodes.dropFirst(index + 1).first { candidate in
-            let sameEpisode = latest.episodeNumber != nil && candidate.seasonNumber == latest.seasonNumber
-                && candidate.episodeNumber == latest.episodeNumber
-            return !sameEpisode && !candidate.isWatched && canPlay(candidate)
+            guard !candidate.isWatched, canPlay(candidate) else { return false }
+            guard let number = candidate.episodeNumber else { return true }
+            return !watchedEpisodes.contains(EpisodeKey(season: candidate.seasonNumber, number: number))
         }
+    }
+
+    private struct EpisodeKey: Hashable {
+        let season: Int?
+        let number: Int
     }
 
     func featured(canPlay: (Video) -> Bool = { $0.isOnline }) -> Video? {
@@ -163,20 +178,27 @@ struct LibraryContinueWatchingEntry: Identifiable {
         }
     }
 
-    static func entries(from videos: [Video]) -> [Self] {
+    func target(for action: LibraryFolderStore.ContinueWatchingAction) -> Video {
+        switch action {
+        case .remove: activity
+        case .markWatched: video
+        }
+    }
+
+    static func entries(from videos: [Video], canPlay: (Video) -> Bool = { $0.isOnline }) -> [Self] {
         var shows: [Int64: [Video]] = [:]
         var entries: [Self] = []
         for video in videos {
             if video.kind == "episode", let showID = video.showID {
                 shows[showID, default: []].append(video)
-            } else if video.isOnline && !video.isWatched && !video.isContinueWatchingDismissed && (video.resumePosition ?? 0) > 0 {
+            } else if canPlay(video) && !video.isWatched && !video.isContinueWatchingDismissed && (video.resumePosition ?? 0) > 0 {
                 entries.append(.init(id: .video(video.id), video: video, activity: video))
             }
         }
         for (showID, episodes) in shows {
             let progress = LibrarySeriesProgress(episodes)
             guard let activity = progress.latest, !activity.isContinueWatchingDismissed,
-                  let video = progress.next() else { continue }
+                  let video = progress.next(canPlay: canPlay) else { continue }
             entries.append(.init(id: .show(showID), video: video, activity: activity))
         }
         return entries.sorted {
@@ -234,38 +256,74 @@ struct LibraryHomeView: View {
         return "No videos available."
     }
 
-    private var watching: [LibraryContinueWatchingEntry] { Self.visibleContinueWatching(in: videos, hero: hero) }
     private var hero: LibraryFolderStore.IndexedVideo? { Self.featuredVideo(in: videos, canPlay: canPlay) }
 
     static func visibleContinueWatching(in videos: [LibraryFolderStore.IndexedVideo],
-                                        hero: LibraryFolderStore.IndexedVideo?) -> [LibraryContinueWatchingEntry] {
-        let entries = LibraryContinueWatchingEntry.entries(from: videos)
-        guard let hero, hero.isOnline, LibraryVideoCard.isInProgress(hero) else { return entries }
-        // Omit only the playback target already represented by Resume in the hero.
-        // A show may nominate another episode, so show identity alone is insufficient.
-        return entries.filter { $0.video.id != hero.id }
+                                        hero: LibraryFolderStore.IndexedVideo?,
+                                        canPlay: (LibraryFolderStore.IndexedVideo) -> Bool = { $0.isOnline }) -> [LibraryContinueWatchingEntry] {
+        continueWatchingPresentation(in: videos, hero: hero, canPlay: canPlay).shelf
+    }
+
+    static func continueWatchingPresentation(in videos: [LibraryFolderStore.IndexedVideo],
+                                             hero: LibraryFolderStore.IndexedVideo?,
+                                             canPlay: (LibraryFolderStore.IndexedVideo) -> Bool = { $0.isOnline })
+        -> (shelf: [LibraryContinueWatchingEntry], featured: LibraryContinueWatchingEntry?) {
+        let entries = LibraryContinueWatchingEntry.entries(from: videos, canPlay: canPlay)
+        guard let hero, canPlay(hero) else { return (entries, nil) }
+        let identity: LibraryPosterEntry.ID
+        if hero.kind == "episode", let showID = hero.showID {
+            identity = .show(showID)
+        } else {
+            identity = .video(hero.id)
+        }
+        // The featured title has one Home representation, whether its current
+        // action is Play or Resume. Move the queue entry's actions to the hero.
+        guard let featured = entries.first(where: { $0.id == identity }) else { return (entries, nil) }
+        return (entries.filter { $0.id != identity }, featured)
     }
 
     static func featuredVideo(in videos: [LibraryFolderStore.IndexedVideo],
                               canPlay: @escaping (LibraryFolderStore.IndexedVideo) -> Bool = { $0.isOnline }) -> LibraryFolderStore.IndexedVideo? {
-        let lastPlayed = videos.lazy.filter { canPlay($0) && $0.lastPlayedAt != nil }.max { lhs, rhs in
+        // The hero represents the first eligible Continue Watching entry, not
+        // independently the latest playback history (which includes dismissals).
+        if let first = LibraryContinueWatchingEntry.entries(from: videos, canPlay: canPlay).first {
+            return first.video
+        }
+
+        // Without an active queue, fall back to legitimate playable content.
+        // A dismissed series activity suppresses that show's Home feature, but
+        // does not change the direct series detail page's progression.
+        let progressByShow = Dictionary(grouping: videos.filter { $0.kind == "episode" && $0.showID != nil }, by: \.showID)
+            .mapValues(LibrarySeriesProgress.init)
+        func eligible(_ video: LibraryFolderStore.IndexedVideo) -> Bool {
+            guard canPlay(video), !video.isContinueWatchingDismissed, !LibraryVideoCard.isInProgress(video) else { return false }
+            if video.kind == "episode", let showID = video.showID {
+                return progressByShow[showID]?.latest?.isContinueWatchingDismissed != true
+            }
+            return true
+        }
+        let lastPlayed = videos.lazy.filter { eligible($0) && $0.lastPlayedAt != nil }.max { lhs, rhs in
             let left = lhs.lastPlayedAt ?? .distantPast, right = rhs.lastPlayedAt ?? .distantPast
             return left == right ? lhs.id < rhs.id : left < right
         }
-        guard let selected = lastPlayed ?? videos.first(where: canPlay) else { return nil }
-        if selected.kind == "episode", let showID = selected.showID {
-            return LibrarySeriesProgress(LibraryPosterEntry.episodes(videos, showID: showID)).featured(canPlay: canPlay) ?? selected
+        guard let selected = lastPlayed ?? videos.first(where: eligible) else { return nil }
+        if selected.kind == "episode", let showID = selected.showID,
+           let featured = progressByShow[showID]?.featured(canPlay: eligible) {
+            return featured
         }
         return selected
     }
 
     var body: some View {
+        let presentation = Self.continueWatchingPresentation(in: videos, hero: hero, canPlay: canPlay)
+        let watching = presentation.shelf
         LibraryHeroPage(heroHeight: $heroHeight, scrollOffset: $scrollOffset, posterStyle: hero.map(LibraryPosterStyle.init(video:))) {
             LibraryHeroCopy(title: hero?.showTitle ?? hero?.title ?? "Your Library", subtitle: hero.flatMap(LibraryHeroPlaybackControls.episodeSubtitle(for:)),
                             posterStyle: hero.map(LibraryPosterStyle.init(video:))) {
                 if let hero {
                     LibraryHeroPlaybackControls(video: hero, play: play, info: { openInfo(hero) }, canPlay: canPlay(hero), loadTracks: loadTracks,
-                                                watchedTarget: LibraryHeroWatchedTarget(video: hero, allVideos: videos),
+                                                continueWatchingEntry: presentation.featured, updateContinueWatching: updateContinueWatching,
+                                                watchedTarget: LibraryHeroWatchedTarget(video: hero),
                                                 markWatched: markPortraitWatched, fileInfo: fileInfo(hero))
                 } else {
                     Text(Self.emptyMessage(hasFolders: hasFolders, isScanning: isScanning, allFoldersOffline: allFoldersOffline))
@@ -284,10 +342,7 @@ struct LibraryHomeView: View {
                     LibraryVideoCard.continueWatching(video: entry.video, title: entry.title, episodeLabel: entry.episodeLabel, hasMenu: true, canPlay: canPlay(entry.video)) { play(entry.video) }
                         .overlay(alignment: .bottomTrailing) {
                             LibraryContinueWatchingMenu(title: entry.title ?? entry.video.title, select: { action in
-                                switch action {
-                                case .remove: updateContinueWatching(entry.activity, action)
-                                case .markWatched: updateContinueWatching(entry.video, action)
-                                }
+                                updateContinueWatching(entry.target(for: action), action)
                             })
                             .padding(.trailing, 12)
                             .padding(.bottom, 8)
@@ -520,22 +575,18 @@ enum LibraryDisplayMetadata {
     }
 }
 
-/// Resolve the displayed title's watched scope independently of the selected
-/// playback episode. A series hero represents the entire grouped show.
+/// The hero acts on the displayed film or current episode. Whole-show
+/// watched changes remain a separate, confirmed action on series posters.
 struct LibraryHeroWatchedTarget: Equatable {
     let title: String
     let ids: [Int64]
     let isWatched: Bool
-    let isSeries: Bool
 
-    init?(video: LibraryFolderStore.IndexedVideo, allVideos: [LibraryFolderStore.IndexedVideo]) {
-        guard let entry = LibraryPosterEntry.grouped([video], allVideos: allVideos).first,
-              !entry.watchedTargetIDs.isEmpty else { return nil }
-        title = entry.showTitle ?? video.title
-        ids = entry.watchedTargetIDs
-        isWatched = entry.portraitStatus == .watched
-        if case .show = entry.id { isSeries = true }
-        else { isSeries = false }
+    init(video: LibraryFolderStore.IndexedVideo) {
+        title = [video.showTitle ?? video.title,
+                 video.kind == "episode" ? LibrarySeriesPage.episodeNumberLabel(video) : nil].compactMap { $0 }.joined(separator: " · ")
+        ids = [video.id]
+        isWatched = video.isWatched
     }
 
     var actionTitle: String { LibraryPortraitStatus.actionTitle(isWatched: isWatched) }
@@ -545,21 +596,11 @@ struct LibraryHeroWatchedTarget: Equatable {
 struct LibraryHeroWatchedMenu: View {
     let target: LibraryHeroWatchedTarget
     let markWatched: ([Int64], Bool) -> Void
-    @State private var pendingConfirmation: LibraryHeroWatchedTarget?
 
     var body: some View {
         LibraryContinueWatchingMenu(title: target.title, select: { _ in
-            if target.isSeries { pendingConfirmation = target }
-            else { markWatched(target.ids, target.nextWatched) }
+            markWatched(target.ids, target.nextWatched)
         }, portraitActionTitle: target.actionTitle, heroStyle: true)
-        .alert(pendingConfirmation?.nextWatched == true ? "Mark all episodes as watched?" : "Mark all episodes as unwatched?",
-               isPresented: Binding(get: { pendingConfirmation != nil }, set: { if !$0 { pendingConfirmation = nil } }),
-               presenting: pendingConfirmation) { requested in
-            Button("Cancel", role: .cancel) {}
-            Button(requested.actionTitle) { markWatched(requested.ids, requested.nextWatched) }
-        } message: { requested in
-            Text("Mark all \(requested.ids.count) library episodes of \(requested.title) as \(requested.nextWatched ? "watched" : "unwatched")? Resume positions will be cleared, but playback history is kept.")
-        }
     }
 }
 
@@ -570,6 +611,8 @@ struct LibraryHeroPlaybackControls: View {
     var info: (() -> Void)? = nil
     var canPlay = true
     var loadTracks: ((LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?)? = nil
+    var continueWatchingEntry: LibraryContinueWatchingEntry? = nil
+    var updateContinueWatching: ((LibraryFolderStore.IndexedVideo, LibraryFolderStore.ContinueWatchingAction) -> Void)? = nil
     var watchedTarget: LibraryHeroWatchedTarget? = nil
     var markWatched: (([Int64], Bool) -> Void)? = nil
     var fileInfo: [String] = []
@@ -639,7 +682,11 @@ struct LibraryHeroPlaybackControls: View {
                 if let info {
                     LibraryHeroInfoButton(action: info)
                 }
-                if let watchedTarget, let markWatched {
+                if let entry = continueWatchingEntry, let updateContinueWatching {
+                    LibraryContinueWatchingMenu(title: entry.title ?? entry.video.title,
+                                                select: { action in updateContinueWatching(entry.target(for: action), action) },
+                                                heroStyle: true)
+                } else if let watchedTarget, let markWatched {
                     LibraryHeroWatchedMenu(target: watchedTarget, markWatched: markWatched)
                 }
             }
@@ -947,7 +994,7 @@ struct LibrarySeriesPage: View {
                             posterStyle: episodes.first.map(LibraryPosterStyle.init(video:))) {
                 if let episode = featured {
                     LibraryHeroPlaybackControls(video: episode, play: play, canPlay: canPlay(episode), loadTracks: loadTracks,
-                                                watchedTarget: LibraryHeroWatchedTarget(video: episode, allVideos: episodes),
+                                                watchedTarget: LibraryHeroWatchedTarget(video: episode),
                                                 markWatched: markWatched, fileInfo: fileInfo(episode), unavailableReason: availabilityReason(episode))
                 } else {
                     Text("No episodes available")
@@ -971,6 +1018,58 @@ struct LibrarySeriesPage: View {
     }
 }
 
+/// Hover-only details fit between the unchanged centered episode label and
+/// the playback controls. Use only the two requested preview rows.
+struct LibraryEpisodeHoverDetails: View {
+    let rows: [String]
+    let cardSize: CGSize
+    let centerTitleHeight: CGFloat
+
+    static let rowHeight: CGFloat = 14
+    static let rowGap: CGFloat = 2
+    // The control strip starts at 40pt, but the play pill lies 12pt above
+    // the bottom; position text in the strip's clear upper area.
+    static let bottomInset: CGFloat = 34
+
+    static func visibleRows(_ rows: [String], cardSize: CGSize, centerTitleHeight: CGFloat) -> [String] {
+        guard centerTitleHeight > 0, cardSize.width > 26 else { return [] }
+        // The existing title has 22pt bottom padding; its center is 11pt
+        // above card center. Reserve 6pt above the details to prevent overlap.
+        let titleBottom = (cardSize.height - 22) / 2 + centerTitleHeight / 2
+        let available = max(0, cardSize.height - bottomInset - titleBottom - 6)
+        let count = Int(floor((available + rowGap) / (rowHeight + rowGap)))
+        return Array(rows.prefix(min(2, count)))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Self.rowGap) {
+            ForEach(Array(Self.visibleRows(rows, cardSize: cardSize, centerTitleHeight: centerTitleHeight).enumerated()), id: \.offset) { _, row in
+                rowText(row)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .environment(\.colorScheme, .dark)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: Self.rowHeight, alignment: .leading)
+                    .help(row)
+                    .accessibilityLabel(row)
+            }
+        }
+        .padding(.horizontal, 13)
+        .padding(.bottom, Self.bottomInset)
+    }
+
+    private func rowText(_ row: String) -> Text {
+        let prefix = "Audio: "
+        if row.hasPrefix(prefix) {
+            return Text(prefix).fontWeight(.semibold).foregroundColor(.primary)
+            + Text(String(row.dropFirst(prefix.count))).foregroundColor(.secondary)
+        }
+        return Text(row)
+    }
+}
+
 /// Episodes use the same landscape card geometry as Continue Watching, but
 /// their menu changes only the individual episode's watched state.
 struct LibraryEpisodeCard: View {
@@ -979,7 +1078,9 @@ struct LibraryEpisodeCard: View {
     let markWatched: ([Int64], Bool) -> Void
     var loadTracks: ((LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?)? = nil
     let play: () -> Void
-    @State private var loadedDuration: (key: String, seconds: Double)?
+    @State private var loadedTracks: (key: String, details: LibraryTrackDetails)?
+    @State private var loadingKey: String?
+    @State private var hovered = false
 
     private var versionKey: String {
         "\(episode.id):\(episode.folderID):\(episode.relativePath):\(episode.fileSize ?? -1):\(episode.fileModifiedAt ?? -1):\(episode.fileFingerprint?.base64EncodedString() ?? "-"):\(episode.isOnline):\(canPlay)"
@@ -990,8 +1091,32 @@ struct LibraryEpisodeCard: View {
         return LibraryDisplayMetadata.runtime(seconds: episode.mediaDuration ?? episode.playbackDuration ?? probed)
     }
 
+    private var tracks: LibraryTrackDetails? {
+        if let loadedTracks, loadedTracks.key == versionKey { return loadedTracks.details }
+        return episode.trackMetadata
+    }
+
     private var totalRuntime: String? {
-        Self.totalRuntime(for: episode, probed: loadedDuration?.key == versionKey ? loadedDuration?.seconds : nil)
+        Self.totalRuntime(for: episode, probed: tracks?.duration)
+    }
+
+    static func hoverRows(for episode: LibraryFolderStore.IndexedVideo, tracks: LibraryTrackDetails?, hovered: Bool) -> [String] {
+        guard hovered else { return [] }
+        let audio = tracks?.audio ?? []
+        return [LibraryHeroPlaybackControls.episodeSubtitle(for: episode),
+                audio.isEmpty ? nil : "Audio: " + audio.joined(separator: ", ")].compactMap { $0 }
+    }
+
+    @MainActor
+    private func loadMetadata() async {
+        guard canPlay, episode.isOnline, let loadTracks else { return }
+        let key = versionKey
+        guard loadingKey != key else { return }
+        loadingKey = key
+        defer { if loadingKey == key { loadingKey = nil } }
+        if let details = await loadTracks(episode), !Task.isCancelled {
+            loadedTracks = (key, details)
+        }
     }
 
     var actionTitle: String { LibraryPortraitStatus.actionTitle(isWatched: episode.isWatched) }
@@ -1001,20 +1126,23 @@ struct LibraryEpisodeCard: View {
     var body: some View {
         LibraryVideoCard.continueWatching(video: episode, title: LibrarySeriesPage.episodeCardLabel(episode),
                                           hasMenu: true, showType: false, canPlay: canPlay,
-                                          totalRuntime: totalRuntime, action: play)
+                                          totalRuntime: totalRuntime,
+                                          episodeHoverRows: Self.hoverRows(for: episode, tracks: tracks, hovered: hovered), action: play)
             .overlay(alignment: .bottomTrailing) {
                 LibraryContinueWatchingMenu(title: LibrarySeriesPage.episodeCardLabel(episode),
                                             select: { _ in toggleWatched() }, portraitActionTitle: actionTitle)
                     .padding(.trailing, 12)
                     .padding(.bottom, 8)
             }
+            .onHover { hovered = $0 }
             .task(id: versionKey) {
-                guard canPlay, episode.isOnline, !episode.isWatched, episode.lastPlayedAt == nil,
-                      (episode.resumePosition ?? 0) == 0, totalRuntime == nil, let loadTracks else { return }
-                let key = versionKey
-                if let duration = await loadTracks(episode)?.duration, !Task.isCancelled {
-                    loadedDuration = (key, duration)
-                }
+                guard !episode.isWatched, episode.lastPlayedAt == nil,
+                      (episode.resumePosition ?? 0) == 0, totalRuntime == nil else { return }
+                await loadMetadata()
+            }
+            .task(id: hovered ? versionKey : nil) {
+                guard hovered, tracks == nil else { return }
+                await loadMetadata()
             }
     }
 }
@@ -1036,7 +1164,7 @@ struct LibraryMoviePage: View {
             LibraryHeroCopy(title: video?.title ?? "Video unavailable", posterStyle: video.map(LibraryPosterStyle.init(video:))) {
                 if let video {
                     LibraryHeroPlaybackControls(video: video, play: play, canPlay: canPlay(video), loadTracks: loadTracks,
-                                                watchedTarget: LibraryHeroWatchedTarget(video: video, allVideos: [video]),
+                                                watchedTarget: LibraryHeroWatchedTarget(video: video),
                                                 markWatched: markWatched, fileInfo: fileInfo(video), unavailableReason: availabilityReason(video))
                 }
             }
@@ -1185,7 +1313,10 @@ struct LibraryVideoCard: View {
     var showType = true
     var canPlay = true
     var totalRuntime: String? = nil
+    // nil for all non-episode cards; empty means episode card not hovered.
+    var episodeHoverRows: [String]? = nil
     let action: () -> Void
+    @State private var centerTitleHeight: CGFloat = 0
 
     private var size: CGSize { wide ? LibraryHomeLayout.continueCard : LibraryHomeLayout.posterCard }
 
@@ -1193,9 +1324,11 @@ struct LibraryVideoCard: View {
 
     static func continueWatching(video: LibraryFolderStore.IndexedVideo, title: String? = nil,
                                  episodeLabel: String? = nil, hasMenu: Bool = false,
-                                 showType: Bool = true, canPlay: Bool = true, totalRuntime: String? = nil, action: @escaping () -> Void) -> Self {
+                                 showType: Bool = true, canPlay: Bool = true, totalRuntime: String? = nil,
+                                 episodeHoverRows: [String]? = nil, action: @escaping () -> Void) -> Self {
         Self(video: video, wide: true, showProgress: true, titleOverride: title,
-             episodeLabel: episodeLabel, hasMenu: hasMenu, showType: showType, canPlay: canPlay, totalRuntime: totalRuntime, action: action)
+             episodeLabel: episodeLabel, hasMenu: hasMenu, showType: showType, canPlay: canPlay, totalRuntime: totalRuntime,
+             episodeHoverRows: episodeHoverRows, action: action)
     }
 
     static func typeLabel(for kind: String?) -> String {
@@ -1216,15 +1349,23 @@ struct LibraryVideoCard: View {
         LibraryPosterStyle(video: video)
     }
 
+    private var titleText: some View {
+        Text(title).font(posterStyle.titleFont(size: wide ? 19 : 18))
+            .foregroundStyle(.white)
+            .lineLimit(wide ? 3 : 5)
+            .minimumScaleFactor(0.75)
+    }
+
     var body: some View {
         Button(action: action) {
             ZStack(alignment: .bottomLeading) {
                 posterStyle.background
                 VStack(spacing: 6) {
-                    Text(title).font(posterStyle.titleFont(size: wide ? 19 : 18))
-                        .foregroundStyle(.white)
-                        .lineLimit(wide ? 3 : 5)
-                        .minimumScaleFactor(0.75)
+                    if episodeHoverRows != nil {
+                        titleText.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { centerTitleHeight = $0 }
+                    } else {
+                        titleText
+                    }
                     if !wide {
                         let metadata = seriesMetadata ?? LibraryDisplayMetadata.yearAndGenres(video, includeGenres: false)
                         if !metadata.isEmpty {
@@ -1243,6 +1384,9 @@ struct LibraryVideoCard: View {
                         .environment(\.colorScheme, .dark)
                         .mask(LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom))
                         .frame(height: 40).allowsHitTesting(false)
+                    if let episodeHoverRows, !episodeHoverRows.isEmpty {
+                        LibraryEpisodeHoverDetails(rows: episodeHoverRows, cardSize: size, centerTitleHeight: centerTitleHeight)
+                    }
                     progressPill(video).padding(.leading, 13).padding(.trailing, hasMenu ? 44 : 13).padding(.bottom, 12)
                 }
             }
@@ -1280,7 +1424,8 @@ struct LibraryVideoCard: View {
         .buttonStyle(.plain)
         .libraryActionCursor()
         .disabled(!opensDetails && (!canPlay || !video.isOnline))
-        .accessibilityLabel([title, episodeLabel, showType ? typeLabel : nil, wide ? nil : portraitStatus?.rawValue].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityLabel(([title, episodeLabel, showType ? typeLabel : nil, wide ? nil : portraitStatus?.rawValue].compactMap { $0 } +
+                             LibraryEpisodeHoverDetails.visibleRows(episodeHoverRows ?? [], cardSize: size, centerTitleHeight: centerTitleHeight)).joined(separator: ", "))
         .accessibilityHint(opensDetails ? (showTitle != nil ? "Opens episodes" : "Opens details") : "Plays video")
     }
 

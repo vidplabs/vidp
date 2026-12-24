@@ -54,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var pipDismissal = PiPNativeDismissal()
     private var pipVideo: NSViewController?
     private var savedWindowSize: NSSize?
+    private var deferredLibraryReturn: UUID?
     private var hasShownWindow = false
     private var currentVideoAspectRatio: CGFloat?
     private let applicationPath = URL(fileURLWithPath: "/Applications/vidp.app")
@@ -462,7 +463,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     @objc private func libraryVolumeChanged(_ notification: Notification) {
-        libraryScanner.scan()
+        libraryScanner.volumeChanged()
     }
 
     @objc private func rescanLibrary() {
@@ -1052,7 +1053,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         savePosition()
         recordQueueDeparture()
         resetPlaybackLoad()
-        if isAutomaticPiP { exitPiP() }
+        // Explicitly closing playback must also restore the window hidden by manual PiP.
+        // exitPiP retains the existing automatic/manual Space restoration behavior.
+        if isPiPActive { exitPiP() }
         saveVolume()
         positionTimer?.invalidate()
         playerView.stop()
@@ -1062,7 +1065,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         currentFilePath = nil
         explicitPlaylist = nil
         reopenQueueAfterLoad = false
-        homepageView.setPlaybackActive(false)
+        let needsFullscreenExit = window.styleMask.contains(.fullScreen) && savedWindowSize != nil
+        homepageView.setPlaybackActive(false, deferLibraryToolbar: needsFullscreenExit)
         libraryScanner.reloadAfterPlayback(using: playbackLibrary)
         // Fullscreen can't resize in place. Exit it only when the homepage was
         // windowed; windowDidExitFullScreen restores its size.
@@ -1071,7 +1075,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                 // Hide the transition: AppKit restores the pre-fullscreen frame
                 // before windowDidExitFullScreen resizes, flashing the wrong size.
                 window.alphaValue = 0
+                let transition = UUID()
+                deferredLibraryReturn = transition
                 window.toggleFullScreen(nil)
+                // Native fullscreen can fail silently. A bounded fallback
+                // restores the Library toolbar and the window's visibility.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                    guard let self, self.deferredLibraryReturn == transition else { return }
+                    if !self.window.styleMask.contains(.fullScreen), self.currentFilePath == nil {
+                        self.restoreDeferredLibrarySize()
+                    }
+                    self.finishDeferredLibraryReturn()
+                }
             }
             return
         }
@@ -1103,35 +1118,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     func windowDidExitFullScreen(_ notification: Notification) {
         hudOverlay.updateFullscreenControl(isFullscreen: false, showFeedback: true)
         hudOverlay.needsLayout = true
-        // Un-hide regardless of why we exited (alpha is 1 in normal paths).
-        window.alphaValue = 1
-        // Back was hit while fullscreen: restore the deferred homepage size.
-        guard currentFilePath == nil, let size = savedWindowSize else { return }
+        // Restore the windowed frame before mounting the native Library
+        // toolbar. Attaching it in fullscreen briefly shows the title-bar
+        // window independently of the hidden player window.
+        if currentFilePath == nil { restoreDeferredLibrarySize() }
+        finishDeferredLibraryReturn()
+    }
+
+    private func restoreDeferredLibrarySize() {
+        guard let size = savedWindowSize else { return }
         window.setContentSize(size)
         window.center()
         savedWindowSize = nil
+    }
+
+    private func finishDeferredLibraryReturn() {
+        deferredLibraryReturn = nil
+        let needsLayout = homepageView.hasDeferredLibraryToolbar
+        homepageView.finishDeferredLibraryToolbar()
+        if needsLayout { homepageView.layoutSubtreeIfNeeded() }
+        window.alphaValue = 1
     }
 
     // Takes NSWindow, not Notification, or AppKit never calls it — and a mismatch
     // only warns. Kept in the class body so that warning stays the signal.
     func windowDidFailToExitFullScreen(_ window: NSWindow) {
         if window.styleMask.contains(.fullScreen) { resumeTrackingFullscreenSpace() }
-        window.alphaValue = 1
+        finishDeferredLibraryReturn()
     }
 
-    /// Safety net: AppKit can fail a fullscreen exit silently, leaving
-    /// closeCurrentVideo's `alphaValue = 0` with no visible window.
-    ///
-    /// ponytail: only catches failures involving a focus change; if the window was
-    /// already key, recovery needs a Cmd+Tab away and back. A timeout would cover
-    /// the rest but can unmask mid-animation — if that trade is worth revisiting,
-    /// gate it on an NSWindowDidResize signal instead.
     func windowDidResignKey(_ notification: Notification) {
         hudOverlay?.dismissSettingsPopover(restoreFocus: false)
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
-        guard window.alphaValue < 1 else { return }
+        // A key callback can precede completion of the native fullscreen
+        // animation. Keep the toolbar and window hidden until it completes.
+        guard window.alphaValue < 1, deferredLibraryReturn == nil else { return }
         window.alphaValue = 1
     }
 

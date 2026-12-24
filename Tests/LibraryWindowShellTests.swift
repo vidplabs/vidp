@@ -9,6 +9,52 @@ import XCTest
 
 final class LibraryWindowShellTests: XCTestCase {
     @MainActor
+    func testFolderRemovalPublishesRefreshWithoutRescan() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("Videos")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data(repeating: 9, count: 1_100_000).write(to: folder.appendingPathComponent("Example Movie (2024).mkv"))
+        let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite"))
+        try await store.add(folder)
+        _ = try await store.scan()
+        let scanner = LibraryScanActions(store: store)
+        let initial = try await store.indexedVideos()
+        XCTAssertEqual(initial.count, 1)
+        let available = try await store.folders()
+        let folderID = try XCTUnwrap(available.first?.id)
+        try await scanner.removeFolder(folderID)
+        XCTAssertEqual(scanner.revision, 1)
+        XCTAssertFalse(scanner.isScanning)
+        let removed = try await store.indexedVideos()
+        XCTAssertTrue(removed.isEmpty)
+    }
+
+    @MainActor
+    func testHomeFiltersStaleOnlineRowsUsingCurrentFolderAvailability() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("Videos")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data(repeating: 7, count: 1_100_001).write(to: folder.appendingPathComponent("Example Movie (2024).mkv"))
+        let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite"))
+        try await store.add(folder)
+        _ = try await store.scan()
+        let rows = try await store.indexedVideos()
+        XCTAssertTrue(try XCTUnwrap(rows.first).isOnline)
+        XCTAssertNotNil(LibraryHomeView.featuredVideo(in: rows))
+        XCTAssertNil(LibraryHomeView.featuredVideo(in: rows, canPlay: { _ in false }))
+        let scanner = LibraryScanActions(store: store)
+        scanner.volumeChanged()
+        XCTAssertGreaterThanOrEqual(scanner.revision, 1, "Availability refresh is published before asynchronous rescan finishes")
+        for _ in 0..<100 {
+            if !scanner.isScanning { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(scanner.isScanning)
+    }
+
+    @MainActor
     func testLibraryKeepsSameViewAndPlayerWhenPlaybackStartsAndEnds() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -100,6 +146,56 @@ final class LibraryWindowShellTests: XCTestCase {
             XCTAssertEqual(split.bounds.width, width, accuracy: 1, resizeGeometry)
             XCTAssertEqual(split.bounds.width - viewport, 220, accuracy: 1, resizeGeometry)
         }
+    }
+
+    @MainActor
+    func testFullscreenReturnDefersNativeLibraryToolbarUntilWindowRestored() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scanner = LibraryScanActions(store: LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite")))
+        let player = NSView()
+        let shell = LibraryWindowShellView(playerContainer: player, scanner: scanner, startLocation: .library) { _ in }
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: LibraryHomeLayout.windowSize),
+                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = shell
+        defer { window.close() }
+        XCTAssertNotNil(window.toolbar)
+        shell.setPlaybackActive(true)
+        XCTAssertNil(window.toolbar)
+        let playbackMinimum = window.minSize
+
+        // In fullscreen, changing mode must not mount a toolbar whose native
+        // titlebar would be an independent visible window during Space exit.
+        shell.setPlaybackActive(false, deferLibraryToolbar: true)
+        XCTAssertTrue(shell.hasDeferredLibraryToolbar)
+        XCTAssertFalse(shell.isPlaybackActive)
+        XCTAssertNil(window.toolbar)
+        XCTAssertEqual(window.minSize, playbackMinimum)
+        shell.showLibrary()
+        XCTAssertNil(window.toolbar, "Explicit Home must not mount the deferred toolbar early")
+
+        window.setContentSize(LibraryHomeLayout.windowSize)
+        shell.finishDeferredLibraryToolbar()
+        XCTAssertFalse(shell.hasDeferredLibraryToolbar)
+        XCTAssertNotNil(window.toolbar)
+        XCTAssertEqual(window.minSize.width, LibraryHomeLayout.minimumWindowSize.width)
+        let toolbar = window.toolbar
+        shell.finishDeferredLibraryToolbar()
+        XCTAssertTrue(toolbar === window.toolbar)
+
+        // A new playback request cancels an unfinished Library return.
+        shell.setPlaybackActive(true)
+        shell.setPlaybackActive(false, deferLibraryToolbar: true)
+        shell.setPlaybackActive(true)
+        shell.finishDeferredLibraryToolbar()
+        XCTAssertTrue(shell.isPlaybackActive)
+        XCTAssertFalse(shell.hasDeferredLibraryToolbar)
+        XCTAssertNil(window.toolbar)
+        shell.setPlaybackActive(false)
+        XCTAssertNotNil(window.toolbar, "Ordinary windowed return stays immediate")
     }
 
     func testClassicSidebarKeepsNativePreferredWidthDuringResize() {
@@ -432,6 +528,42 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertEqual(episodeCard.actionTitle, "Mark as Watched")
         XCTAssertNil(LibraryEpisodeCard.totalRuntime(for: pilot, probed: 3750.94), "Partial playback retains existing remaining-time presentation")
         XCTAssertEqual(LibraryHeroPlaybackControls.episodeSubtitle(for: pilot), "Pilot")
+        let hoverTracks = LibraryTrackDetails(audio: ["English", "Hindi"], subtitles: ["English", "French", "German"])
+        let hoverRows = LibraryEpisodeCard.hoverRows(for: pilot, tracks: hoverTracks, hovered: true)
+        XCTAssertEqual(hoverRows, ["Pilot", "Audio: English, Hindi"])
+        XCTAssertEqual(LibraryEpisodeCard.hoverRows(for: pilot, tracks: LibraryTrackDetails(audio: [], subtitles: ["English"]), hovered: true), ["Pilot"])
+        XCTAssertTrue(LibraryEpisodeCard.hoverRows(for: pilot, tracks: hoverTracks, hovered: false).isEmpty)
+        XCTAssertEqual(LibraryEpisodeCard.hoverRows(for: pilot, tracks: nil, hovered: true), ["Pilot"])
+        XCTAssertEqual(LibraryEpisodeCard.hoverRows(for: untitled, tracks: hoverTracks, hovered: true), Array(hoverRows.dropFirst()))
+        XCTAssertTrue(LibraryEpisodeCard.hoverRows(for: untitled, tracks: nil, hovered: true).isEmpty)
+        let card = LibraryHomeLayout.continueCard
+        XCTAssertEqual(LibraryEpisodeHoverDetails.visibleRows(hoverRows, cardSize: card, centerTitleHeight: 24), hoverRows)
+        XCTAssertEqual(LibraryEpisodeHoverDetails.visibleRows(hoverRows, cardSize: card, centerTitleHeight: 40), Array(hoverRows.prefix(2)))
+        XCTAssertEqual(LibraryEpisodeHoverDetails.visibleRows(hoverRows, cardSize: card, centerTitleHeight: 86), Array(hoverRows.prefix(1)))
+        XCTAssertTrue(LibraryEpisodeHoverDetails.visibleRows(hoverRows, cardSize: card, centerTitleHeight: 0).isEmpty)
+        // Render only synthetic metadata with the same bounded layout, at the
+        // actual card size and a narrower width to exercise native truncation.
+        let longTracks = LibraryTrackDetails(audio: ["English", "Hindi", "Spanish", "Portuguese", "Mandarin Chinese", "Japanese"], subtitles: ["English"])
+        let longRows = LibraryEpisodeCard.hoverRows(for: pilot, tracks: longTracks, hovered: true)
+        for width in [card.width, 200] {
+            let size = CGSize(width: width, height: card.height)
+            let rendered = try XCTUnwrap(ImageRenderer(content:
+                LibraryEpisodeHoverDetails(rows: longRows, cardSize: size, centerTitleHeight: 24)
+                    .frame(width: size.width, height: size.height, alignment: .bottomLeading).background(.black)).cgImage)
+            let blank = try XCTUnwrap(ImageRenderer(content: Color.black.frame(width: size.width, height: size.height)).cgImage)
+            XCTAssertEqual(rendered.width, Int(width))
+            XCTAssertEqual(rendered.height, Int(card.height))
+            func png(_ image: CGImage, region: CGRect) throws -> Data {
+                try XCTUnwrap(NSBitmapImageRep(cgImage: try XCTUnwrap(image.cropping(to: region))).representation(using: .png, properties: [:]))
+            }
+            // The two rows live just above the controls (which retain their
+            // 12pt bottom inset), leaving both the center and bottom 30pt clear.
+            for region in [CGRect(x: 0, y: 0, width: width, height: 130), CGRect(x: 0, y: card.height - 30, width: width, height: 30)] {
+                XCTAssertEqual(try png(rendered, region: region), try png(blank, region: region))
+            }
+            XCTAssertNotEqual(try png(rendered, region: CGRect(x: 0, y: 130, width: width, height: card.height - 160)),
+                              try png(blank, region: CGRect(x: 0, y: 130, width: width, height: card.height - 160)))
+        }
         XCTAssertEqual(LibraryHeroPlaybackControls.metadataRows(for: pilot).first, ["Season 2 · Episode 3"])
         XCTAssertEqual(LibraryHeroPlaybackControls.metadataRows(for: pilot).last, ["30m", "20 min left"])
         episodeCard.toggleWatched()
@@ -444,18 +576,23 @@ final class LibraryWindowShellTests: XCTestCase {
         try await store.updateContinueWatching(pilot.id, action: .remove)
         let dismissed = try await store.indexedVideos()
         XCTAssertNil(LibraryPosterEntry.grouped(dismissed).first { $0.showTitle != nil }?.portraitStatus)
-        try await store.updateContinueWatching(pilot.id, action: .markWatched)
+        let priorEpisode = try XCTUnwrap(LibrarySeriesPage.featuredEpisode(in: LibraryPosterEntry.episodes(dismissed, showID: showID), canPlay: { $0.isOnline }))
+        XCTAssertEqual(priorEpisode.id, pilot.id, "Shelf dismissal does not change series detail progression")
+        let currentHeroTarget = LibraryHeroWatchedTarget(video: priorEpisode)
+        XCTAssertEqual(currentHeroTarget.ids, [pilot.id])
+        XCTAssertTrue(currentHeroTarget.nextWatched)
+        try await store.setWatched(currentHeroTarget.ids, watched: currentHeroTarget.nextWatched)
         let mixed = try await store.indexedVideos()
+        XCTAssertTrue(try XCTUnwrap(mixed.first { $0.id == pilot.id }).isWatched)
+        XCTAssertTrue(mixed.filter { $0.showID == showID && $0.id != pilot.id }.allSatisfy { !$0.isWatched })
+        XCTAssertEqual(LibrarySeriesPage.featuredEpisode(in: LibraryPosterEntry.episodes(mixed, showID: showID), canPlay: { $0.isOnline })?.id, untitled.id)
         XCTAssertNil(LibraryPosterEntry.grouped(mixed).first { $0.showTitle != nil }?.portraitStatus)
         let scopedShow = try XCTUnwrap(LibraryPosterEntry.grouped([show.video], allVideos: mixed).first)
         XCTAssertEqual(Set(scopedShow.watchedTargetIDs), Set(episodes.map(\.id)))
-        let seriesHeroTarget = try XCTUnwrap(LibraryHeroWatchedTarget(video: pilot, allVideos: mixed))
-        XCTAssertTrue(seriesHeroTarget.isSeries)
-        XCTAssertEqual(Set(seriesHeroTarget.ids), Set(episodes.map(\.id)))
-        XCTAssertEqual(seriesHeroTarget.title, show.showTitle)
-        XCTAssertEqual(seriesHeroTarget.actionTitle, "Mark as Watched", "Partially watched show uses whole-show status")
-        let movieHeroTarget = try XCTUnwrap(LibraryHeroWatchedTarget(video: moviePoster.video, allVideos: mixed))
-        XCTAssertFalse(movieHeroTarget.isSeries)
+        let seriesHeroTarget = LibraryHeroWatchedTarget(video: try XCTUnwrap(mixed.first { $0.id == untitled.id }))
+        XCTAssertEqual(seriesHeroTarget.ids, [untitled.id])
+        XCTAssertEqual(seriesHeroTarget.actionTitle, "Mark as Watched", "The next displayed episode uses its own stored state")
+        let movieHeroTarget = LibraryHeroWatchedTarget(video: moviePoster.video)
         XCTAssertEqual(movieHeroTarget.ids, [moviePoster.video.id])
         XCTAssertEqual(movieHeroTarget.actionTitle, "Mark as Watched")
         XCTAssertNil(LibraryHeroPlaybackControls.episodeSubtitle(for: moviePoster.video))
@@ -478,9 +615,9 @@ final class LibraryWindowShellTests: XCTestCase {
         watchedEpisodeCard.toggleWatched()
         XCTAssertEqual(episodeSelection?.0, [pilot.id])
         XCTAssertEqual(episodeSelection?.1, false)
-        XCTAssertEqual(LibraryHeroWatchedTarget(video: representative, allVideos: watched)?.actionTitle, "Mark as Unwatched")
+        XCTAssertEqual(LibraryHeroWatchedTarget(video: representative).actionTitle, "Mark as Unwatched")
         let watchedMovie = try XCTUnwrap(watched.first { $0.id == moviePoster.video.id })
-        XCTAssertEqual(LibraryHeroWatchedTarget(video: watchedMovie, allVideos: watched)?.actionTitle, "Mark as Unwatched")
+        XCTAssertEqual(LibraryHeroWatchedTarget(video: watchedMovie).actionTitle, "Mark as Unwatched")
         XCTAssertEqual(LibraryPosterEntry.grouped([representative], allVideos: watched).first?.portraitStatus, .watched)
         try await store.setWatched(scopedShow.watchedTargetIDs, watched: false)
         let unwatchedShow = try await store.indexedVideos()
@@ -500,6 +637,150 @@ final class LibraryWindowShellTests: XCTestCase {
         navigation.goBack()
         XCTAssertEqual(navigation.destination, .recentlyAdded)
         XCTAssertNil(navigation.detailID)
+    }
+
+    @MainActor
+    func testImportedEpisodeResumeAppearsInContinueWatching() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let media = root.appendingPathComponent("Videos/Example Show/Season 01")
+        try FileManager.default.createDirectory(at: media, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = media.appendingPathComponent("Example Show S01E01.mkv")
+        let second = media.appendingPathComponent("Example Show S01E02.mkv")
+        try Data(repeating: 1, count: 1_100_001).write(to: first)
+        try Data(repeating: 2, count: 1_100_002).write(to: second)
+        let db = root.appendingPathComponent("Library.sqlite")
+        let store = LibraryFolderStore(databaseURL: db)
+        try await store.add(root.appendingPathComponent("Videos"))
+        _ = try await store.scan()
+        let defaultsName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        defaults.set(450.0, forKey: "pos:" + second.path)
+        let session = LibraryPlaybackSession(defaults: defaults, databaseURL: db)
+        session.prepare()
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        var videos = try await store.indexedVideos()
+        let imported = try XCTUnwrap(videos.first { $0.episodeNumber == 2 })
+        XCTAssertEqual(imported.resumePosition, 450)
+        XCTAssertNil(imported.lastPlayedAt)
+        XCTAssertEqual(LibraryContinueWatchingEntry.entries(from: videos).map(\.video.id), [imported.id])
+        XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.id, imported.id)
+        XCTAssertTrue(LibraryContinueWatchingEntry.entries(from: videos, canPlay: { _ in false }).isEmpty)
+        try await store.updateContinueWatching(imported.id, action: .remove)
+        videos = try await store.indexedVideos()
+        XCTAssertTrue(LibraryContinueWatchingEntry.entries(from: videos).isEmpty)
+        XCTAssertEqual(videos.first { $0.id == imported.id }?.resumePosition, 450)
+        // A real, later play of episode 1 must take priority over the undated import.
+        session.savePosition(path: first.path, position: 120, duration: 2400)
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        videos = try await store.indexedVideos()
+        let played = try XCTUnwrap(videos.first { $0.episodeNumber == 1 })
+        XCTAssertEqual(LibraryContinueWatchingEntry.entries(from: videos).map(\.video.id), [played.id])
+        XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.id, played.id)
+    }
+
+    @MainActor
+    func testImportedUndatedEpisodeMarkWatchedAdvancesContinueWatchingAndHero() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let media = root.appendingPathComponent("Videos/Example Show/Season 01")
+        try FileManager.default.createDirectory(at: media, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = media.appendingPathComponent("Example Show S01E01.mkv")
+        let second = media.appendingPathComponent("Example Show S01E02.mkv")
+        let third = media.appendingPathComponent("Example Show S01E03.mkv")
+        for (i, file) in [first, second, third].enumerated() {
+            try Data(repeating: UInt8(i), count: 1_100_000 + i).write(to: file)
+        }
+        let db = root.appendingPathComponent("Library.sqlite")
+        let store = LibraryFolderStore(databaseURL: db)
+        try await store.add(root.appendingPathComponent("Videos"))
+        _ = try await store.scan()
+        let defaultsName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        defaults.set(450.0, forKey: "pos:" + second.path)
+        let session = LibraryPlaybackSession(defaults: defaults, databaseURL: db)
+        session.prepare()
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        var videos = try await store.indexedVideos()
+        let imported = try XCTUnwrap(videos.first { $0.episodeNumber == 2 })
+        XCTAssertEqual(imported.resumePosition, 450)
+        XCTAssertNil(imported.lastPlayedAt)
+        XCTAssertEqual(LibraryContinueWatchingEntry.entries(from: videos).first?.video.episodeNumber, 2)
+        XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.episodeNumber, 2)
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.episodeNumber, 2)
+        try await store.updateContinueWatching(imported.id, action: .markWatched)
+        videos = try await store.indexedVideos()
+        let watched = try XCTUnwrap(videos.first { $0.id == imported.id })
+        XCTAssertTrue(watched.isWatched)
+        XCTAssertEqual(watched.resumePosition, 0)
+        XCTAssertNil(watched.lastPlayedAt)
+        let queued = try XCTUnwrap(LibraryContinueWatchingEntry.entries(from: videos).first)
+        XCTAssertEqual(queued.video.episodeNumber, 3)
+        XCTAssertEqual(queued.activity.id, imported.id)
+        XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.episodeNumber, 3)
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.episodeNumber, 3)
+        // Dismissing the queue excludes the show only from Home, not series details.
+        try await store.updateContinueWatching(queued.activity.id, action: .remove)
+        videos = try await store.indexedVideos()
+        XCTAssertTrue(LibraryContinueWatchingEntry.entries(from: videos).isEmpty)
+        XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.episodeNumber, 3)
+        XCTAssertNil(LibraryHomeView.featuredVideo(in: videos))
+        // A real dated play of an older episode must still outrank undated watched evidence.
+        session.savePosition(path: first.path, position: 120, duration: 2400)
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        videos = try await store.indexedVideos()
+        XCTAssertEqual(LibraryContinueWatchingEntry.entries(from: videos).first?.video.episodeNumber, 1)
+        XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.episodeNumber, 1)
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.episodeNumber, 1)
+        XCTAssertTrue(videos.first { $0.id == imported.id }?.isWatched == true)
+    }
+
+    @MainActor
+    func testQueuedEpisodeMarkedWatchedSkipsDuplicateCopies() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let media = root.appendingPathComponent("Videos/Example Show/Season 01")
+        try FileManager.default.createDirectory(at: media, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = media.appendingPathComponent("Example Show S01E01.mkv")
+        let secondA = media.appendingPathComponent("Example Show S01E02 1080p.mkv")
+        let secondB = media.appendingPathComponent("Example Show S01E02 720p.mkv")
+        let third = media.appendingPathComponent("Example Show S01E03.mkv")
+        for (i, file) in [first, secondA, secondB, third].enumerated() {
+            try Data(repeating: UInt8(i), count: 1_100_000 + i).write(to: file)
+        }
+        let db = root.appendingPathComponent("Library.sqlite")
+        let store = LibraryFolderStore(databaseURL: db)
+        try await store.add(root.appendingPathComponent("Videos"))
+        _ = try await store.scan()
+        let defaultsName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let session = LibraryPlaybackSession(defaults: defaults, databaseURL: db)
+        session.savePosition(path: first.path, position: 2350, duration: 2400)
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        var videos = try await store.indexedVideos()
+        XCTAssertEqual(videos.filter { $0.episodeNumber == 2 }.count, 2)
+        XCTAssertEqual(Set(videos.compactMap(\.showID)).count, 1)
+        let queued = try XCTUnwrap(LibraryContinueWatchingEntry.entries(from: videos).first)
+        XCTAssertEqual(queued.video.episodeNumber, 2)
+        XCTAssertNil(queued.video.lastPlayedAt)
+        XCTAssertEqual(LibraryContinueWatchingEntry.entries(from: videos, canPlay: { $0.episodeNumber != 2 }).first?.video.episodeNumber, 3)
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos, canPlay: { $0.episodeNumber != 2 })?.episodeNumber, 3)
+        try await store.updateContinueWatching(queued.video.id, action: .markWatched)
+        videos = try await store.indexedVideos()
+        XCTAssertEqual(videos.filter { $0.episodeNumber == 2 && $0.isWatched }.count, 1)
+        XCTAssertEqual(LibraryContinueWatchingEntry.entries(from: videos).first?.video.episodeNumber, 3)
+        XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.episodeNumber, 3)
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.episodeNumber, 3)
+        // Explicit playback of the other copy still resumes that actual file.
+        let otherCopy = try XCTUnwrap(videos.first { $0.episodeNumber == 2 && !$0.isWatched })
+        let otherURL = root.appendingPathComponent("Videos").appendingPathComponent(otherCopy.relativePath)
+        session.savePosition(path: otherURL.path, position: 120, duration: 2400)
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        videos = try await store.indexedVideos()
+        XCTAssertEqual(LibraryContinueWatchingEntry.entries(from: videos).first?.video.id, otherCopy.id)
     }
 
     @MainActor
@@ -536,13 +817,31 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.id, episode4.id)
         XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.id, episode4.id)
         XCTAssertTrue(LibraryHomeView.visibleContinueWatching(in: videos, hero: episode4).isEmpty)
-        XCTAssertEqual(LibraryHomeView.visibleContinueWatching(in: videos, hero: videos.first { $0.episodeNumber == 3 }).map(\.video.id), [episode4.id])
+        let featured = try XCTUnwrap(LibraryHomeView.continueWatchingPresentation(in: videos, hero: episode4).featured)
+        XCTAssertEqual(featured.target(for: .remove).id, episode4.id)
+        XCTAssertEqual(featured.target(for: .markWatched).id, episode4.id)
+        XCTAssertNil(LibraryHomeView.continueWatchingPresentation(in: videos, hero: episode4, canPlay: { _ in false }).featured)
+        try await store.updateContinueWatching(featured.target(for: .remove).id, action: .remove)
+        videos = try await store.indexedVideos()
+        let dismissed = try XCTUnwrap(videos.first { $0.id == episode4.id })
+        XCTAssertEqual(dismissed.resumePosition, 600)
+        XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.id, episode4.id)
+        XCTAssertNil(LibraryHomeView.featuredVideo(in: videos))
+        XCTAssertNil(LibraryHomeView.continueWatchingPresentation(in: videos, hero: dismissed).featured)
+        session.savePosition(path: e4.path, position: 601, duration: 2400)
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        videos = try await store.indexedVideos()
+        XCTAssertEqual(LibraryHomeView.continueWatchingPresentation(in: videos, hero: LibraryHomeView.featuredVideo(in: videos)).featured?.video.id, episode4.id)
+        let sameShow = LibraryHomeView.continueWatchingPresentation(in: videos, hero: videos.first { $0.episodeNumber == 3 })
+        XCTAssertTrue(sameShow.shelf.isEmpty)
+        XCTAssertEqual(sameShow.featured?.video.id, episode4.id, "The same series is represented only once, even with a different hero episode")
         XCTAssertEqual(LibraryHomeView.visibleContinueWatching(in: videos, hero: nil).map(\.video.id), [episode4.id])
         XCTAssertEqual(LibraryHeroPlaybackControls.metadataRows(for: episode4).first, ["Season 1 · Episode 4"])
         XCTAssertEqual(LibraryHeroPlaybackControls.metadataRows(for: episode4).last, ["40m", "30 min left"])
         XCTAssertNil(LibraryHeroPlaybackControls.episodeSubtitle(for: episode4))
         XCTAssertEqual(videos.first { $0.episodeNumber == 3 }?.resumePosition, 1200)
-        try await store.updateContinueWatching(episode4.id, action: .markWatched)
+        let currentEpisodeMenu = try XCTUnwrap(LibraryHomeView.continueWatchingPresentation(in: videos, hero: LibraryHomeView.featuredVideo(in: videos)).featured)
+        try await store.updateContinueWatching(currentEpisodeMenu.target(for: .markWatched).id, action: .markWatched)
         videos = try await store.indexedVideos()
         let queued = try XCTUnwrap(LibraryContinueWatchingEntry.entries(from: videos).first)
         XCTAssertEqual(queued.video.id, next.id)
@@ -551,15 +850,24 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertEqual(queued.activity.id, episode4.id)
         XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.id, next.id)
         XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.id, next.id)
-        XCTAssertEqual(LibraryHomeView.visibleContinueWatching(in: videos, hero: LibraryHomeView.featuredVideo(in: videos)).map(\.video.id), [next.id],
-                       "A next-episode Play action is not a Resume action")
+        XCTAssertFalse(LibraryVideoCard.isInProgress(next), "The next episode is a Play action")
+        let nextPresentation = LibraryHomeView.continueWatchingPresentation(in: videos, hero: LibraryHomeView.featuredVideo(in: videos))
+        XCTAssertTrue(nextPresentation.shelf.isEmpty, "The featured show must not repeat on the shelf, even for Play")
+        let nextHeroMenu = try XCTUnwrap(nextPresentation.featured)
+        XCTAssertEqual(nextHeroMenu.video.id, next.id)
+        XCTAssertEqual(nextHeroMenu.target(for: .remove).id, episode4.id)
+        XCTAssertEqual(nextHeroMenu.target(for: .markWatched).id, next.id)
+        XCTAssertEqual(queued.target(for: .remove).id, episode4.id)
+        XCTAssertEqual(queued.target(for: .markWatched).id, next.id)
+        XCTAssertEqual(videos.first { $0.episodeNumber == 3 }?.isWatched, false, "Episode action must not mark the whole show watched")
         XCTAssertEqual(LibraryHeroPlaybackControls.metadataRows(for: next), [["Season 2 · Episode 1"]])
         XCTAssertEqual(LibraryHeroPlaybackControls.metadataRows(for: next, probedDuration: 2400), [["Season 2 · Episode 1"], ["40m"]])
         XCTAssertNil(LibraryHeroPlaybackControls.episodeSubtitle(for: next))
-        try await store.updateContinueWatching(queued.activity.id, action: .remove)
+        try await store.updateContinueWatching(nextHeroMenu.target(for: .remove).id, action: .remove)
         videos = try await store.indexedVideos()
         XCTAssertTrue(LibraryContinueWatchingEntry.entries(from: videos).isEmpty)
         XCTAssertEqual(LibrarySeriesProgress(videos).featured()?.id, next.id)
+        XCTAssertNil(LibraryHomeView.featuredVideo(in: videos))
         session.savePosition(path: e5.path, position: 120, duration: 2400)
         await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
         videos = try await store.indexedVideos()
@@ -568,6 +876,28 @@ final class LibraryWindowShellTests: XCTestCase {
         try await store.updateContinueWatching(next.id, action: .markWatched)
         videos = try await store.indexedVideos()
         XCTAssertTrue(LibraryContinueWatchingEntry.entries(from: videos).isEmpty)
+
+        // Other series and movies must retain their queue entries.
+        let otherFolder = media.appendingPathComponent("Other Show/Season 01")
+        try FileManager.default.createDirectory(at: otherFolder, withIntermediateDirectories: true)
+        let other = otherFolder.appendingPathComponent("Other Show S01E01.mkv")
+        let movie = media.appendingPathComponent("Other Movie (2024).mkv")
+        for (index, file) in [other, movie].enumerated() {
+            try Data(repeating: UInt8(index + 9), count: 1_100_020 + index).write(to: file)
+        }
+        _ = try await store.scan()
+        for file in [other, movie, e5] {
+            session.savePosition(path: file.path, position: 140, duration: 2400)
+            await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        }
+        videos = try await store.indexedVideos()
+        let otherIDs = Set(videos.filter { $0.relativePath.hasSuffix(other.lastPathComponent) || $0.relativePath.hasSuffix(movie.lastPathComponent) }.map(\.id))
+        XCTAssertEqual(otherIDs.count, 2)
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.id, next.id)
+        let finalPresentation = LibraryHomeView.continueWatchingPresentation(in: videos, hero: LibraryHomeView.featuredVideo(in: videos))
+        XCTAssertEqual(Set(finalPresentation.shelf.map(\.video.id)), otherIDs)
+        XCTAssertEqual(finalPresentation.featured?.video.id, next.id)
+        XCTAssertEqual(LibraryContinueWatchingEntry.entries(from: videos).count, 3, "Presentation does not dismiss any queue records")
     }
 
     @MainActor
@@ -600,12 +930,41 @@ final class LibraryWindowShellTests: XCTestCase {
         await fulfillment(of: [refreshed], timeout: 2)
 
         let videos = try await store.indexedVideos()
-        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.relativePath, latest.lastPathComponent)
-        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.isWatched, true)
+        let latestVideo = try XCTUnwrap(videos.first { $0.relativePath == latest.lastPathComponent })
+        XCTAssertTrue(latestVideo.isWatched)
         let olderVideo = try XCTUnwrap(videos.first { $0.relativePath == older.lastPathComponent })
-        XCTAssertEqual(LibraryHomeView.visibleContinueWatching(in: videos, hero: LibraryHomeView.featuredVideo(in: videos)).map(\.video.id), [olderVideo.id])
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: videos)?.id, olderVideo.id)
+        XCTAssertTrue(LibraryHomeView.visibleContinueWatching(in: videos, hero: LibraryHomeView.featuredVideo(in: videos)).isEmpty)
         XCTAssertTrue(LibraryHomeView.visibleContinueWatching(in: videos, hero: olderVideo).isEmpty)
         XCTAssertEqual(LibraryContinueWatchingEntry.entries(from: videos).map(\.video.id), [olderVideo.id], "Display exclusion never dismisses playback state")
+        session.savePosition(path: older.path, position: 101, duration: 1800)
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        var refreshedVideos = try await store.indexedVideos()
+        let hero = try XCTUnwrap(LibraryHomeView.featuredVideo(in: refreshedVideos))
+        XCTAssertEqual(hero.id, olderVideo.id)
+        let presentation = LibraryHomeView.continueWatchingPresentation(in: refreshedVideos, hero: hero)
+        let featured = try XCTUnwrap(presentation.featured)
+        XCTAssertTrue(presentation.shelf.isEmpty)
+        XCTAssertEqual(featured.target(for: .remove).id, olderVideo.id)
+        XCTAssertEqual(featured.target(for: .markWatched).id, olderVideo.id)
+        try await store.updateContinueWatching(featured.target(for: .remove).id, action: .remove)
+        refreshedVideos = try await store.indexedVideos()
+        let dismissed = try XCTUnwrap(refreshedVideos.first { $0.id == olderVideo.id })
+        XCTAssertEqual(dismissed.resumePosition, 101)
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: refreshedVideos)?.id, latestVideo.id)
+        XCTAssertNil(LibraryHomeView.featuredVideo(in: [dismissed]))
+        XCTAssertNil(LibraryHomeView.continueWatchingPresentation(in: refreshedVideos, hero: dismissed).featured)
+        session.savePosition(path: latest.path, position: 120, duration: 1600)
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        session.savePosition(path: older.path, position: 102, duration: 1800)
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        refreshedVideos = try await store.indexedVideos()
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: refreshedVideos)?.id, olderVideo.id)
+        let nextEligible = try XCTUnwrap(LibraryHomeView.continueWatchingPresentation(in: refreshedVideos, hero: LibraryHomeView.featuredVideo(in: refreshedVideos)).featured)
+        XCTAssertEqual(nextEligible.video.id, olderVideo.id)
+        try await store.updateContinueWatching(nextEligible.target(for: .remove).id, action: .remove)
+        refreshedVideos = try await store.indexedVideos()
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: refreshedVideos)?.id, latestVideo.id)
         XCTAssertEqual(scanner.revision, 0, "Playback must not trigger a scan")
         XCTAssertFalse(scanner.isScanning)
     }

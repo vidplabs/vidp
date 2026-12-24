@@ -11,10 +11,19 @@ enum LibraryStartLocation: String {
     static let defaultsKey = "libraryStartLocation"
 }
 
+/// Explicit command from the native app menu; ordinary playback return
+/// changes visibility without requesting a navigation reset.
+@MainActor
+private final class LibraryHomeNavigationRequest: ObservableObject {
+    @Published private(set) var generation = 0
+    func requestHome() { generation += 1 }
+}
+
 @MainActor
 final class LibraryWindowShellView: NSView {
     private let playerContainer: NSView
     private let library: NSHostingView<LibraryShellContent>
+    private let homeRequest: LibraryHomeNavigationRequest
     private let openFiles: ([String]) -> Void
     private var showingIdlePlayer: Bool
     private weak var libraryResponder: NSResponder?
@@ -25,6 +34,7 @@ final class LibraryWindowShellView: NSView {
         return toolbar
     }()
     private(set) var isPlaybackActive = false
+    private(set) var hasDeferredLibraryToolbar = false
 
     init(playerContainer: NSView, scanner: LibraryScanActions,
          startLocation: LibraryStartLocation = LibraryStartLocation(
@@ -34,7 +44,9 @@ final class LibraryWindowShellView: NSView {
         self.playerContainer = playerContainer
         self.openFiles = openFiles
         showingIdlePlayer = startLocation == .player
-        library = NSHostingView(rootView: LibraryShellContent(scanner: scanner, openFiles: openFiles))
+        let request = LibraryHomeNavigationRequest()
+        homeRequest = request
+        library = NSHostingView(rootView: LibraryShellContent(scanner: scanner, homeRequest: request, openFiles: openFiles))
         super.init(frame: .zero)
         for surface in [playerContainer, library] {
             surface.translatesAutoresizingMaskIntoConstraints = false
@@ -53,19 +65,29 @@ final class LibraryWindowShellView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
-    func setPlaybackActive(_ active: Bool) {
+    func setPlaybackActive(_ active: Bool, deferLibraryToolbar: Bool = false) {
         let wasPlaying = isPlaybackActive
         if active && !wasPlaying && !library.isHidden { libraryResponder = window?.firstResponder }
         isPlaybackActive = active
+        hasDeferredLibraryToolbar = !active && deferLibraryToolbar
         if !active && wasPlaying { showingIdlePlayer = false }
         updateVisibility()
         if !active, wasPlaying, let responder = libraryResponder { window?.makeFirstResponder(responder) }
+    }
+
+    /// The native fullscreen title bar is a separate AppKit window. Do not
+    /// mount the Library toolbar while the player Space is animating out.
+    func finishDeferredLibraryToolbar() {
+        guard hasDeferredLibraryToolbar else { return }
+        hasDeferredLibraryToolbar = false
+        updateVisibility()
     }
 
     func showLibrary() {
         guard !isPlaybackActive else { return }
         showingIdlePlayer = false
         updateVisibility()
+        homeRequest.requestHome()
     }
 
     func showIdlePlayer() {
@@ -88,7 +110,7 @@ final class LibraryWindowShellView: NSView {
             window.toolbar = nil
             if let previousMinimum { window.minSize = previousMinimum }
             previousMinimum = nil
-        } else if !showPlayer, window.toolbar !== libraryToolbar {
+        } else if !showPlayer, !hasDeferredLibraryToolbar, window.toolbar !== libraryToolbar {
             previousMinimum = window.minSize
             window.toolbar = libraryToolbar
             window.toolbarStyle = .unified
@@ -120,6 +142,7 @@ final class LibraryWindowShellView: NSView {
 
 private struct LibraryShellContent: View {
     @ObservedObject var scanner: LibraryScanActions
+    @ObservedObject var homeRequest: LibraryHomeNavigationRequest
     let openFiles: ([String]) -> Void
     @State private var navigation = LibraryNavigation()
     @State private var folders: [LibraryFolderStore.Folder] = []
@@ -203,6 +226,13 @@ private struct LibraryShellContent: View {
         // The native split view extends into the title bar; clipping this stack
         // would cut off that region, including the first sidebar rows.
         .task(id: RefreshKey(scan: scanner.revision, playback: scanner.playbackRevision, detail: navigation.detail)) { await refresh() }
+        .onChange(of: homeRequest.generation) { _, _ in
+            navigation.resetToHome()
+            selectedGenre = nil
+            homeOffset = 0
+            seriesOffset = 0
+            seriesHeroHeight = 0
+        }
         .alert("Library", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button("OK") { errorMessage = nil }
         } message: { Text(errorMessage ?? "") }
@@ -211,7 +241,7 @@ private struct LibraryShellContent: View {
         ), presenting: pendingRemoval) { folder in
             Button("Remove \(folder.name)", role: .destructive) {
                 edits.enqueue {
-                    do { try await scanner.store.remove(folder.id); await refresh() }
+                    do { try await scanner.removeFolder(folder.id) }
                     catch { errorMessage = error.localizedDescription }
                 }
             }
