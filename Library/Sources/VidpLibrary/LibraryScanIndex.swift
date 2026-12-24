@@ -420,18 +420,19 @@ enum LibraryScanIndex {
                 try db.execute(sql: """
                     UPDATE media_file SET folder_id = ?, rel_path = ?, size = ?, mtime = ?,
                       file_resource_id = ?, fingerprint = ?, state = 'present', missing_since = NULL,
-                      scan_provisional = ?, playback_detached = 0
+                      scan_provisional = ?, playback_detached = 0,
+                      finder_added_at = coalesce(?, finder_added_at)
                     WHERE id = ?
                     """, arguments: [entry.root.id, file.path, file.size, file.mtime,
-                                      file.resourceID, file.fingerprint, provisional, id])
+                                      file.resourceID, file.fingerprint, provisional, file.finderAddedAt, id])
                 reused.insert(id)
             } else {
                 try db.execute(sql: """
                     INSERT INTO media_file (folder_id, rel_path, size, mtime, file_resource_id,
-                                           fingerprint, state, added_at, scan_provisional)
-                    VALUES (?, ?, ?, ?, ?, ?, 'present', ?, ?)
+                                           fingerprint, state, added_at, scan_provisional, finder_added_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 'present', ?, ?, ?)
                     """, arguments: [entry.root.id, file.path, file.size, file.mtime, file.resourceID,
-                                      file.fingerprint, timestamp, !fullyObserved])
+                                      file.fingerprint, timestamp, !fullyObserved, file.finderAddedAt])
             }
             let mediaID = matchID ?? db.lastInsertedRowID
             try LibraryLocalGroupingStore.assign(mediaID: mediaID, path: file.path,

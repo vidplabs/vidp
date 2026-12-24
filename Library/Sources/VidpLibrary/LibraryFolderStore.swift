@@ -86,12 +86,36 @@ public actor LibraryFolderStore {
         }
 
         func resolve() throws -> (URL, Bool) {
-            var stale = false
-            var options: URL.BookmarkResolutionOptions = [.withoutUI, .withoutMounting]
-            if scoped { options.insert(.withSecurityScope) }
-            let url = try URL(resolvingBookmarkData: data, options: options, relativeTo: nil,
-                              bookmarkDataIsStale: &stale)
-            return (url, stale)
+            #if DEBUG
+            let allowsOrdinaryFallback = Bundle.main.bundleIdentifier == nil
+            #else
+            let allowsOrdinaryFallback = false
+            #endif
+            return try LibraryFolderStore.resolveBookmark(scoped: scoped, allowsOrdinaryFallback: allowsOrdinaryFallback) {
+                options in
+                var stale = false
+                let url = try URL(resolvingBookmarkData: data, options: options, relativeTo: nil,
+                                  bookmarkDataIsStale: &stale)
+                return (url, stale)
+            }
+        }
+    }
+
+    // SwiftPM launches an unbundled debug executable whose identity can change
+    // on rebuild. Recover the location from the existing grant in that case;
+    // an ordinary bookmark supplies no additional access, and callers still
+    // verify readability, registered path, and volume before using the folder.
+    static func resolveBookmark(scoped: Bool, allowsOrdinaryFallback: Bool,
+                                resolver: (URL.BookmarkResolutionOptions) throws -> (URL, Bool)) throws -> (URL, Bool) {
+        let ordinary: URL.BookmarkResolutionOptions = [.withoutUI, .withoutMounting]
+        guard scoped else { return try resolver(ordinary) }
+        do {
+            return try resolver(ordinary.union(.withSecurityScope))
+        } catch {
+            guard allowsOrdinaryFallback,
+                  (error as NSError).domain == NSCocoaErrorDomain,
+                  (error as NSError).code == CocoaError.fileReadCorruptFile.rawValue else { throw error }
+            return try resolver(ordinary)
         }
     }
 
@@ -180,6 +204,61 @@ public actor LibraryFolderStore {
                         volume_uuid, added_at) VALUES (?, ?, ?, ?, ?, ?)
                     """, arguments: [grant.data, grant.scoped, url.path, name, selectedVolume,
                                     Date().timeIntervalSince1970])
+            }
+        }
+    }
+
+    public struct IndexedVideo: Identifiable, Sendable {
+        public let id: Int64
+        public let folderID: Int64
+        public let relativePath: String
+        public let title: String
+        public let kind: String?
+        public let showTitle: String?
+        public let showID: Int64?
+        public let seasonNumber: Int?
+        public let episodeNumber: Int?
+        public let year: Int?
+        public let addedAt: Date
+        public let finderAddedAt: Date?
+        public var recentAddedAt: Date { finderAddedAt ?? addedAt }
+        public let genres: [String]
+        public let resumePosition: Double?
+        public let playbackDuration: Double?
+        public let lastPlayedAt: Date?
+        public let isWatched: Bool
+        public let needsReview: Bool
+        public let isOnline: Bool
+    }
+
+    /// Excludes standalone playback history and files removed from the Library.
+    public func indexedVideos() async throws -> [IndexedVideo] {
+        try await pool().read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT m.id, m.folder_id, m.rel_path, m.added_at, m.finder_added_at, m.state, i.title, i.kind,
+                       i.year, i.genres, i.match_state, i.show_id, i.season_number, i.episode_number, s.title AS show_title,
+                       p.position, p.duration, p.last_played_at, p.watched
+                FROM media_file m JOIN library_folder f ON f.id = m.folder_id
+                LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
+                LEFT JOIN playback_state p ON p.media_file_id = m.id
+                WHERE f.enabled = 1 AND m.state IN ('present', 'offline')
+                ORDER BY m.added_at DESC, m.id DESC
+                """)
+            return rows.map { row in
+                let path: String = row["rel_path"]
+                let genres: String? = row["genres"]
+                return IndexedVideo(id: row["id"], folderID: row["folder_id"], relativePath: path,
+                    title: (row["title"] as String?) ?? ((path as NSString).lastPathComponent as NSString).deletingPathExtension,
+                    kind: row["kind"], showTitle: row["show_title"], showID: row["show_id"],
+                    seasonNumber: row["season_number"], episodeNumber: row["episode_number"], year: row["year"],
+                    addedAt: Date(timeIntervalSince1970: row["added_at"]),
+                    finderAddedAt: (row["finder_added_at"] as Double?).map(Date.init(timeIntervalSince1970:)),
+                    genres: genres.flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
+                    resumePosition: row["position"], playbackDuration: row["duration"],
+                    lastPlayedAt: (row["last_played_at"] as Double?).map(Date.init(timeIntervalSince1970:)),
+                    isWatched: (row["watched"] as Bool?) ?? false,
+                    needsReview: (row["match_state"] as String?) == "needs_review",
+                    isOnline: (row["state"] as String) == "present")
             }
         }
     }

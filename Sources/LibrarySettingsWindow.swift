@@ -50,10 +50,15 @@ final class LibrarySettingsEdits: ObservableObject {
 
 @MainActor
 final class LibraryScanActions: ObservableObject {
-    let store = LibraryFolderStore()
+    let store: LibraryFolderStore
+
+    init(store: LibraryFolderStore = LibraryFolderStore()) {
+        self.store = store
+    }
     @Published private(set) var isScanning = false
     @Published private(set) var isPaused = false
     @Published private(set) var revision = 0
+    @Published private(set) var playbackRevision = 0
     @Published private(set) var summary: String?
     private var control: LibraryScanControl?
     private var queuedAll = false
@@ -88,6 +93,26 @@ final class LibraryScanActions: ObservableObject {
         }
     }
 
+    /// Publish the committed folder removal to every Library/Settings view.
+    func removeFolder(_ id: Int64) async throws {
+        try await store.remove(id)
+        revision += 1
+    }
+
+    /// Re-read folder availability immediately; a full scan may be queued or
+    /// take time to settle the indexed media state on a disconnected volume.
+    func volumeChanged() {
+        revision += 1
+        scan()
+    }
+
+    /// Refresh shelves after the final checkpoint, without rescanning any folders.
+    func reloadAfterPlayback(using session: LibraryPlaybackSession) {
+        session.flush { [weak self] in
+            DispatchQueue.main.async { self?.playbackRevision += 1 }
+        }
+    }
+
     func togglePause() {
         guard let control else { return }
         isPaused.toggle()
@@ -108,6 +133,7 @@ private struct LibrarySettingsView: View {
     @State private var showsError = false
     @State private var pendingRemoval: LibraryFolderStore.Folder?
     @State private var dropTarget = false
+    @AppStorage(LibraryStartLocation.defaultsKey) private var startLocation = LibraryStartLocation.library
     @StateObject private var edits = LibrarySettingsEdits()
     private var busy: Bool { edits.isBusy }
 
@@ -119,6 +145,11 @@ private struct LibrarySettingsView: View {
                     .accessibilityAddTraits(.isHeader)
                 Text("Vidp only looks in folders you add. Removing a folder doesn’t delete its files or playback history.")
                     .foregroundStyle(.secondary)
+
+                Picker("Start in", selection: $startLocation) {
+                    Text("Library Home").tag(LibraryStartLocation.library)
+                    Text("Player").tag(LibraryStartLocation.player)
+                }
 
                 GroupBox("Folders") {
                     VStack(alignment: .leading, spacing: 10) {
@@ -241,7 +272,7 @@ private struct LibrarySettingsView: View {
             set: { if !$0 { pendingRemoval = nil } }
         ), titleVisibility: .visible, presenting: pendingRemoval) { folder in
             Button("Remove \(folder.name)", role: .destructive) {
-                update { try await store.remove(folder.id) }
+                update { try await scanner.removeFolder(folder.id) }
             }
             Button("Cancel", role: .cancel) {}
         } message: { _ in

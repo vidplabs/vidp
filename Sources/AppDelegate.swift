@@ -12,12 +12,12 @@ import CPIP
 #endif
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, PlayerDelegate, PIPViewControllerDelegate, NSMenuItemValidation, SPUUpdaterDelegate {
-    private static let homepageContentSize = NSSize(width: 1000, height: 650)
+    private static let homepageContentSize = LibraryHomeLayout.windowSize
 
     var window: NSWindow!
     private var playerView: PlayerView!
     private var playerContainer: NSVisualEffectView!
-    private var homepageView: HomepageView!
+    private var homepageView: LibraryWindowShellView!
     private var hudOverlay: HUDOverlayView!
     private let libraryScanner = LibraryScanActions()
     private lazy var librarySettingsWindow = LibrarySettingsWindow(scanner: libraryScanner)
@@ -126,7 +126,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             name: NSWorkspace.activeSpaceDidChangeNotification, object: nil
         )
 
-        homepageView = HomepageView(playerContainer: playerContainer)
+        homepageView = LibraryWindowShellView(playerContainer: playerContainer, scanner: libraryScanner,
+                                               openFiles: { [weak self] paths in self?.open(paths: paths) })
         let playerController = NSViewController()
         playerController.view = homepageView
         window.contentViewController = playerController
@@ -265,6 +266,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let settingsItem = appMenu.addItem(withTitle: "Settings\u{2026}", action: #selector(showSettings), keyEquivalent: ",")
         settingsItem.target = self
         settingsItem.image = menuIcon("gear")
+        let libraryHome = appMenu.addItem(withTitle: "Library Home", action: #selector(showLibraryHome), keyEquivalent: "")
+        libraryHome.target = self
+        libraryHome.image = menuIcon("house")
+        let playerItem = appMenu.addItem(withTitle: "Show Player", action: #selector(showLibraryPlayer), keyEquivalent: "")
+        playerItem.target = self
+        playerItem.image = menuIcon("play.rectangle")
         let librarySettings = appMenu.addItem(withTitle: "Library Settings…", action: #selector(showLibrarySettings), keyEquivalent: "")
         librarySettings.target = self
         librarySettings.image = menuIcon("film.stack")
@@ -455,12 +462,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     @objc private func libraryVolumeChanged(_ notification: Notification) {
-        libraryScanner.scan()
+        libraryScanner.volumeChanged()
     }
 
     @objc private func rescanLibrary() {
         showLibrarySettings()
         libraryScanner.scan()
+    }
+
+    @objc private func showLibraryHome() {
+        if currentFilePath != nil { closeCurrentVideo() }
+        homepageView?.showLibrary()
+    }
+
+    @objc private func showLibraryPlayer() {
+        homepageView?.showIdlePlayer()
     }
 
     @objc private func showLibrarySettings() {
@@ -1036,7 +1052,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         savePosition()
         recordQueueDeparture()
         resetPlaybackLoad()
-        if isAutomaticPiP { exitPiP() }
+        // Explicitly closing playback must also restore the window hidden by manual PiP.
+        // exitPiP retains the existing automatic/manual Space restoration behavior.
+        if isPiPActive { exitPiP() }
         saveVolume()
         positionTimer?.invalidate()
         playerView.stop()
@@ -1047,6 +1065,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         explicitPlaylist = nil
         reopenQueueAfterLoad = false
         homepageView.setPlaybackActive(false)
+        libraryScanner.reloadAfterPlayback(using: playbackLibrary)
         // Fullscreen can't resize in place. Exit it only when the homepage was
         // windowed; windowDidExitFullScreen restores its size.
         if window.styleMask.contains(.fullScreen) {

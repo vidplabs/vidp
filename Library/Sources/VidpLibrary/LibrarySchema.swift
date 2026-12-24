@@ -171,6 +171,9 @@ enum LibrarySchema {
                 ALTER TABLE media_file ADD COLUMN local_grouping_context TEXT;
                 """)
         }
+        migrator.registerMigration("library-v9-finder-date-added") { db in
+            try db.execute(sql: "ALTER TABLE media_file ADD COLUMN finder_added_at REAL")
+        }
         return migrator
     }
 

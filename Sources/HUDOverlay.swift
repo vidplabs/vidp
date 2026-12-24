@@ -163,6 +163,7 @@ final class HUDOverlayView: NSView {
     private var hideTimer: Timer?
     private var displayTimer: Timer?
     private var voiceOverObservation: NSKeyValueObservation?
+    private var contentLayoutObservation: NSKeyValueObservation?
     private(set) var isPaused: Bool = false
     private(set) var isFileLoaded: Bool = false
     private let hideDelay: TimeInterval = 3.0
@@ -467,6 +468,15 @@ final class HUDOverlayView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        contentLayoutObservation = window?.observe(\.contentLayoutRect, options: [.new]) { [weak self] observedWindow, _ in
+            // Library toolbar removal and video-driven resizing can settle the
+            // native title bar after the HUD's initial layout pass.
+            DispatchQueue.main.async { [weak self, weak observedWindow] in
+                guard let self, let observedWindow, self.window === observedWindow else { return }
+                self.needsLayout = true
+                self.layoutSubtreeIfNeeded()
+            }
+        }
         needsLayout = true
     }
 

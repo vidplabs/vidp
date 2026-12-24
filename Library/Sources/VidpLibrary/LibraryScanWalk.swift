@@ -42,6 +42,7 @@ enum LibraryScanWalk {
         let mtime: Double
         let resourceID: Data?
         let fingerprint: Data?
+        var finderAddedAt: Double? = nil
     }
 
     struct Result: Sendable {
@@ -130,9 +131,12 @@ enum LibraryScanWalk {
                 resourceID = nil
             }
             let fingerprint = try? Self.fingerprint(url, size: bytes)
+            // Not all volumes expose Date Added; a failure must not drop the video.
+            let finderDate = try? url.resourceValues(forKeys: [.addedToDirectoryDateKey]).addedToDirectoryDate
             files.append(File(path: String(url.path.dropFirst(prefix.count)), size: bytes,
                               mtime: info.contentModificationDate?.timeIntervalSince1970 ?? 0,
-                              resourceID: resourceID, fingerprint: fingerprint))
+                              resourceID: resourceID, fingerprint: fingerprint,
+                              finderAddedAt: finderDate?.timeIntervalSince1970))
         }
         return Result(root: root, reachable: true, complete: complete, files: files)
     }
