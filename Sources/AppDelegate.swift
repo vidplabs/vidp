@@ -462,7 +462,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     @objc private func libraryVolumeChanged(_ notification: Notification) {
-        libraryScanner.scan()
+        libraryScanner.volumeChanged()
     }
 
     @objc private func rescanLibrary() {
@@ -1052,7 +1052,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         savePosition()
         recordQueueDeparture()
         resetPlaybackLoad()
-        if isAutomaticPiP { exitPiP() }
+        // Explicitly closing playback must also restore the window hidden by manual PiP.
+        // exitPiP retains the existing automatic/manual Space restoration behavior.
+        if isPiPActive { exitPiP() }
         saveVolume()
         positionTimer?.invalidate()
         playerView.stop()
