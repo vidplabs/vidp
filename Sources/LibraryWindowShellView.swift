@@ -163,13 +163,24 @@ private struct LibraryShellContent: View {
     private var canAddFolder: Bool { !edits.isBusy && !scanner.isScanning }
     private var genreNames: [String] { Set(videos.flatMap(\.genres)).sorted() }
 
+    private var activeHeroPosterStyle: LibraryPosterStyle? {
+        switch navigation.detail {
+        case .series(let showID):
+            return LibraryPosterEntry.episodes(videos, showID: showID).first.map(LibraryPosterStyle.init(video:))
+        case .video(let videoID):
+            return videos.first { $0.id == videoID }.map(LibraryPosterStyle.init(video:))
+        case nil:
+            return LibraryHomeView.featuredVideo(in: videos).map(LibraryPosterStyle.init(video:))
+        }
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
             LibraryNativeWindowBackdrop().ignoresSafeArea(edges: .top)
-            if navigation.detailID != nil || (navigation.destination == .home && heroHeight > 0) {
-                LibraryHeroArtwork()
-                    .frame(height: navigation.detailID != nil ? seriesHeroHeight : heroHeight)
-                    .offset(y: -(navigation.detailID != nil ? seriesOffset : homeOffset))
+            if navigation.detail != nil || (navigation.destination == .home && heroHeight > 0) {
+                LibraryHeroArtwork(posterStyle: activeHeroPosterStyle)
+                    .frame(height: navigation.detail != nil ? seriesHeroHeight : heroHeight)
+                    .offset(y: -(navigation.detail != nil ? seriesOffset : homeOffset))
                     .accessibilityHidden(true)
                     .allowsHitTesting(false)
                     .ignoresSafeArea(edges: .top)
@@ -178,6 +189,14 @@ private struct LibraryShellContent: View {
                 sidebar.navigationSplitViewColumnWidth(sidebarWidth.preferredWidth)
             } detail: {
                 detailContent
+                    .background {
+                        LibrarySwipeNavigation(canGoBack: navigation.canGoBack, canGoForward: navigation.canGoForward) { direction in
+                            switch direction {
+                            case .back: navigation.goBack()
+                            case .forward: navigation.goForward()
+                            }
+                        }
+                    }
                     .ignoresSafeArea(edges: .top)
                     .onGeometryChange(for: CGRect.self) { proxy in
                         proxy.frame(in: .named("librarySplit"))
@@ -215,20 +234,28 @@ private struct LibraryShellContent: View {
 
     private var detailContent: some View {
         ZStack(alignment: .topLeading) {
-            if let showID = navigation.detailID {
+            if let target = navigation.detail {
                 LibraryNativeWindowBackdrop()
-                LibrarySeriesPage(episodes: LibraryPosterEntry.episodes(videos, showID: showID),
-                                  heroHeight: $seriesHeroHeight, scrollOffset: $seriesOffset,
-                                  canPlay: canPlay, play: play, back: { navigation.goBack() })
-                    .id(showID)
+                switch target {
+                case .series(let showID):
+                    LibrarySeriesPage(episodes: LibraryPosterEntry.episodes(videos, showID: showID),
+                                      heroHeight: $seriesHeroHeight, scrollOffset: $seriesOffset,
+                                      canPlay: canPlay, play: play, back: { navigation.goBack() }, loadTracks: loadTracks)
+                        .id(target)
+                case .video(let videoID):
+                    LibraryMoviePage(video: videos.first { $0.id == videoID },
+                                     heroHeight: $seriesHeroHeight, scrollOffset: $seriesOffset,
+                                     canPlay: canPlay, play: play, back: { navigation.goBack() }, loadTracks: loadTracks)
+                        .id(target)
+                }
             } else if navigation.destination == .home {
                 LibraryNativeWindowBackdrop()
                 LibraryHomeView(videos: videos, hasFolders: !folders.isEmpty, canAddFolder: canAddFolder,
                                 heroHeight: $heroHeight, scrollOffset: $homeOffset,
-                                play: play, addFolder: chooseFolder, openShow: openShow, openDestination: selectDestination,
-                                canPlay: canPlay)
+                                play: play, addFolder: chooseFolder, openPoster: openPoster, openInfo: openInfo, loadTracks: loadTracks, openDestination: selectDestination,
+                                updateContinueWatching: updateContinueWatching, canPlay: canPlay)
             } else if navigation.destination == .recentlyAdded && !folders.isEmpty {
-                LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openShow: openShow)
+                LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openPoster: openPoster)
             } else {
                 nonHomeContent
             }
@@ -236,9 +263,17 @@ private struct LibraryShellContent: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private var browseSectionTitle: String? {
+        switch navigation.destination {
+        case .movies: "Movies"
+        case .tvShows: "TV Shows"
+        default: folder?.name
+        }
+    }
+
     private var nonHomeContent: some View {
         LibraryBrowseLayout {
-            if selectedGenre != nil || folder != nil {
+            if selectedGenre != nil || (browseSectionTitle != nil && displayedVideos.isEmpty) {
                 contextualActions.padding(.horizontal, LibrarySpacing.contentInset)
             }
             if navigation.destination == .search {
@@ -253,12 +288,15 @@ private struct LibraryShellContent: View {
             } else if !displayedVideos.isEmpty {
                 LibraryBrowseScroll {
                     VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
-                        HStack { Spacer(); sortMenu }
+                        if browseSectionTitle != nil {
+                            contextualActions
+                        } else {
+                            HStack { Spacer(); sortMenu }
+                        }
                         LibraryPosterGrid {
-                            ForEach(LibraryPosterEntry.grouped(displayedVideos)) { entry in
-                                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, canPlay: canPlay(entry.video)) {
-                                    if case .show(let showID) = entry.id { openShow(showID) }
-                                    else { play(entry.video) }
+                            ForEach(LibraryPosterEntry.grouped(displayedVideos, allVideos: videos)) { entry in
+                                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata, showType: navigation.destination.showsCardType, canPlay: canPlay(entry.video)) {
+                                    openPoster(entry)
                                 }
                             }
                         }
@@ -303,6 +341,32 @@ private struct LibraryShellContent: View {
         navigation.openDetail(showID)
     }
 
+    private func loadTracks(_ video: LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails? {
+        if let cached = video.trackMetadata { return cached }
+        if let cached = try? await scanner.store.cachedTrackMetadata(for: video) { return cached }
+        guard let tracks = try? await scanner.store.inspectVideo(video, inspect: { LibraryTrackProbe.inspect($0) }) else { return nil }
+        guard (try? await scanner.store.saveTrackMetadata(tracks, for: video)) == true else { return nil }
+        return tracks
+    }
+
+    private func openPoster(_ entry: LibraryPosterEntry) {
+        guard let target = entry.detailDestination else { play(entry.video); return }
+        switch target {
+        case .series(let id): openShow(id)
+        case .video: openInfo(entry.video)
+        }
+    }
+
+    private func openInfo(_ video: LibraryFolderStore.IndexedVideo) {
+        if video.kind == "episode", let showID = video.showID {
+            openShow(showID)
+        } else {
+            seriesOffset = 0
+            seriesHeroHeight = 0
+            navigation.openDetail(.video(video.id))
+        }
+    }
+
     private var searchQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var searchInput: some View {
@@ -344,27 +408,35 @@ private struct LibraryShellContent: View {
     }
 
     private var contextualActions: some View {
-        HStack(spacing: LibrarySpacing.controlGap) {
+        HStack(alignment: browseSectionTitle != nil ? .top : .center, spacing: LibrarySpacing.controlGap) {
             if selectedGenre != nil {
                 Button { selectedGenre = nil } label: { Image(systemName: "chevron.left") }
                     .libraryActionCursor()
                     .accessibilityLabel("Back to genres")
             }
-            Text(selectedGenre ?? folder?.name ?? "").font(.headline)
+            Text(selectedGenre ?? browseSectionTitle ?? "")
+                .font(browseSectionTitle != nil ? .title2.weight(.semibold) : .headline)
                 .lineLimit(1).accessibilityAddTraits(.isHeader)
             Spacer()
+            if browseSectionTitle != nil && !displayedVideos.isEmpty { sortMenu }
             if let folder {
-                Button { scanner.scan(folder.id) } label: { Image(systemName: "arrow.clockwise") }
+                Button { scanner.scan(folder.id) } label: {
+                    Image(systemName: "arrow.clockwise").frame(height: LibrarySpacing.compactControlLabelHeight)
+                }
+                    .frame(height: LibrarySpacing.compactControlHeight)
                     .libraryActionCursor()
                     .accessibilityLabel("Rescan \(folder.name)")
                     .disabled(scanner.isScanning || edits.isBusy || !folder.isAvailable)
-                Button { pendingRemoval = folder } label: { Image(systemName: "minus.circle") }
+                Button { pendingRemoval = folder } label: {
+                    Image(systemName: "minus.circle").frame(height: LibrarySpacing.compactControlLabelHeight)
+                }
+                    .frame(height: LibrarySpacing.compactControlHeight)
                     .libraryActionCursor()
                     .accessibilityLabel("Remove \(folder.name)")
                     .disabled(scanner.isScanning || edits.isBusy)
             }
         }
-        .frame(minHeight: 28)
+        .frame(minHeight: browseSectionTitle == nil ? 28 : nil, alignment: .topLeading)
     }
 
     private var sortMenu: some View {
@@ -376,7 +448,9 @@ private struct LibraryShellContent: View {
             .labelsHidden()
         } label: {
             Label("Sort", systemImage: "arrow.up.arrow.down")
+                .frame(height: LibrarySpacing.compactControlLabelHeight)
         }
+        .frame(height: LibrarySpacing.compactControlHeight)
         .libraryActionCursor()
         .accessibilityLabel("Sort videos")
     }
@@ -480,6 +554,15 @@ private struct LibraryShellContent: View {
                     scanner.scan()
                 } catch { errorMessage = error.localizedDescription }
             }
+        }
+    }
+
+    private func updateContinueWatching(_ video: LibraryFolderStore.IndexedVideo, action: LibraryFolderStore.ContinueWatchingAction) {
+        edits.enqueue {
+            do {
+                try await scanner.store.updateContinueWatching(video.id, action: action)
+                await refresh()
+            } catch { errorMessage = error.localizedDescription }
         }
     }
 

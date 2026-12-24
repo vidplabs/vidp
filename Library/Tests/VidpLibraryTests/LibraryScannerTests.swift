@@ -317,6 +317,51 @@ final class LibraryScannerTests: XCTestCase {
         }
     }
 
+    func testRegisteredVideoInspectionKeepsBookmarkScopeAndRejectsRemovedFile() async throws {
+        let (root, folder) = try fixture()
+        let file = folder.appendingPathComponent("Example Film (2024).mp4")
+        try video(file)
+        let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("library.sqlite"))
+        try await store.add(folder)
+        _ = try await store.scan()
+        let indexed = try await store.indexedVideos()
+        let row = try XCTUnwrap(indexed.first)
+        let result = try await store.inspectVideo(row) { url in
+            FileManager.default.isReadableFile(atPath: url.path) ? url.lastPathComponent : nil
+        }
+        XCTAssertEqual(result, "Example Film (2024).mp4")
+        try FileManager.default.removeItem(at: file)
+        let missing = try await store.inspectVideo(row) { _ in "unexpected" }
+        XCTAssertNil(missing)
+    }
+
+    func testTrackMetadataSurvivesReopenAndInvalidatesOnFileChange() async throws {
+        let (root, folder) = try fixture()
+        let file = folder.appendingPathComponent("Example Film (2024).mp4")
+        try video(file)
+        let dbURL = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: dbURL)
+        try await store.add(folder)
+        _ = try await store.scan()
+        let videos = try await store.indexedVideos()
+        let first = try XCTUnwrap(videos.first)
+        let metadata = LibraryFolderStore.TrackMetadata(audio: ["English", "Hindi"], subtitles: ["English"])
+        let saved = try await store.saveTrackMetadata(metadata, for: first)
+        XCTAssertTrue(saved)
+        let reopened = LibraryFolderStore(databaseURL: dbURL)
+        let reopenedRows = try await reopened.indexedVideos()
+        XCTAssertEqual(reopenedRows.first?.trackMetadata, metadata)
+        _ = try await reopened.scan()
+        let unchanged = try await reopened.indexedVideos()
+        XCTAssertEqual(unchanged.first?.trackMetadata, metadata)
+        try video(file, size: 1_200_000)
+        _ = try await reopened.scan()
+        let changed = try await reopened.indexedVideos()
+        XCTAssertNil(changed.first?.trackMetadata)
+        let staleSave = try await reopened.saveTrackMetadata(metadata, for: first)
+        XCTAssertFalse(staleSave)
+    }
+
     func testMovePreservesMediaIDAndPlaybackPosition() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")
@@ -342,6 +387,37 @@ final class LibraryScannerTests: XCTestCase {
             XCTAssertEqual(try Int64.fetchOne(db, sql: "SELECT media_file_id FROM playback_state"), mediaID)
             XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state"), 42)
         }
+    }
+
+    func testContinueWatchingRemovePreservesProgressAndMarkWatchedClearsIt() async throws {
+        let (root, folder) = try fixture()
+        let dbURL = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: dbURL)
+        try await store.add(folder)
+        let file = folder.appendingPathComponent("Example (2024).mkv")
+        try video(file)
+        _ = try await store.scan()
+        let pool = try LibraryDatabase(url: dbURL, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        try history.savePosition(for: file.path, position: 42, duration: 600, now: Date(timeIntervalSince1970: 10))
+        let initial = try await store.indexedVideos()
+        let id = try XCTUnwrap(initial.first?.id)
+        try await store.updateContinueWatching(id, action: .remove, now: Date(timeIntervalSince1970: 20))
+        let removed = try await LibraryFolderStore(databaseURL: dbURL).indexedVideos()
+        XCTAssertEqual(removed.first?.resumePosition, 42)
+        XCTAssertEqual(removed.first?.isWatched, false)
+        XCTAssertEqual(removed.first?.isContinueWatchingDismissed, true)
+        try history.savePosition(for: file.path, position: 65, duration: 600, now: Date(timeIntervalSince1970: 30))
+        let resumed = try await store.indexedVideos()
+        XCTAssertEqual(resumed.first?.isContinueWatchingDismissed, false)
+        try await store.updateContinueWatching(id, action: .markWatched, now: Date(timeIntervalSince1970: 40))
+        let watched = try await LibraryFolderStore(databaseURL: dbURL).indexedVideos()
+        XCTAssertEqual(watched.first?.isWatched, true)
+        XCTAssertEqual(watched.first?.resumePosition, 0)
+        XCTAssertEqual(watched.first?.lastPlayedAt, Date(timeIntervalSince1970: 30))
+        XCTAssertEqual(try history.position(for: file.path)?.position, 0)
+        XCTAssertEqual(try history.position(for: file.path)?.watched, true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
     }
 
     func testRenameWithAReplacementAtTheOldPathDoesNotTransferPlayback() async throws {
