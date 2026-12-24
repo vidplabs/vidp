@@ -8,10 +8,12 @@ on:
 permissions:
   contents: read
 
-# Superseded PR runs share a group; main pushes never cancel each other.
+# Only first-attempt PR runs cancel superseded heads. Re-runs retain their
+# original commit/ref and must not cancel a newer PR run. Version the PR group
+# so re-runs of this workflow's older definition cannot cancel new runs either.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && format('pr-v2-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 jobs:
   dco:
