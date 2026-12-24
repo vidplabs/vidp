@@ -214,7 +214,7 @@ extension MediaNameParser {
                 + "." + (numberedFilename as NSString).pathExtension
         } ?? numberedFilename
         let basename = (untaggedFilename as NSString).deletingPathExtension
-        let legacy = parse(filename: untaggedFilename)
+        let legacy = parse(filename: untaggedFilename, libraryYearInference: true)
         let captureFolders: Set<String> = ["home video", "home videos", "personal videos", "camera roll"]
         let personalRecording = folders.contains {
             let plain = removeIdentifiers($0).replacingOccurrences(of: #"[._-]+"#, with: " ", options: .regularExpression)
@@ -273,6 +273,7 @@ extension MediaNameParser {
             || (seasonFolder != nil && showHint != nil && (contextualEpisode != nil || titled?.episode != nil))
 
         var title = legacy.title
+        let currentYear = LibraryInferenceYear.current
         var year = legacy.year
         var season = legacy.season
         var episodes = legacy.episode.map { [$0] } ?? []
@@ -486,18 +487,18 @@ extension MediaNameParser {
            let film = matches(bengaliFilmLabel, in: basename).first,
            let label = film[1], let digits = film[2],
            let filmYear = Int(digits.compactMap { $0.wholeNumberValue }.map(String.init).joined()),
-           (1900...2099).contains(filmYear) {
+           (1900...currentYear).contains(filmYear) {
             title = label.replacingOccurrences(of: "_", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             year = filmYear
         }
         if !personalRecording, !isExtra, season == nil, episodes.isEmpty, date == nil {
             if let labeled = matches(languageAndYearLabel, in: basename).first, let name = labeled[1],
-               let labeledYear = labeled[2].flatMap(Int.init) {
+               let labeledYear = labeled[2].flatMap(Int.init), labeledYear <= currentYear {
                 title = parseDirectory(name: name).title
                 year = labeledYear
             } else if year == nil, let catalog = matches(yearLedCatalogTitle, in: basename).first,
-                      let catalogYear = catalog[1].flatMap(Int.init), let name = catalog[2] {
+                      let catalogYear = catalog[1].flatMap(Int.init), catalogYear <= currentYear, let name = catalog[2] {
                 // A year followed by an actual period and space is an
                 // explicit catalog prefix. Do not treat a bare leading
                 // number like the one in "1917 The True Story" this way.
@@ -508,7 +509,10 @@ extension MediaNameParser {
         let hasExplicitMovieFolder = nearby.map { !matches(folderYearPattern, in: $0).isEmpty } ?? false
         if !personalRecording, !hasExplicitMovieFolder, !isExtra, season == nil, episodes.isEmpty, date == nil,
            matches(bengaliFilmLabel, in: basename).isEmpty,
-           let yearMatch = releaseYear.firstMatch(in: basename, range: NSRange(basename.startIndex..., in: basename)),
+           let yearMatch = releaseYear.matches(in: basename, range: NSRange(basename.startIndex..., in: basename)).first(where: { match in
+               guard let range = Range(match.range(at: 1), in: basename), let year = Int(basename[range]) else { return false }
+               return year <= currentYear
+           }),
            let yearRange = Range(yearMatch.range(at: 1), in: basename),
            let start = Range(yearMatch.range, in: basename)?.lowerBound,
            let explicitYear = Int(basename[yearRange]) {
@@ -624,7 +628,7 @@ extension MediaNameParser {
            episodeDate("Episode " + subtitle)?.components == airDate {
             episodeTitle = nil
         }
-        return LibraryMediaName(title: title, year: year, season: season, episodes: episodes,
+        return LibraryMediaName(title: title, year: year.flatMap { $0 <= currentYear ? $0 : nil }, season: season, episodes: episodes,
                                 airDate: airDate,
                                 episodeTitle: episodeTitle, tmdbID: tmdbID, imdbID: imdbID,
                                 edition: edition, languages: languages, dualAudio: dualAudio, isExtra: isExtra,
@@ -835,7 +839,7 @@ extension MediaNameParser {
               filename.dropFirst(group.count).first == "-" else { return filename }
         let candidate = String(filename.dropFirst(group.count + 1))
         let parsedFolder = parseDirectory(name: String(folder.dropLast(group.count + 1)))
-        let parsedCandidate = parse(filename: candidate)
+        let parsedCandidate = parse(filename: candidate, libraryYearInference: true)
         guard let year = parsedFolder.year, year == parsedCandidate.year,
               !parsedFolder.title.isEmpty,
               normalizedName(parsedFolder.title) == normalizedName(parsedCandidate.title) else { return filename }
@@ -994,7 +998,7 @@ extension MediaNameParser {
         return components
     }
 
-    private static func parseDirectory(name: String) -> ParsedMedia { parse(filename: name + ".mkv") }
+    private static func parseDirectory(name: String) -> ParsedMedia { parse(filename: name + ".mkv", libraryYearInference: true) }
 
     private static func removeIdentifiers(_ value: String) -> String {
         replacing(identifierPattern, in: value).trimmingCharacters(in: .whitespacesAndNewlines)
