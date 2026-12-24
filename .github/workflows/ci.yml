@@ -15,7 +15,7 @@ jobs:
 
   test-matrix:
     if: github.actor != 'github-actions[bot]'
-    name: macOS checks (${{ matrix.runner }})
+    name: ${{ matrix.runner == 'macos-15' && 'macOS Legacy' || 'macOS Latest' }}
     strategy:
       fail-fast: false
       matrix:
