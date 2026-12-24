@@ -148,6 +148,8 @@ private struct LibraryShellContent: View {
     @State private var folders: [LibraryFolderStore.Folder] = []
     @State private var videos: [LibraryFolderStore.IndexedVideo] = []
     @State private var query = ""
+    @State private var titleFilter = LibraryTitleFilter()
+    @State private var titleFilterFocused = false
     @State private var selectedGenre: String?
     @State private var sidebarWidth = LibrarySidebarWidthCalibration()
     @State private var homeOffset: CGFloat = 0
@@ -263,14 +265,23 @@ private struct LibraryShellContent: View {
                 LibraryHomeView(videos: videos, hasFolders: !folders.isEmpty, canAddFolder: canAddFolder,
                                 heroHeight: $heroHeight, scrollOffset: $homeOffset,
                                 play: play, addFolder: chooseFolder, openPoster: openPoster, openInfo: openInfo, loadTracks: loadTracks, openDestination: selectDestination,
-                                updateContinueWatching: updateContinueWatching, canPlay: canPlay)
-            } else if navigation.destination == .recentlyAdded && !folders.isEmpty {
-                LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openPoster: openPoster)
+                                updateContinueWatching: updateContinueWatching, canPlay: canPlay, markPortraitWatched: markPortraitWatched)
+            } else if navigation.destination == .recentlyAdded {
+                LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openPoster: openPoster,
+                                         markPortraitWatched: markPortraitWatched, titleFilter: titleFilter, filterField: AnyView(titleFilterField),
+                                         emptyLibraryAction: folders.isEmpty ? AnyView(Button("Add Folder", systemImage: "plus", action: chooseFolder)
+                                            .libraryActionCursor().disabled(!canAddFolder)) : nil)
             } else {
                 nonHomeContent
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            if navigation.detail == nil && showsTitleFilter {
+                LibraryTitleFilterShortcut(isFieldFocused: titleFilterFocused,
+                                           focus: focusTitleFilter, escape: escapeTitleFilter)
+            }
+        }
     }
 
     private var browseSectionTitle: String? {
@@ -281,9 +292,13 @@ private struct LibraryShellContent: View {
         }
     }
 
+    private var showsTitleFilter: Bool { navigation.destination.supportsTitleFilter }
+
     private var nonHomeContent: some View {
-        LibraryBrowseLayout {
-            if selectedGenre != nil || (browseSectionTitle != nil && displayedVideos.isEmpty) {
+        let entries = LibraryPosterEntry.grouped(displayedVideos, allVideos: videos)
+        let visibleEntries = titleFilter.entries(entries, for: navigation.destination)
+        return LibraryBrowseLayout {
+            if selectedGenre != nil || (browseSectionTitle != nil && displayedVideos.isEmpty && !showsTitleFilter) {
                 contextualActions.padding(.horizontal, LibrarySpacing.contentInset)
             }
             if navigation.destination == .search {
@@ -295,18 +310,35 @@ private struct LibraryShellContent: View {
                 }
                 .scrollContentBackground(.hidden)
                 .contentMargins(.horizontal, LibrarySpacing.contentInset, for: .scrollContent)
-            } else if !displayedVideos.isEmpty {
+            } else if !displayedVideos.isEmpty || showsTitleFilter {
                 LibraryBrowseScroll {
                     VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
                         if browseSectionTitle != nil {
                             contextualActions
                         } else {
-                            HStack { Spacer(); sortMenu }
+                            HStack(spacing: LibrarySpacing.controlGap) {
+                                Spacer()
+                                if showsTitleFilter { titleFilterField }
+                                sortMenu
+                            }
                         }
-                        LibraryPosterGrid {
-                            ForEach(LibraryPosterEntry.grouped(displayedVideos, allVideos: videos)) { entry in
-                                LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata, showType: navigation.destination.showsCardType, canPlay: canPlay(entry.video)) {
-                                    openPoster(entry)
+                        if showsTitleFilter && visibleEntries.isEmpty {
+                            // Keep this exact header/field mounted when typing yields no matches.
+                            if titleFilter.hasQuery && !entries.isEmpty {
+                                ContentUnavailableView(navigation.destination == .movies ? "No matching movies" : "No matching titles", systemImage: "magnifyingglass",
+                                                       description: Text("Try a different title."))
+                                    .frame(maxWidth: .infinity)
+                            } else {
+                                emptyBrowseContent
+                                    .frame(maxWidth: .infinity)
+                            }
+                        } else {
+                            LibraryPosterGrid {
+                                ForEach(visibleEntries) { entry in
+                                    LibraryPortraitCard(entry: entry, showType: navigation.destination.showsCardType,
+                                                        canPlay: canPlay(entry.video), markWatched: markPortraitWatched) {
+                                        openPoster(entry)
+                                    }
                                 }
                             }
                         }
@@ -324,19 +356,23 @@ private struct LibraryShellContent: View {
             } else if navigation.destination == .search && searchQuery.isEmpty {
                 Spacer(minLength: 0)
             } else {
-                ContentUnavailableView {
-                    Label(emptyTitle, systemImage: emptyIcon)
-                } description: {
-                    if let emptyGuidance { Text(emptyGuidance) }
-                } actions: {
-                    if emptyGuidance != nil {
-                        Button("Add Folder", systemImage: "plus", action: chooseFolder)
-                            .libraryActionCursor()
-                            .disabled(!canAddFolder)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.horizontal, LibrarySpacing.contentInset)
+                emptyBrowseContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.horizontal, LibrarySpacing.contentInset)
+            }
+        }
+    }
+
+    private var emptyBrowseContent: some View {
+        ContentUnavailableView {
+            Label(emptyTitle, systemImage: emptyIcon)
+        } description: {
+            if let emptyGuidance { Text(emptyGuidance) }
+        } actions: {
+            if emptyGuidance != nil {
+                Button("Add Folder", systemImage: "plus", action: chooseFolder)
+                    .libraryActionCursor()
+                    .disabled(!canAddFolder)
             }
         }
     }
@@ -413,6 +449,8 @@ private struct LibraryShellContent: View {
     private func selectDestination(_ destination: LibraryDestination) {
         guard destination != navigation.destination else { return }
         selectedGenre = nil
+        titleFilter.clear()
+        titleFilterFocused = false
         homeOffset = 0
         navigation.select(destination)
     }
@@ -428,7 +466,8 @@ private struct LibraryShellContent: View {
                 .font(browseSectionTitle != nil ? .title2.weight(.semibold) : .headline)
                 .lineLimit(1).accessibilityAddTraits(.isHeader)
             Spacer()
-            if browseSectionTitle != nil && !displayedVideos.isEmpty { sortMenu }
+            if showsTitleFilter { titleFilterField }
+            if browseSectionTitle != nil && (!displayedVideos.isEmpty || showsTitleFilter) { sortMenu }
             if let folder {
                 Button { scanner.scan(folder.id) } label: {
                     Image(systemName: "arrow.clockwise").frame(height: LibrarySpacing.compactControlLabelHeight)
@@ -447,6 +486,22 @@ private struct LibraryShellContent: View {
             }
         }
         .frame(minHeight: browseSectionTitle == nil ? 28 : nil, alignment: .topLeading)
+    }
+
+    private func focusTitleFilter() {
+        guard showsTitleFilter, navigation.detail == nil else { return }
+        titleFilterFocused = true
+    }
+
+    private func escapeTitleFilter() {
+        if titleFilter.query.isEmpty { titleFilterFocused = false }
+        else { titleFilter.clear() }
+    }
+
+    private var titleFilterField: some View {
+        LibraryNativeTitleFilterField(query: $titleFilter.query, isFocused: $titleFilterFocused,
+                                      placeholder: navigation.destination.titleFilterPlaceholder)
+            .frame(width: 160, height: LibrarySpacing.compactControlHeight)
     }
 
     private var sortMenu: some View {
@@ -571,6 +626,15 @@ private struct LibraryShellContent: View {
         edits.enqueue {
             do {
                 try await scanner.store.updateContinueWatching(video.id, action: action)
+                await refresh()
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func markPortraitWatched(_ ids: [Int64], _ watched: Bool) {
+        edits.enqueue {
+            do {
+                try await scanner.store.setWatched(ids, watched: watched)
                 await refresh()
             } catch { errorMessage = error.localizedDescription }
         }

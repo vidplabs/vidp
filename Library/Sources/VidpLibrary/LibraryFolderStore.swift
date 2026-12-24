@@ -376,6 +376,24 @@ public actor LibraryFolderStore {
         }
     }
 
+    /// Apply a confirmed portrait selection atomically, retaining playback
+    /// history and track preferences just as the existing single-item action does.
+    public func setWatched(_ ids: [Int64], watched: Bool, now: Date = Date()) async throws {
+        let timestamp = now.timeIntervalSince1970
+        let unique = Set(ids)
+        guard !unique.isEmpty else { return }
+        try await pool().write { db in
+            for id in unique {
+                try db.execute(sql: """
+                    INSERT INTO playback_state (media_file_id, position, watched, updated_at, position_updated_at)
+                    SELECT id, 0, ?, ?, ? FROM media_file WHERE id = ?
+                    ON CONFLICT(media_file_id) DO UPDATE SET position = 0, watched = excluded.watched,
+                        updated_at = excluded.updated_at, position_updated_at = excluded.position_updated_at
+                    """, arguments: [watched, timestamp, timestamp, id])
+            }
+        }
+    }
+
     public func videoCount(for id: Int64) async throws -> Int {
         let saved = try await pool().read { db -> (Grant, String?)? in
             guard let row = try Row.fetchOne(db, sql: """
