@@ -990,6 +990,73 @@ final class LibraryWindowShellTests: XCTestCase {
     }
 
     @MainActor
+    func testMissingLatestEpisodeDoesNotChangeSeriesProgressionFromHome() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("Videos")
+        let season = folder.appendingPathComponent("Example Show/Season 01")
+        try FileManager.default.createDirectory(at: season, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = season.appendingPathComponent("Example Show S01E01.mkv")
+        let second = season.appendingPathComponent("Example Show S01E02.mkv")
+        let third = season.appendingPathComponent("Example Show S01E03.mkv")
+        for (index, file) in [first, second, third].enumerated() {
+            try Data(repeating: UInt8(index), count: 1_100_000 + index).write(to: file)
+        }
+        let db = root.appendingPathComponent("Library.sqlite")
+        let store = LibraryFolderStore(databaseURL: db)
+        try await store.add(folder)
+        _ = try await store.scan()
+        let defaultsName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let session = LibraryPlaybackSession(defaults: defaults, databaseURL: db)
+        session.savePosition(path: first.path, position: 2350, duration: 2400)
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        session.savePosition(path: second.path, position: 120, duration: 2400)
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        let original = try await store.indexedVideos()
+        let episode1 = try XCTUnwrap(original.first { $0.episodeNumber == 1 })
+        let episode2 = try XCTUnwrap(original.first { $0.episodeNumber == 2 })
+        let episode3 = try XCTUnwrap(original.first { $0.episodeNumber == 3 })
+        let showID = try XCTUnwrap(episode2.showID)
+        XCTAssertTrue(episode1.isWatched)
+        XCTAssertFalse(episode2.isWatched)
+        XCTAssertGreaterThan(try XCTUnwrap(episode2.lastPlayedAt), try XCTUnwrap(episode1.lastPlayedAt))
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: original)?.id, episode2.id)
+        XCTAssertEqual(LibrarySeriesPage.featuredEpisode(in: original, canPlay: { $0.isOnline })?.id, episode2.id)
+        // Folder availability can block every otherwise-present episode.
+        XCTAssertEqual(LibrarySeriesPage.featuredEpisode(in: original, canPlay: { _ in false })?.id, episode2.id)
+        let saved = try await store.saveTrackMetadata(.init(audio: ["English"], subtitles: [], duration: 2400), for: episode2)
+        XCTAssertTrue(saved)
+
+        // Missing records are retained only for the opened detail page.
+        try FileManager.default.removeItem(at: second)
+        _ = try await store.scan()
+        let browse = try await store.indexedVideos()
+        let details = try await store.indexedVideos(includingMissingFor: .show(showID))
+        XCTAssertEqual(Set(browse.map(\.id)), [episode1.id, episode3.id])
+        XCTAssertEqual(Set(details.map(\.id)), [episode1.id, episode2.id, episode3.id])
+        let missing = try XCTUnwrap(details.first { $0.id == episode2.id })
+        XCTAssertTrue(missing.isMissing)
+        XCTAssertEqual(missing.resumePosition, 120)
+        XCTAssertEqual(missing.trackMetadata?.audio, ["English"])
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: browse)?.id, episode3.id)
+        XCTAssertEqual(LibrarySeriesPage.featuredEpisode(in: details, canPlay: { $0.isOnline })?.id, episode3.id)
+
+        // When every file is missing, retain its cached last-played detail.
+        try FileManager.default.removeItem(at: first)
+        try FileManager.default.removeItem(at: third)
+        _ = try await store.scan()
+        let allMissing = try await store.indexedVideos(includingMissingFor: .show(showID))
+        XCTAssertEqual(allMissing.count, 3)
+        XCTAssertTrue(allMissing.allSatisfy(\.isMissing))
+        let fallback = try XCTUnwrap(LibrarySeriesPage.featuredEpisode(in: allMissing, canPlay: { $0.isOnline }))
+        XCTAssertEqual(fallback.id, episode2.id)
+        XCTAssertEqual(fallback.resumePosition, 120)
+        XCTAssertEqual(fallback.trackMetadata?.audio, ["English"])
+    }
+
+    @MainActor
     func testUnavailableDetailsRetainKnownMetadataAndRestorePlayback() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let folder = root.appendingPathComponent("Videos")

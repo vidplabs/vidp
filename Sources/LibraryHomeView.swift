@@ -984,8 +984,12 @@ struct LibrarySeriesPage: View {
     }
 
     static func featuredEpisode(in episodes: [LibraryFolderStore.IndexedVideo], canPlay: (LibraryFolderStore.IndexedVideo) -> Bool) -> LibraryFolderStore.IndexedVideo? {
-        let progress = LibrarySeriesProgress(episodes)
-        return progress.featured(canPlay: canPlay) ?? progress.featured(canPlay: { _ in true })
+        // Match Home's ordinary browse records for playable progression.
+        // Detail-only missing rows still carry cached metadata and history,
+        // but must not displace an available next episode.
+        let progress = LibrarySeriesProgress(episodes.filter { !$0.isMissing })
+        return progress.featured(canPlay: canPlay)
+            ?? LibrarySeriesProgress(episodes).featured(canPlay: { _ in true })
     }
 
     var body: some View {
