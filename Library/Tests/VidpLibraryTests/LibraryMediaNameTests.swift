@@ -474,6 +474,39 @@ final class LibraryMediaNameTests: XCTestCase {
         XCTAssertTrue(titleWord.languages.isEmpty)
     }
 
+    func testSystemScreenRecordingTimestampIsNotAnEpisodeAirDate() {
+        for filename in [
+            "Screen Recording 2024-04-30 at 9.12.34 PM.mov",
+            "Screen Recording 2024-04-30 at 9.12.34\u{202F}AM.mov",
+            "Screen Recording 2024-04-30 at 21.12.34.mov",
+            "Screen Recording 2024-02-29 at 00:12:34.mp4"
+        ] {
+            let grouping = LibraryLocalGrouping.classify(filename: filename, folders: ["Library"])
+            XCTAssertEqual(grouping.kind, .other, filename)
+            XCTAssertEqual(grouping.name.title, "Screen Recording", filename)
+            XCTAssertNil(grouping.name.airDate, filename)
+            XCTAssertNil(grouping.name.year, filename)
+            XCTAssertNil(grouping.name.season, filename)
+            XCTAssertTrue(grouping.name.episodes.isEmpty, filename)
+            XCTAssertFalse(grouping.name.isExtra, filename)
+        }
+        // Similar titles are not sufficient evidence of a personal capture.
+        let explicit = LibraryLocalGrouping.classify(filename: "Screen Recording S01E01.mkv", folders: ["TV Shows"])
+        XCTAssertEqual(explicit.kind, .episode)
+        XCTAssertEqual(explicit.name.episodes, [1])
+        let dated = LibraryLocalGrouping.classify(filename: "Screen Recording 2024-04-30.mkv", folders: ["TV Shows"])
+        XCTAssertEqual(dated.kind, .episode)
+        XCTAssertEqual(dated.name.airDate, DateComponents(year: 2024, month: 4, day: 30))
+        let broadcast = LibraryLocalGrouping.classify(filename: "Example Broadcast.2024.04.30.mkv", folders: ["Library"])
+        XCTAssertEqual(broadcast.kind, .episode)
+        XCTAssertEqual(broadcast.name.airDate, DateComponents(year: 2024, month: 4, day: 30))
+        let film = LibraryLocalGrouping.classify(filename: "Screen Recording (2024).mov", folders: ["Library"])
+        XCTAssertEqual(film.kind, .movie)
+        XCTAssertEqual(film.name.year, 2024)
+        XCTAssertFalse(MediaNameParser.isSystemScreenRecordingFilename("Screen Recording 2024-04-30 at 9.12.34 PM S01E01.mkv"))
+        XCTAssertFalse(MediaNameParser.isSystemScreenRecordingFilename("Screen Recording 2023-02-29 at 9.12.34 PM.mov"))
+    }
+
     func testHomeVideoCaptureDatesDoNotBecomeAiredEpisodeDates() {
         let filename = "Family Picnic.2024.04.30.mov"
         let personal = MediaNameParser.parse(filename: filename, folders: ["Home Videos", "Family"])

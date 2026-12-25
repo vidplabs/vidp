@@ -39,6 +39,16 @@ extension MediaNameParser {
     private static let datePattern = libraryRegex(
         airDatePrefix + #"((?:19|20)[0-9]{2})[. _-](0[1-9]|1[0-2])[. _-](0[1-9]|[12][0-9]|3[01])"# + airDateEnd
     )
+    // macOS's built-in screen recorder uses an exact, timestamped basename.
+    // A dated show without the complete capture signature is still an episode.
+    private static let systemScreenRecordingPattern = libraryRegex(
+        #"(?i)^Screen\s+Recording\s+(?:19|20)[0-9]{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])\s+at\s+(?:(?:0?[1-9]|1[0-2])[.:][0-5][0-9][.:][0-5][0-9]\s+[AP]M|(?:[01]?[0-9]|2[0-3])[.:][0-5][0-9][.:][0-5][0-9])$"#
+    )
+
+    static func isSystemScreenRecordingFilename(_ filename: String) -> Bool {
+        let basename = (filename as NSString).deletingPathExtension
+        return !matches(systemScreenRecordingPattern, in: basename).isEmpty && episodeDate(basename) != nil
+    }
     private static let xEpisodeListPattern = libraryRegex(
         #"(?i)^(?:(.+?)[. _-]+)??([0-9]{1,2})x([0-9]{1,3})((?:x[0-9]{1,3})+)(?![0-9A-Za-z])"#
     )
@@ -216,7 +226,7 @@ extension MediaNameParser {
         let basename = (untaggedFilename as NSString).deletingPathExtension
         let legacy = parse(filename: untaggedFilename, libraryYearInference: true)
         let captureFolders: Set<String> = ["home video", "home videos", "personal videos", "camera roll"]
-        let personalRecording = folders.contains {
+        let personalRecording = isSystemScreenRecordingFilename(filename) || folders.contains {
             let plain = removeIdentifiers($0).replacingOccurrences(of: #"[._-]+"#, with: " ", options: .regularExpression)
             return captureFolders.contains(plain.trimmingCharacters(in: .whitespaces).lowercased())
         }
