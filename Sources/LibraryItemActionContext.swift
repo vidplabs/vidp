@@ -53,6 +53,57 @@ struct LibraryItemMenuCommand: Identifiable, Equatable {
     }
 }
 
+/// One consistent index read serves all Library routes. Missing members
+/// remain available only for selected detail or complete show actions;
+/// neither ordinary browse nor playback shelves receive extra rows.
+struct LibraryItemRows {
+    typealias Video = LibraryFolderStore.IndexedVideo
+    let members: [Video]
+    let browse: [Video]
+    private let missing: [Video]
+    private let shows: [Int64: [Video]]
+
+    init(_ members: [Video] = []) {
+        self.members = members
+        browse = members.filter { !$0.isMissing }
+        missing = members.filter(\.isMissing)
+        shows = Dictionary(grouping: members.filter { $0.kind == "episode" && $0.showID != nil }) { $0.showID! }
+    }
+
+    func detail(for destination: LibraryDetailDestination?) -> [Video] {
+        let retained = missing.filter { video in
+            switch destination {
+            case .series(let id): return video.kind == "episode" && video.showID == id
+            case .video(let id): return video.id == id
+            case nil: return false
+            }
+        }
+        return browse + retained
+    }
+
+    func action(for selection: LibraryItemSelection, detail destination: LibraryDetailDestination?) -> [Video] {
+        if case .show(let id) = selection {
+            return shows[id] ?? []
+        }
+        return detail(for: destination)
+    }
+
+    @MainActor
+    func refreshOpenShowInfo(_ panel: LibraryItemInfoWindow, selection: LibraryItemSelection,
+                             folders: [LibraryFolderStore.Folder], canPlay: (Video) -> Bool) -> Bool {
+        guard case .show = selection else { return false }
+        guard let context = LibraryItemActionContext(selection: selection, rows: action(for: selection, detail: nil),
+                                                     folders: folders, canPlay: canPlay) else {
+            // No eligible members remain (e.g. hidden/deleted/reclassified).
+            // A stale panel must not continue copying obsolete metadata.
+            panel.close()
+            return false
+        }
+        panel.update(snapshot: context.snapshot())
+        return true
+    }
+}
+
 struct LibraryItemActionContext {
     typealias Video = LibraryFolderStore.IndexedVideo
     let selection: LibraryItemSelection
@@ -63,6 +114,7 @@ struct LibraryItemActionContext {
     let folder: LibraryFolderStore.Folder?
     let commonFolderURL: URL?
     let availableCount: Int
+    let revealWitness: Video?
     let watched: Bool
     let diskActionsEnabled: Bool
 
@@ -88,7 +140,7 @@ struct LibraryItemActionContext {
         }
         return "Hides this item from Vidp Library without deleting the file or watch history. Restore anytime in Library Settings."
     }
-    var canReveal: Bool { isShow ? commonFolderURL != nil && folder?.isAvailable == true && availableCount > 0 : playbackAvailable }
+    var canReveal: Bool { isShow ? commonFolderURL != nil && folder?.isAvailable == true && revealWitness != nil : playbackAvailable }
     var type: String {
         if isShow { return "TV Show" }
         switch exactVideo?.kind {
@@ -125,7 +177,9 @@ struct LibraryItemActionContext {
             commonFolderURL = Self.commonDirectory(videos: episodes, folder: folder)
         }
         playbackAvailable = playbackVideo.map(canPlay) ?? false
-        availableCount = videos.filter(canPlay).count
+        let available = videos.filter { !$0.isMissing && $0.isOnline && canPlay($0) }
+        availableCount = available.count
+        revealWitness = available.first
     }
 
     var availability: String {
@@ -218,9 +272,15 @@ struct LibraryItemActionContext {
         } else {
             let seasons = Set(videos.compactMap(\.seasonNumber))
             if !seasons.isEmpty { append(&details, "Seasons", String(seasons.count)) }
-            append(&details, "Episodes", String(videos.count))
+            // Linked versions are exact records for one logical item. Count
+            // the episode once while retaining every registered file in the
+            // file and watched totals. Unlinked IDs are never guessed.
+            enum EpisodeIdentity: Hashable { case item(Int64), file(Int64) }
+            let episodes = Set(videos.map { $0.itemID.map(EpisodeIdentity.item) ?? .file($0.id) })
+            append(&details, "Episodes", String(episodes.count))
             append(&details, "Year", LibraryDisplayMetadata.series(videos).first { !$0.contains("Season") })
-            append(&details, "Playback", "\(videos.filter(\.isWatched).count) of \(videos.count) watched")
+            let unit = episodes.count == videos.count ? "" : " files"
+            append(&details, "Playback", "\(videos.filter(\.isWatched).count) of \(videos.count)\(unit) watched")
             append(&file, "Files", String(videos.count))
             append(&file, "Location", commonFolderURL.map { ($0.path as NSString).abbreviatingWithTildeInPath })
         }

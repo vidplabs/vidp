@@ -250,6 +250,7 @@ public actor LibraryFolderStore {
         /// Registered, non-excluded media identities sharing the exact item.
         /// Includes retained offline/missing versions, never filename guesses.
         public let linkedVersionCount: Int
+        public let itemID: Int64?
         public let showTitle: String?
         public let showID: Int64?
         public let seasonNumber: Int?
@@ -355,9 +356,12 @@ public actor LibraryFolderStore {
         try await pool().write { try LibraryManualClassificationStore.resetOther(group: id, in: $0) }
     }
 
-    /// Ordinary browse excludes missing and removed files. Only a currently
-    /// selected known detail may retain its missing rows during scanner grace.
-    public func indexedVideos(includingMissingFor scope: DetailScope? = nil) async throws -> [IndexedVideo] {
+    /// Ordinary browse excludes missing and removed files. A known detail
+    /// may retain its missing rows during scanner grace. The Library shell
+    /// also requests complete show members in this same index snapshot for
+    /// whole-show metadata and consent, never for additional browse cards.
+    public func indexedVideos(includingMissingFor scope: DetailScope? = nil,
+                              includingMissingShowMembers: Bool = false) async throws -> [IndexedVideo] {
         let videoID: Int64?
         let showID: Int64?
         switch scope {
@@ -387,7 +391,7 @@ public actor LibraryFolderStore {
                     WHERE \(LibraryManualClassificationStore.eligibleMembership) AND i.kind = 'episode'
                     GROUP BY i.show_id
                 )
-                SELECT m.id, m.folder_id, m.rel_path, m.added_at, m.finder_added_at, m.state, i.title, i.kind,
+                SELECT m.id, m.item_id, m.folder_id, m.rel_path, m.added_at, m.finder_added_at, m.state, i.title, i.kind,
                        coalesce(lv.version_count, 1) AS linked_version_count,
                        i.year, i.genres, i.match_state, i.show_id, i.season_number, i.episode_number, s.title AS show_title,
                        s.year AS show_year, s.genres AS show_genres, m.duration AS media_duration,
@@ -399,17 +403,17 @@ public actor LibraryFolderStore {
                 LEFT JOIN playback_state p ON p.media_file_id = m.id
                 LEFT JOIN linked_versions lv ON lv.item_id = m.item_id
                 LEFT JOIN show_playback sp ON sp.show_id = i.show_id
-                WHERE f.enabled = 1 AND m.user_ignored = 0 AND coalesce(i.user_hidden, 0) = 0
-                  AND coalesce(s.user_hidden, 0) = 0 AND (m.state IN ('present', 'offline')
-                    OR (m.state = 'missing' AND (m.id = ? OR (i.kind = 'episode' AND i.show_id = ?))))
+                WHERE \(LibraryManualClassificationStore.eligibleMembership)
+                  AND (m.state IN ('present', 'offline') OR (m.state = 'missing'
+                    AND (m.id = ? OR (i.kind = 'episode' AND (i.show_id = ? OR (? AND i.show_id IS NOT NULL))))))
                 ORDER BY m.added_at DESC, m.id DESC
-                """, arguments: [videoID, showID])
+                """, arguments: [videoID, showID, includingMissingShowMembers])
             return rows.map { row in
                 let path: String = row["rel_path"]
                 let genres: String? = row["genres"]
                 return IndexedVideo(id: row["id"], folderID: row["folder_id"], relativePath: path,
                     title: (row["title"] as String?) ?? ((path as NSString).lastPathComponent as NSString).deletingPathExtension,
-                    kind: row["kind"], linkedVersionCount: row["linked_version_count"], showTitle: row["show_title"], showID: row["show_id"],
+                    kind: row["kind"], linkedVersionCount: row["linked_version_count"], itemID: row["item_id"], showTitle: row["show_title"], showID: row["show_id"],
                     seasonNumber: row["season_number"], episodeNumber: row["episode_number"], year: row["year"], showYear: row["show_year"],
                     addedAt: Date(timeIntervalSince1970: row["added_at"]),
                     finderAddedAt: (row["finder_added_at"] as Double?).map(Date.init(timeIntervalSince1970:)),

@@ -275,6 +275,7 @@ struct LibraryHomeView: View {
     let canPlay: (LibraryFolderStore.IndexedVideo) -> Bool
     let isScanning: Bool
     let allFoldersOffline: Bool
+    var allShowVideos: [LibraryFolderStore.IndexedVideo]? = nil
     @Environment(\.colorScheme) private var scheme
 
     static func emptyMessage(hasFolders: Bool, isScanning: Bool, allFoldersOffline: Bool) -> String {
@@ -382,12 +383,12 @@ struct LibraryHomeView: View {
             }
             }
             TimelineView(.everyMinute) { context in
-                let entries = LibraryRecentWindow(now: context.date).flattenedEntries(from: videos)
+                let entries = LibraryRecentWindow(now: context.date).flattenedEntries(from: videos, allVideos: allShowVideos)
                 posterShelf("Recently Added", entries: entries, emptyMessage: "No recent additions.", destination: .recentlyAdded)
             }
             posterShelf("Movies", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "movie" }),
                         emptyMessage: "No movies yet.", destination: .movies)
-            posterShelf("TV Shows", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "episode" }),
+            posterShelf("TV Shows", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "episode" }, allVideos: allShowVideos),
                         emptyMessage: "No TV shows yet.", destination: .tvShows)
             posterShelf("Other Videos", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "other" }),
                         emptyMessage: "No other videos yet.", destination: .otherVideos)
@@ -1012,19 +1013,19 @@ struct LibraryRecentWindow {
         return addedAt >= startOfThisMonth ? .earlierThisMonth : .lastMonth
     }
 
-    func entries(from videos: [LibraryFolderStore.IndexedVideo]) -> [Shelf: [LibraryPosterEntry]] {
+    func entries(from videos: [LibraryFolderStore.IndexedVideo], allVideos: [LibraryFolderStore.IndexedVideo]? = nil) -> [Shelf: [LibraryPosterEntry]] {
         let sorted = videos.filter { shelf(for: $0.recentAddedAt) != nil }.sorted { lhs, rhs in
             lhs.recentAddedAt == rhs.recentAddedAt ? lhs.id > rhs.id : lhs.recentAddedAt > rhs.recentAddedAt
         }
         var rows: [Shelf: [LibraryPosterEntry]] = [:]
-        for entry in LibraryPosterEntry.grouped(sorted, allVideos: videos) {
+        for entry in LibraryPosterEntry.grouped(sorted, allVideos: allVideos ?? videos) {
             if let shelf = shelf(for: entry.video.recentAddedAt) { rows[shelf, default: []].append(entry) }
         }
         return rows
     }
 
-    func flattenedEntries(from videos: [LibraryFolderStore.IndexedVideo]) -> [LibraryPosterEntry] {
-        let rows = entries(from: videos)
+    func flattenedEntries(from videos: [LibraryFolderStore.IndexedVideo], allVideos: [LibraryFolderStore.IndexedVideo]? = nil) -> [LibraryPosterEntry] {
+        let rows = entries(from: videos, allVideos: allVideos)
         return Shelf.allCases.flatMap { rows[$0, default: []] }
     }
 }
@@ -1039,10 +1040,11 @@ struct LibraryRecentlyAddedView: View {
     var titleFilter = LibraryTitleFilter()
     var filterField: AnyView? = nil
     var emptyLibraryAction: AnyView? = nil
+    var allShowVideos: [LibraryFolderStore.IndexedVideo]? = nil
 
     var body: some View {
         TimelineView(.everyMinute) { context in
-            let rows = LibraryRecentWindow(now: context.date).entries(from: videos)
+            let rows = LibraryRecentWindow(now: context.date).entries(from: videos, allVideos: allShowVideos)
             ScrollView {
                 VStack(alignment: .leading, spacing: LibrarySpacing.sectionGap) {
                     ForEach(LibraryRecentWindow.Shelf.allCases) { shelf in

@@ -230,8 +230,8 @@ private struct LibraryShellContent: View {
     let browseChromePolicy: LibraryBrowseChromePolicy
     @State private var navigation = LibraryNavigation()
     @State private var folders: [LibraryFolderStore.Folder] = []
-    @State private var videos: [LibraryFolderStore.IndexedVideo] = []
-    @State private var missingDetailVideos: [LibraryFolderStore.IndexedVideo] = []
+    @State private var indexedRows = LibraryItemRows()
+    @State private var refreshGeneration = UUID()
     @State private var query = ""
     @State private var titleFilter = LibraryTitleFilter()
     @State private var titleFilterFocused = false
@@ -249,6 +249,7 @@ private struct LibraryShellContent: View {
     @StateObject private var edits = LibrarySettingsEdits()
     @State private var itemInfoWindow: LibraryItemInfoWindow?
     @State private var infoGeneration = UUID()
+    @State private var infoSelection: LibraryItemSelection?
     @State private var focusedItem: LibraryItemSelection?
     @State private var toastMessage: String?
     @State private var toastGeneration = UUID()
@@ -309,7 +310,8 @@ private struct LibraryShellContent: View {
     private var contentInset: CGFloat { LibrarySpacing.contentInset(forWindowWidth: windowWidth) }
     private var genreNames: [String] { Set(videos.flatMap(\.genres)).sorted() }
 
-    private var detailVideos: [LibraryFolderStore.IndexedVideo] { videos + missingDetailVideos }
+    private var videos: [LibraryFolderStore.IndexedVideo] { indexedRows.browse }
+    private var detailVideos: [LibraryFolderStore.IndexedVideo] { indexedRows.detail(for: navigation.detail) }
 
     private var activeHeroPosterStyle: LibraryPosterStyle? {
         switch navigation.detail {
@@ -451,12 +453,14 @@ private struct LibraryShellContent: View {
                                 play: play, addFolder: chooseFolder, openPoster: openPoster, openInfo: openInfo, loadTracks: loadTracks, openDestination: selectDestination,
                                 updateContinueWatching: updateContinueWatching, markPortraitWatched: markPortraitWatched,
                                 fileInfo: heroFileInfo, canPlay: canPlay, isScanning: scanner.isScanning,
-                                allFoldersOffline: !folders.isEmpty && folders.allSatisfy { !$0.isAvailable })
+                                allFoldersOffline: !folders.isEmpty && folders.allSatisfy { !$0.isAvailable },
+                                allShowVideos: indexedRows.members)
             } else if navigation.destination == .recentlyAdded {
                 LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openPoster: openPoster,
                                          markPortraitWatched: markPortraitWatched, loadTracks: loadTracks, titleFilter: titleFilter, filterField: AnyView(titleFilterField),
                                          emptyLibraryAction: folders.isEmpty ? AnyView(Button("Add Folder", systemImage: "plus", action: chooseFolder)
-                                            .libraryActionCursor().disabled(!canAddFolder)) : nil)
+                                            .libraryActionCursor().disabled(!canAddFolder)) : nil,
+                                         allShowVideos: indexedRows.members)
                     .background {
                         LibraryV2Theme.canvas(colorScheme).ignoresSafeArea(.container, edges: .top)
                     }
@@ -491,7 +495,7 @@ private struct LibraryShellContent: View {
 
     private var nonHomeContent: some View {
         let displayed = displayedVideos
-        let entries = LibraryPosterEntry.grouped(displayed, allVideos: videos)
+        let entries = LibraryPosterEntry.grouped(displayed, allVideos: indexedRows.members)
         let visibleEntries = titleFilter.entries(entries, for: navigation.destination)
         return LibraryBrowseLayout(spacing: navigation.destination == .search || folder != nil ? LibrarySpacing.sectionGap : LibrarySpacing.headingGap) {
             if navigation.destination == .search {
@@ -990,7 +994,7 @@ private struct LibraryShellContent: View {
     }
 
     private func actionContext(_ selection: LibraryItemSelection) -> LibraryItemActionContext? {
-        LibraryItemActionContext(selection: selection, rows: detailVideos, folders: folders,
+        LibraryItemActionContext(selection: selection, rows: indexedRows.action(for: selection, detail: navigation.detail), folders: folders,
                                  diskActionsEnabled: !diskActionInFlight && !scanner.isScanning && diskMutationAllowed(), canPlay: canPlay)
     }
 
@@ -1248,12 +1252,13 @@ private struct LibraryShellContent: View {
                         NSWorkspace.shared.activateFileViewerSelecting([file])
                     } else { await refresh() }
                 } else if let directory = context.commonFolderURL, let folder = context.folder,
-                          let witness = context.videos.first(where: canPlay),
-                          try await scanner.store.inspectVideo(witness, inspect: { _ in true }) == true,
+                          let witness = context.revealWitness,
+                          let witnessURL = try await scanner.store.inspectVideo(witness, inspect: { $0 }),
                           let current = try await scanner.store.folders().first(where: { $0.id == folder.id && $0.isAvailable && $0.path == folder.path }) {
                     let root = URL(fileURLWithPath: current.path).resolvingSymlinksInPath()
                     let resolved = directory.resolvingSymlinksInPath()
                     guard resolved.path.hasPrefix(root.path == "/" ? "/" : root.path + "/"),
+                          witnessURL.resolvingSymlinksInPath().path.hasPrefix(resolved.path + "/"),
                           (try? resolved.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { return }
                     NSWorkspace.shared.activateFileViewerSelecting([resolved])
                 }
@@ -1266,6 +1271,7 @@ private struct LibraryShellContent: View {
         itemInfoWindow = panel
         let generation = UUID()
         infoGeneration = generation
+        infoSelection = context.selection
         panel.present(snapshot: context.snapshot(),
                       copyMetadata: { copyItemText($0, message: "Copied metadata") },
                       copyFileInfo: { copyItemText($0, message: "Copied file info") },
@@ -1349,6 +1355,8 @@ private struct LibraryShellContent: View {
     }
 
     private func refresh() async {
+        let generation = UUID()
+        refreshGeneration = generation
         do {
             let target = navigation.detail
             let scope: LibraryFolderStore.DetailScope?
@@ -1358,14 +1366,20 @@ private struct LibraryShellContent: View {
             case nil: scope = nil
             }
             let updatedFolders = try await scanner.store.folders()
-            let rows = try await scanner.store.indexedVideos(includingMissingFor: scope)
-            guard !Task.isCancelled, navigation.detail == target else { return }
+            let rows = try await scanner.store.indexedVideos(includingMissingFor: scope, includingMissingShowMembers: true)
+            guard !Task.isCancelled, generation == refreshGeneration, navigation.detail == target else { return }
             folders = updatedFolders
-            missingDetailVideos = rows.filter(\.isMissing)
-            videos = rows.filter { !$0.isMissing }
+            let projection = LibraryItemRows(rows)
+            indexedRows = projection
+            if let panel = itemInfoWindow, panel.window?.isVisible == true,
+               let selection = infoSelection, case .show = selection {
+                if !projection.refreshOpenShowInfo(panel, selection: selection, folders: updatedFolders, canPlay: { video in
+                    video.isOnline && updatedFolders.contains { $0.id == video.folderID && $0.isAvailable }
+                }) { infoSelection = nil }
+            }
             navigation.reconcile(folders: Set(updatedFolders.map(\.id)), needsReviewCount: needsReviewCount)
         } catch {
-            if !Task.isCancelled { errorMessage = error.localizedDescription }
+            if !Task.isCancelled, generation == refreshGeneration { errorMessage = error.localizedDescription }
         }
     }
 }

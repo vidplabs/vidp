@@ -19,7 +19,9 @@ final class LibraryShowWatchedTests: XCTestCase {
         let store = LibraryFolderStore(databaseURL: db)
         try await store.add(folder)
         for (i, name) in filenames.enumerated() {
-            try Data(repeating: UInt8(i + 1), count: 1_100_000 + i).write(to: folder.appendingPathComponent(name))
+            let url = folder.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: UInt8(i + 1), count: 1_100_000 + i).write(to: url)
         }
         _ = try await store.scan()
         // The store remains responsible for migrations. The second connection
@@ -61,10 +63,19 @@ final class LibraryShowWatchedTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(detail.first { $0.id == missing.id }).isMissing)
         XCTAssertEqual(browse.first?.showPlaybackStatus, .mixed)
         let folders = try await store.folders()
-        let home = try XCTUnwrap(LibraryItemActionContext(selection: .show(showID), rows: browse, folders: folders, canPlay: { $0.isOnline }))
+        let projection = LibraryItemRows(try await store.indexedVideos(includingMissingShowMembers: true))
+        let home = try XCTUnwrap(LibraryItemActionContext(selection: .show(showID), rows: projection.action(for: .show(showID), detail: nil), folders: folders, canPlay: { $0.isOnline }))
         XCTAssertEqual(home.commands.first { $0.action == .toggleWatched }?.title, "Mark All Episodes as Watched…")
         XCTAssertNil(LibraryPosterEntry.grouped(browse).first?.portraitStatus)
-        XCTAssertEqual(home.videos.map(\.id), [first.id], "Other item actions keep their existing context")
+        XCTAssertEqual(Set(home.videos.map(\.id)), Set([first.id, missing.id]))
+        XCTAssertEqual(home.snapshot().detailRows.first { $0.label == "Playback" }?.value, "1 of 2 watched")
+        XCTAssertEqual(home.snapshot().detailRows.first { $0.label == "Availability" }?.value, "Partially Available")
+        XCTAssertEqual(home.snapshot().detailRows.first { $0.label == "Episodes" }?.value, "2")
+        XCTAssertEqual(home.snapshot().fileRows.first { $0.label == "Files" }?.value, "2")
+        let complete = try XCTUnwrap(LibraryItemActionContext(selection: .show(showID), rows: detail, folders: folders, canPlay: { $0.isOnline }))
+        XCTAssertEqual(home.snapshot(), complete.snapshot())
+        XCTAssertEqual(home.commands.first { $0.action == .deletePermanently }?.enabled, false, "A missing member must not permit bulk disk mutation")
+
         let plan = try await store.prepareShowWatched(showID, expected: home.videos, nextWatched: !home.watched)
         XCTAssertTrue(plan.nextWatched)
         XCTAssertEqual(plan.title, "Example Show")
