@@ -92,7 +92,20 @@ final class LibraryItemInfoWindowTests: XCTestCase {
     @MainActor
     func testNativeInfoFitsSelectedTabAndKeepsTopAnchor() async throws {
         guard let screen = NSScreen.main else { throw XCTSkip("Native rendering requires a display") }
-        let controller = LibraryItemInfoWindow()
+        // Keep the real SwiftUI fit task suspended while inspecting the
+        // intermediate native geometry. A 40ms sleep cannot guarantee that
+        // XCTest resumes before the production 120ms debounce on a busy Mac.
+        var fitHeld = false
+        var heldRequest: (tab: LibraryItemInfoTab, height: CGFloat)?
+        let controller = LibraryItemInfoWindow(waitBeforeFit: { tab, height in
+            if fitHeld {
+                heldRequest = (tab, height)
+                while fitHeld && !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(120))
+        })
         let window = try XCTUnwrap(controller.window)
         let content = try XCTUnwrap(window.contentView)
         window.alphaValue = 0
@@ -114,11 +127,35 @@ final class LibraryItemInfoWindowTests: XCTestCase {
             print("Info footer \(phase): panel \(content.bounds.height), footer bottom \(footer.maxY), inset \(bottom)")
             XCTAssertEqual(bottom, LibraryItemInfoLayout.contentInset, accuracy: 1, "Footer must stay window-anchored", file: file, line: line)
         }
-        func assertBeforeFit(_ phase: String, previousHeight: CGFloat) async throws {
-            // The real layout switches tabs before the existing 120ms
-            // fitting debounce. Verify the old window's footer stays put.
-            try await Task.sleep(for: .milliseconds(40))
+        func assertBeforeFit(_ phase: String, previousHeight: CGFloat, selecting tab: LibraryItemInfoTab) async throws {
+            let previousNaturalHeight = try XCTUnwrap(controller.measuredNaturalHeight)
+            fitHeld = true
+            heldRequest = nil
+            defer { fitHeld = false }
+            controller.model.tab = tab
+            let deadline = ContinuousClock.now + .seconds(10)
+            // Wait for the actual new tab and its changed row measurement,
+            // not for a presumed amount of elapsed time. The fitter remains
+            // blocked even if the runner does not schedule us promptly.
+            let selectedSegment = LibraryItemInfoTab.allCases.firstIndex(of: tab)
+            func newMeasurementIsHeld() -> Bool {
+                heldRequest?.tab == tab
+                    && heldRequest?.height != previousNaturalHeight
+                    && nativeTabs(in: content)?.selectedSegment == selectedSegment
+            }
+            while !newMeasurementIsHeld() && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+                content.layoutSubtreeIfNeeded()
+            }
+            guard newMeasurementIsHeld() else {
+                XCTFail("Did not observe a suspended fit for the selected tab's measured content")
+                return
+            }
+            // Deliberately outwait the real debounce while the gate is held
+            // to cover the slow-scheduler case that failed on CI.
+            try await Task.sleep(for: .milliseconds(180))
             content.layoutSubtreeIfNeeded()
+            XCTAssertTrue(newMeasurementIsHeld(), "New tab must still be waiting to fit")
             XCTAssertEqual(content.bounds.height, previousHeight, accuracy: 1)
             try assertFooterAtBottom(phase)
         }
@@ -180,8 +217,7 @@ final class LibraryItemInfoWindowTests: XCTestCase {
         let compactHeight = content.bounds.height
         let width = content.bounds.width
         let top = window.frame.maxY
-        controller.model.tab = .file
-        try await assertBeforeFit("Details → File", previousHeight: compactHeight)
+        try await assertBeforeFit("Details → File", previousHeight: compactHeight, selecting: .file)
         try await settle()
         try assertFits()
         let expandedHeight = content.bounds.height
@@ -191,8 +227,7 @@ final class LibraryItemInfoWindowTests: XCTestCase {
         if window.frame.minY > (window.screen ?? screen).visibleFrame.minY + 1 {
             XCTAssertEqual(actualTop, top, accuracy: 1)
         }
-        controller.model.tab = .details
-        try await assertBeforeFit("File → Details", previousHeight: expandedHeight)
+        try await assertBeforeFit("File → Details", previousHeight: expandedHeight, selecting: .details)
         try await settle()
         try assertFits()
         XCTAssertEqual(content.bounds.height, compactHeight, accuracy: 1, "Returning to Details removes long File dead space")
@@ -229,8 +264,7 @@ final class LibraryItemInfoWindowTests: XCTestCase {
         try assertFits()
         XCTAssertGreaterThan(try XCTUnwrap(controller.measuredNaturalHeight), content.bounds.height + 20)
         let cappedHeight = content.bounds.height
-        controller.model.tab = .details
-        try await assertBeforeFit("Capped File → Details", previousHeight: cappedHeight)
+        try await assertBeforeFit("Capped File → Details", previousHeight: cappedHeight, selecting: .details)
         try await settle()
         try assertFits()
         controller.model.tab = .file

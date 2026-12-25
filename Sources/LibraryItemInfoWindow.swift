@@ -121,7 +121,9 @@ final class LibraryItemInfoWindow: NSWindowController, NSWindowDelegate {
     private(set) var measuredNaturalHeight: CGFloat?
     private(set) var measuredFooterFrame: CGRect?
 
-    init() {
+    init(waitBeforeFit: @escaping @MainActor (LibraryItemInfoTab, CGFloat) async -> Void = { _, _ in
+        try? await Task.sleep(for: .milliseconds(120))
+    }) {
         let model = LibraryItemInfoWindowModel()
         self.model = model
         let host = NSHostingController(rootView: LibraryItemInfoContent(model: model))
@@ -142,7 +144,7 @@ final class LibraryItemInfoWindow: NSWindowController, NSWindowDelegate {
             self?.fitContent(height: height)
         }, footerChanged: { [weak self] frame in
             self?.measuredFooterFrame = frame
-        })
+        }, waitBeforeFit: waitBeforeFit)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -243,6 +245,9 @@ private struct LibraryItemInfoContent: View {
     var fitContent: ((CGFloat) -> Void)? = nil
     var footerChanged: ((CGRect) -> Void)? = nil
     var measurementOnly = false
+    var waitBeforeFit: @MainActor (LibraryItemInfoTab, CGFloat) async -> Void = { _, _ in
+        try? await Task.sleep(for: .milliseconds(120))
+    }
     @State private var tabsHeight: CGFloat = 0
     @State private var rowHeight: CGFloat = 0
     @State private var footerHeight: CGFloat = 0
@@ -299,7 +304,7 @@ private struct LibraryItemInfoContent: View {
                 .coordinateSpace(name: "libraryItemInfoContent")
                 .task(id: request) {
                     guard tabsHeight > 0, footerHeight > 0 else { return }
-                    try? await Task.sleep(for: .milliseconds(120))
+                    await waitBeforeFit(request.tab, request.height)
                     guard !Task.isCancelled, request.generation == model.presentationGeneration,
                           request.tab == model.tab else { return }
                     fitContent?(request.height)
