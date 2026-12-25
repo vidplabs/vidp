@@ -4,85 +4,64 @@
 import SwiftUI
 import VidpLibrary
 
-/// Local poster art uses a stable, versioned palette instead of random colors
-/// on each render. A show keeps its art when its featured episode changes.
-struct LibraryPosterStyle: Equatable {
-    private struct Palette {
-        let dark: UInt32
-        let mid: UInt32
-        let accent: UInt32
+/// Shared exact V2 appearance tokens. Native controls continue to use AppKit.
+enum LibraryV2Theme {
+    static func rgb(_ hex: UInt32) -> Color {
+        Color(red: Double((hex >> 16) & 255) / 255,
+              green: Double((hex >> 8) & 255) / 255,
+              blue: Double(hex & 255) / 255)
     }
 
-    private static let palettes: [Palette] = [
-        .init(dark: 0x101C2B, mid: 0x294F78, accent: 0x6DA9CD), // midnight blue
-        .init(dark: 0x20162D, mid: 0x593C80, accent: 0xBD8DCB), // violet
-        .init(dark: 0x142C2B, mid: 0x245B54, accent: 0x70AE98), // jade
-        .init(dark: 0x301A1B, mid: 0x7B3934, accent: 0xDE8D64), // ember
-        .init(dark: 0x25231A, mid: 0x6B5832, accent: 0xD9BB70), // ochre
-        .init(dark: 0x2C1828, mid: 0x713D5E, accent: 0xD58B9F), // rosewood
-        .init(dark: 0x17282F, mid: 0x2B6170, accent: 0x95CBCA), // harbor
-        .init(dark: 0x1B1D30, mid: 0x414F8C, accent: 0x899BCD), // indigo
-        .init(dark: 0x242B20, mid: 0x536A36, accent: 0xB0BD72), // olive
-        .init(dark: 0x2C2018, mid: 0x80563C, accent: 0xE4A36C), // copper
-        .init(dark: 0x1B2633, mid: 0x4E6378, accent: 0xB2C5D7), // slate
-        .init(dark: 0x2C192A, mid: 0x5E376A, accent: 0xC28DB8), // plum
-    ]
+    static func canvas(_ scheme: ColorScheme) -> Color { rgb(scheme == .dark ? 0x161618 : 0xF5F5F7) }
+    static func surface(_ scheme: ColorScheme) -> Color { rgb(scheme == .dark ? 0x1C1C1E : 0xFFFFFF) }
+    static func elevated(_ scheme: ColorScheme) -> Color { rgb(scheme == .dark ? 0x2C2C2E : 0xE8E8ED) }
+    static func hover(_ scheme: ColorScheme) -> Color { rgb(scheme == .dark ? 0x363639 : 0xDFDFE6) }
+    static func primary(_ scheme: ColorScheme) -> Color { scheme == .dark ? .white : rgb(0x1D1D1F) }
+    static func secondary(_ scheme: ColorScheme) -> Color { (scheme == .dark ? Color.white : .black).opacity(0.60) }
+    static func hairline(_ scheme: ColorScheme) -> Color { (scheme == .dark ? Color.white : .black).opacity(0.08) }
+    static func focus(_ scheme: ColorScheme) -> Color { (scheme == .dark ? Color.white.opacity(0.85) : .black.opacity(0.75)) }
+}
 
-    static let backgroundCount = palettes.count * 9
+/// Text-only artwork has a deterministic, title-based five-tone palette.
+/// There is no remote artwork provider and the fallback is not a fake poster.
+struct LibraryPosterStyle: Equatable {
+    static let darkPalette: [UInt32] = [0x242933, 0x242B26, 0x2C2522, 0x232431, 0x292826]
+    static let lightPalette: [UInt32] = [0xE4E7EE, 0xE3EAE5, 0xEDE6E3, 0xE4E5F0, 0xEAE9E6]
+    static let backgroundCount = darkPalette.count
     let backgroundIndex: Int
-    let fontIndex: Int
 
-    init(mediaID: Int64, showID: Int64? = nil) {
-        let identity = UInt64(bitPattern: showID ?? mediaID)
-        // Mix the IDs instead of Swift's process-randomized Hasher; namespaces
-        // keep a movie and a show with the same numeric ID distinct.
-        var seed = identity &+ (showID == nil ? 0x9E3779B97F4A7C15 : 0xD1B54A32D192ED03)
-        seed = (seed ^ (seed >> 30)) &* 0xBF58476D1CE4E5B9
-        seed = (seed ^ (seed >> 27)) &* 0x94D049BB133111EB
-        seed ^= seed >> 31
-        backgroundIndex = Int(seed % UInt64(Self.backgroundCount))
-        fontIndex = Int((seed >> 32) % 4)
+    init(displayTitle: String) {
+        let key = displayTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Exact 32-bit FNV-1a over normalized UTF-8, stable across launches.
+        var hash: UInt32 = 0x811C9DC5
+        for byte in key.utf8 {
+            hash ^= UInt32(byte)
+            hash = hash &* 0x01000193
+        }
+        backgroundIndex = Int(hash % UInt32(Self.backgroundCount))
     }
 
     init(video: LibraryFolderStore.IndexedVideo) {
-        self.init(mediaID: video.id, showID: video.kind == "episode" ? video.showID : nil)
+        self.init(displayTitle: video.showTitle ?? video.title)
     }
 
-    func titleFont(size: CGFloat) -> Font {
-        let design: Font.Design = [.default, .serif, .rounded, .monospaced][fontIndex]
-        return .system(size: size, weight: .bold, design: design)
-    }
+    func titleFont(size: CGFloat) -> Font { .system(size: size, weight: .semibold) }
 
-    private static func color(_ rgb: UInt32) -> Color {
-        Color(red: Double((rgb >> 16) & 255) / 255,
-              green: Double((rgb >> 8) & 255) / 255,
-              blue: Double(rgb & 255) / 255)
-    }
+    private struct Artwork: View {
+        let index: Int
+        @Environment(\.colorScheme) private var scheme
 
-    var background: some View { artwork(glowRadius: 180) }
-
-    var heroBackground: some View {
-        GeometryReader { geometry in
-            artwork(glowRadius: max(180, max(geometry.size.width, geometry.size.height) * 0.8))
+        var body: some View {
+            ZStack {
+                LibraryV2Theme.rgb((scheme == .dark ? LibraryPosterStyle.darkPalette : LibraryPosterStyle.lightPalette)[index])
+                LinearGradient(colors: [.white.opacity(0.05), .black.opacity(0.18)],
+                               startPoint: .top, endPoint: .bottom)
+            }
+            .accessibilityHidden(true)
+            .allowsHitTesting(false)
         }
     }
 
-    private func artwork(glowRadius: CGFloat) -> some View {
-        let palette = Self.palettes[backgroundIndex / 9]
-        let layout = backgroundIndex % 9
-        let start: UnitPoint = [.topLeading, .top, .topTrailing][layout / 3]
-        let end: UnitPoint = [.bottomTrailing, .bottom, .bottomLeading][layout / 3]
-        let glow: UnitPoint = [.topLeading, .trailing, .bottomTrailing][layout % 3]
-        let dark = Self.color(palette.dark)
-        let mid = Self.color(palette.mid)
-        let accent = Self.color(palette.accent)
-        return ZStack {
-            LinearGradient(colors: [mid, dark], startPoint: start, endPoint: end)
-            RadialGradient(colors: [accent.opacity(0.48), .clear], center: glow,
-                           startRadius: 0, endRadius: glowRadius)
-            LinearGradient(colors: [.clear, .black.opacity(0.3)], startPoint: .top, endPoint: .bottom)
-        }
-        .accessibilityHidden(true)
-        .allowsHitTesting(false)
-    }
+    var background: some View { Artwork(index: backgroundIndex) }
+    var heroBackground: some View { Artwork(index: backgroundIndex) }
 }

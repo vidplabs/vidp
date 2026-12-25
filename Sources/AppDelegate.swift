@@ -273,9 +273,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let playerItem = appMenu.addItem(withTitle: "Show Player", action: #selector(showLibraryPlayer), keyEquivalent: "")
         playerItem.target = self
         playerItem.image = menuIcon("play.rectangle")
-        let librarySettings = appMenu.addItem(withTitle: "Library Settings…", action: #selector(showLibrarySettings), keyEquivalent: "")
-        librarySettings.target = self
-        librarySettings.image = menuIcon("film.stack")
         let removeItem = appMenu.addItem(withTitle: "Remove Vidp\u{2026}", action: #selector(uninstallApp), keyEquivalent: "")
         removeItem.target = self
         removeItem.image = menuIcon("trash")
@@ -455,11 +452,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     @objc private func showSettings() {
-        if hudOverlay?.isFileLoaded == true, NSApp.keyWindow === window {
+        if Self.settingsUsesPlayerPopover(hasCurrentFile: currentFilePath != nil,
+                                           isFileLoaded: hudOverlay?.isFileLoaded == true,
+                                           isMainWindowKey: window != nil && NSApp.keyWindow === window) {
             hudOverlay.toggleSettingsPopover()
         } else {
             showLibrarySettings()
         }
+    }
+
+    /// One Settings command routes to the current playing file's HUD only
+    /// when the actual playback window owns focus.
+    static func settingsUsesPlayerPopover(hasCurrentFile: Bool, isFileLoaded: Bool, isMainWindowKey: Bool) -> Bool {
+        hasCurrentFile && isFileLoaded && isMainWindowKey
     }
 
     @objc private func libraryVolumeChanged(_ notification: Notification) {
@@ -480,7 +485,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         homepageView?.showIdlePlayer()
     }
 
-    @objc private func showLibrarySettings() {
+    private func showLibrarySettings() {
         librarySettingsWindow.show()
     }
 
@@ -807,7 +812,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         default:
             break
         }
-        if menuItem.action == #selector(showSettings) || menuItem.action == #selector(showLibrarySettings) {
+        if menuItem.action == #selector(showSettings) {
             return window != nil && window.attachedSheet == nil && NSApp.modalWindow == nil
         }
         if menuItem.action == #selector(toggleMute) {
@@ -1082,8 +1087,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                 // restores the Library toolbar and the window's visibility.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
                     guard let self, self.deferredLibraryReturn == transition else { return }
-                    if !self.window.styleMask.contains(.fullScreen), self.currentFilePath == nil {
-                        self.restoreDeferredLibrarySize()
+                    if !self.window.styleMask.contains(.fullScreen) {
+                        if self.currentFilePath == nil { self.restoreDeferredLibrarySize() }
+                        self.homepageView.setLibraryFullscreenToolbarSuppressed(false)
                     }
                     self.finishDeferredLibraryReturn()
                 }
@@ -1097,7 +1103,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         savedWindowSize = nil
     }
 
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        homepageView.setLibraryFullscreenToolbarSuppressed(true)
+    }
+
     func windowDidEnterFullScreen(_ notification: Notification) {
+        homepageView.setLibraryFullscreenToolbarSuppressed(true)
         hudOverlay.updateFullscreenControl(isFullscreen: true, showFeedback: true)
         hudOverlay.needsLayout = true
         resumeTrackingFullscreenSpace()
@@ -1122,6 +1133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         // toolbar. Attaching it in fullscreen briefly shows the title-bar
         // window independently of the hidden player window.
         if currentFilePath == nil { restoreDeferredLibrarySize() }
+        homepageView.setLibraryFullscreenToolbarSuppressed(false)
         finishDeferredLibraryReturn()
     }
 
@@ -1140,10 +1152,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         window.alphaValue = 1
     }
 
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        homepageView.setLibraryFullscreenToolbarSuppressed(window.styleMask.contains(.fullScreen))
+    }
+
     // Takes NSWindow, not Notification, or AppKit never calls it — and a mismatch
     // only warns. Kept in the class body so that warning stays the signal.
     func windowDidFailToExitFullScreen(_ window: NSWindow) {
-        if window.styleMask.contains(.fullScreen) { resumeTrackingFullscreenSpace() }
+        let isFullscreen = window.styleMask.contains(.fullScreen)
+        if isFullscreen { resumeTrackingFullscreenSpace() }
+        homepageView.setLibraryFullscreenToolbarSuppressed(isFullscreen)
         finishDeferredLibraryReturn()
     }
 

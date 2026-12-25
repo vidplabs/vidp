@@ -1,0 +1,305 @@
+// SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import AppKit
+import SwiftUI
+import VidpLibrary
+import XCTest
+@testable import Vidp
+
+final class LibraryV2RenderingTests: XCTestCase {
+    @MainActor
+    private func capture(_ view: NSView, name: String) throws {
+        view.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        XCTAssertGreaterThan(data.count, 1000)
+        if let path = ProcessInfo.processInfo.environment["VIDP_DESIGN_QA_DIR"] {
+            try data.write(to: URL(fileURLWithPath: path).appendingPathComponent(name + ".png"))
+        }
+    }
+
+    @MainActor
+    private func render<V: View>(_ view: V, width: CGFloat, height: CGFloat, mode: ColorScheme, name: String) async throws {
+        let host = NSHostingView(rootView: view.frame(width: width, height: height)
+            .environment(\.colorScheme, mode))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: mode == .dark ? .darkAqua : .aqua)
+        window.contentView = host
+        window.alphaValue = 0
+        window.orderBack(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(80))
+        try capture(host, name: name)
+    }
+
+    @MainActor
+    func testDetailFactsAlignShortColumnsWithWrappedSubtitles() throws {
+        func field(_ text: String, color: Color) -> some View {
+            Text(text).font(.system(size: 12))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(color)
+        }
+        let grid = LazyVGrid(columns: LibraryDetailFacts.columns(series: true, windowWidth: 1220),
+                             alignment: .leading, spacing: 12) {
+            field("Audio: English", color: Color(red: 1, green: 0, blue: 0))
+            field("Subtitles: English, Hindi, French, Spanish, Japanese, Mandarin Chinese, Italian, Portuguese", color: Color(red: 0, green: 1, blue: 0))
+            field("File: MKV", color: Color(red: 0, green: 0, blue: 1))
+        }
+        .frame(width: 520, height: 150, alignment: .topLeading)
+        .background(.black)
+        let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(ImageRenderer(content: grid).cgImage))
+        func coloredRows(x: Int, channel: Int) -> [Int] {
+            (0..<bitmap.pixelsHigh).filter { y in
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+                let values = [color.redComponent, color.greenComponent, color.blueComponent]
+                return values[channel] > 0.7 && values.enumerated().allSatisfy { $0.offset == channel || $0.element < 0.3 }
+            }
+        }
+        let audio = coloredRows(x: 140, channel: 0)
+        let subtitles = coloredRows(x: 326, channel: 1)
+        let file = coloredRows(x: 514, channel: 2)
+        XCTAssertNotNil(audio.first)
+        XCTAssertNotNil(subtitles.first)
+        XCTAssertNotNil(file.first)
+        XCTAssertEqual(audio.first, subtitles.first)
+        XCTAssertEqual(file.first, subtitles.first)
+        XCTAssertGreaterThan(subtitles.count, audio.count, "The subtitle field really wraps to a taller natural row")
+        XCTAssertGreaterThan(subtitles.count, file.count)
+        XCTAssertEqual(LibraryDetailFacts.columns(series: true, windowWidth: 760).count, 1)
+        XCTAssertEqual(LibraryDetailFacts.columns(series: false, windowWidth: 760).count, 2)
+    }
+
+    @MainActor
+    func testArtworkHoverMagnifiesOnlyInsideFixedAperture() throws {
+        func specimen(hovered: Bool, reduceMotion: Bool, size: CGSize) -> some View {
+            VStack(spacing: 8) {
+                LibraryArtworkViewport(size: size, hovered: hovered, reduceMotion: reduceMotion) {
+                    ZStack {
+                        Color(red: 1, green: 0, blue: 0)
+                        Color.white.frame(width: 2, height: 20).offset(x: 64)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(alignment: .topLeading) {
+                    Color(red: 0, green: 1, blue: 0).frame(width: 16, height: 10).padding(10)
+                }
+                Color(red: 0, green: 0, blue: 1).frame(width: size.width, height: 36)
+            }
+            .padding(8).background(.black)
+        }
+        for size in [LibraryHomeLayout.posterCard, LibraryHomeLayout.continueCard] {
+            func bitmap(_ hovered: Bool, _ motion: Bool) throws -> NSBitmapImageRep {
+                let renderer = ImageRenderer(content: specimen(hovered: hovered, reduceMotion: motion, size: size))
+                renderer.scale = 4
+                return NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+            }
+            let normal = try bitmap(false, false)
+            let hover = try bitmap(true, false)
+            let reduced = try bitmap(true, true)
+            XCTAssertEqual(normal.pixelsWide, hover.pixelsWide)
+            XCTAssertEqual(normal.pixelsHigh, hover.pixelsHigh)
+            // At the top, outer margin, stationary overlay, and external
+            // label, every pixel remains identical to the unhovered specimen.
+            func crop(_ bitmap: NSBitmapImageRep, _ rect: CGRect) throws -> Data {
+                let cg = try XCTUnwrap(bitmap.cgImage)
+                return try XCTUnwrap(NSBitmapImageRep(cgImage: try XCTUnwrap(cg.cropping(to: rect)))
+                    .representation(using: .png, properties: [:]))
+            }
+            let width = CGFloat(normal.pixelsWide), height = CGFloat(normal.pixelsHigh)
+            let regions = [
+                CGRect(x: 0, y: 0, width: width, height: 32),
+                CGRect(x: 0, y: 32, width: 32, height: height - 32),
+                CGRect(x: 72, y: 72, width: 64, height: 40),
+                CGRect(x: 0, y: (size.height + 16) * 4, width: width, height: 36 * 4)
+            ]
+            for region in regions { XCTAssertEqual(try crop(normal, region), try crop(hover, region)) }
+            let all = CGRect(x: 0, y: 0, width: width, height: height)
+            XCTAssertNotEqual(try crop(normal, all), try crop(hover, all), "Embedded artwork actually zooms")
+            XCTAssertEqual(try crop(normal, all), try crop(reduced, all), "Reduce Motion leaves geometry unchanged")
+        }
+    }
+
+    @MainActor
+    func testUnfilledCardSlotAndPlayFirstPlaybackStrip() throws {
+        for mode: ColorScheme in [.dark, .light] {
+            let glyphColor = LibraryV2Theme.primary(mode).opacity(0.85)
+            for (symbol, pointSize) in [("ellipsis", 15.0), ("film", 13.0), ("tv", 13.0)] {
+                let renderer = ImageRenderer(content: LibraryCardSlotIcon(symbol: symbol, pointSize: pointSize, foreground: glyphColor))
+                renderer.scale = 4
+                let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+                XCTAssertEqual(bitmap.pixelsWide, 96)
+                XCTAssertEqual(bitmap.pixelsHigh, 80)
+                // Corners are completely transparent, not a visible scrim.
+                for point in [(4, 4), (92, 4), (4, 76), (92, 76)] {
+                    XCTAssertLessThan(try XCTUnwrap(bitmap.colorAt(x: point.0, y: point.1)).alphaComponent, 0.01)
+                }
+            }
+        }
+        let renderer = ImageRenderer(content: LibraryWidePlaybackStrip(progress: 0.5, playbackTime: "18m left", unavailable: false))
+        renderer.scale = 4
+        let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+        XCTAssertEqual(bitmap.pixelsHigh, 88)
+        XCTAssertLessThan(try XCTUnwrap(bitmap.colorAt(x: 4, y: 4)).alphaComponent, 0.01)
+        // Play glyph is taller than, and precedes, the four-point track.
+        let heights = (0..<bitmap.pixelsWide).map { x in
+            (0..<bitmap.pixelsHigh).filter { y in (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.5 }.count
+        }
+        let trackPixels = Int(LibraryCardProgressTrack.height * renderer.scale)
+        let firstPlay = try XCTUnwrap(heights.firstIndex(where: { $0 > trackPixels + 2 }))
+        let trackStart = try XCTUnwrap((firstPlay..<heights.count).first(where: { x in
+            x + 60 < heights.count && heights[x...x+60].allSatisfy { $0 > 5 && $0 <= trackPixels + 1 }
+        }))
+        XCTAssertLessThan(firstPlay, trackStart)
+        XCTAssertGreaterThanOrEqual(firstPlay, 8 * 4)
+    }
+
+    @MainActor
+    func testExactArtworkFootprintPaletteAndNativeV2Surfaces() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("QA Movies")
+        let season = folder.appendingPathComponent("QA Series/Season 01")
+        try FileManager.default.createDirectory(at: season, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        // Select one synthetic display title for each normalized FNV palette.
+        var titles: [Int: String] = [:]
+        for i in 1...100 {
+            let title = "Fixture Movie \(i)"
+            titles[LibraryPosterStyle(displayTitle: title).backgroundIndex] = title
+        }
+        XCTAssertEqual(titles.count, 5)
+        let movies = (0..<5).map { folder.appendingPathComponent(titles[$0]! + " (2017).mkv") }
+        let episodes = (1...4).map { season.appendingPathComponent("QA Series S01E0\($0) - Episode Name \($0).mkv") }
+        for (i, url) in (movies + episodes).enumerated() {
+            try Data(repeating: UInt8(i), count: 1_100_000 + i).write(to: url)
+        }
+        let db = root.appendingPathComponent("Library.sqlite")
+        let store = LibraryFolderStore(databaseURL: db)
+        try await store.add(folder)
+        _ = try await store.scan()
+        for row in try await store.indexedVideos() {
+            _ = try await store.saveTrackMetadata(.init(audio: ["English", "Hindi"], subtitles: ["English"], duration: 9840), for: row)
+        }
+        let defaultsName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let session = LibraryPlaybackSession(defaults: defaults, databaseURL: db)
+        for url in movies.prefix(3) + episodes.prefix(1) {
+            session.savePosition(path: url.path, position: 1200, duration: 9840)
+            await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+        }
+        let rows = try await store.indexedVideos()
+        let availableFolders = try await store.folders()
+        let folderID = try XCTUnwrap(availableFolders.first?.id)
+        let movieRows = rows.filter { $0.kind == "movie" }.sorted {
+            LibraryPosterStyle(video: $0).backgroundIndex < LibraryPosterStyle(video: $1).backgroundIndex
+        }
+        XCTAssertEqual(Set(movieRows.map { LibraryPosterStyle(video: $0).backgroundIndex }).count, 5)
+        let movie = try XCTUnwrap(movieRows.first)
+        let showID = try XCTUnwrap(rows.first(where: { $0.kind == "episode" })?.showID)
+        let series = LibraryPosterEntry.episodes(rows, showID: showID)
+        XCTAssertEqual(series.count, 4)
+        let episode = try XCTUnwrap(series.first)
+        XCTAssertEqual(LibrarySpacing.contentInset(forWindowWidth: 1032), 40)
+        XCTAssertEqual(LibrarySpacing.contentInset(forWindowWidth: 1031), 24)
+        XCTAssertEqual(LibraryHomeLayout.minimumWindowSize.width, 760)
+        XCTAssertEqual(LibraryHomeLayout.posterFootprint, CGSize(width: 168, height: 296))
+        XCTAssertEqual(LibraryHomeLayout.continueCard, CGSize(width: 294, height: 196))
+        XCTAssertTrue(try XCTUnwrap(LibraryVideoCard.portraitMetadata(video: movie, seriesMetadata: nil)).hasPrefix("2017"))
+
+        // Actual local-only and synthetic enriched artwork use the same footprint.
+        let dummy = NSImage(size: NSSize(width: 168, height: 252), flipped: false) { rect in
+            NSColor.systemBlue.setFill(); rect.fill(); return true
+        }
+        for mode: ColorScheme in [.dark, .light] {
+            let suffix = mode == .dark ? "dark" : "light"
+            let grid = HStack(alignment: .top, spacing: 20) {
+                ForEach(movieRows) { row in
+                    LibraryVideoCard(video: row, portraitStatus: .new, showType: true) {}
+                }
+            }.padding(.horizontal, 40).frame(height: 320, alignment: .top)
+                .background(LibraryV2Theme.canvas(mode))
+            try await render(grid, width: 1000, height: 320, mode: mode, name: "v2-five-palettes-" + suffix)
+            let fallback = NSHostingView(rootView: LibraryVideoCard(video: movie, showType: false) {})
+            let enriched = NSHostingView(rootView: LibraryVideoCard(video: movie, showType: false, posterArtwork: Image(nsImage: dummy)) {})
+            XCTAssertEqual(fallback.fittingSize, LibraryHomeLayout.posterFootprint)
+            XCTAssertEqual(enriched.fittingSize, LibraryHomeLayout.posterFootprint)
+            let pair = HStack(alignment: .top, spacing: 20) {
+                LibraryVideoCard(video: movie, showType: false) {}
+                LibraryVideoCard(video: movie, showType: false, posterArtwork: Image(nsImage: dummy)) {}
+            }.background(LibraryV2Theme.canvas(mode))
+            try await render(pair, width: 356, height: 296, mode: mode, name: "v2-fallback-enriched-" + suffix)
+
+            let scanner = LibraryScanActions(store: store)
+            for (destination, query, width, name) in [
+                (LibraryDestination.home, "", CGFloat(1220), "home"),
+                (.home, "", 760, "home-narrow"),
+                (.search, "Fixture", 1220, "search-results"),
+                (.search, "No Such Video", 1220, "search-empty"),
+                (.folder(folderID), "", 1220, "folder-online"),
+                (.folder(folderID), "", 760, "folder-narrow"),
+            ] {
+                let shell = LibraryWindowShellView(playerContainer: NSView(), scanner: scanner, startLocation: .library,
+                                                  initialDestination: destination, initialSearchQuery: query) { _ in XCTFail("Render cannot play") }
+                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 720),
+                                      styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.titleVisibility = .hidden
+                window.titlebarAppearsTransparent = true
+                window.appearance = NSAppearance(named: mode == .dark ? .darkAqua : .aqua)
+                window.contentView = shell
+                window.alphaValue = 0
+                window.orderBack(nil)
+                defer { window.close() }
+                try await Task.sleep(for: .milliseconds(220))
+                try capture(shell, name: "v2-" + name + "-" + suffix)
+            }
+
+            let moviePage = LibraryMoviePage(video: movie, heroHeight: .constant(0), scrollOffset: .constant(0),
+                canPlay: { $0.isOnline }, play: { _ in XCTFail("Render cannot play") }, back: {}, loadTracks: { $0.trackMetadata },
+                markWatched: { _,_ in }, fileInfo: { _ in ["MKV", "1.1 MB", "~/QA"] }, availabilityReason: { _ in nil })
+            try await render(moviePage, width: 1000, height: 720, mode: mode, name: "v2-movie-" + suffix)
+            let seriesPage = LibrarySeriesPage(episodes: series, heroHeight: .constant(0), scrollOffset: .constant(0),
+                canPlay: { $0.isOnline }, play: { _ in XCTFail("Render cannot play") }, back: {}, loadTracks: { $0.trackMetadata },
+                markWatched: { _,_ in }, fileInfo: { _ in ["MKV", "1.1 MB", "~/QA"] }, availabilityReason: { _ in nil })
+            try await render(seriesPage, width: 1000, height: 720, mode: mode, name: "v2-series-" + suffix)
+            let landscape = HStack(spacing: 20) {
+                LibraryVideoCard.continueWatching(video: episode, title: "Episode 1", hasMenu: true, showType: false,
+                    episodeHoverRows: ["Episode Name 1", "Audio: English, Hindi"]) {}
+                LibraryVideoCard.continueWatching(video: episode, title: "Episode 1", hasMenu: true, showType: false, canPlay: false) {}
+            }.background(LibraryV2Theme.canvas(mode))
+            try await render(landscape, width: 608, height: 196, mode: mode, name: "v2-hover-unavailable-" + suffix)
+        }
+
+        // Synthetic unavailable bookmark in this test-only database, without
+        // disconnecting or modifying any user volume or files.
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        process.arguments = [db.path, "UPDATE library_folder SET bookmark = X'' WHERE id = \(folderID)"]
+        try process.run(); process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        let unavailableFolders = try await store.folders()
+        XCTAssertFalse(try XCTUnwrap(unavailableFolders.first).isAvailable)
+        for mode: ColorScheme in [.dark, .light] {
+            let scanner = LibraryScanActions(store: store)
+            let shell = LibraryWindowShellView(playerContainer: NSView(), scanner: scanner, startLocation: .library,
+                                              initialDestination: .folder(folderID)) { _ in XCTFail("Unavailable cannot play") }
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1220, height: 720),
+                                  styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.appearance = NSAppearance(named: mode == .dark ? .darkAqua : .aqua)
+            window.contentView = shell
+            window.alphaValue = 0
+            window.orderBack(nil)
+            defer { window.close() }
+            try await Task.sleep(for: .milliseconds(220))
+            try capture(shell, name: "v2-folder-offline-" + (mode == .dark ? "dark" : "light"))
+        }
+    }
+}

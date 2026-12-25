@@ -9,6 +9,48 @@ import XCTest
 
 final class LibraryWindowShellTests: XCTestCase {
     @MainActor
+    func testLibraryToolbarSuppressionKeepsFullscreenContentAndWindowedRestorationIndependent() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scanner = LibraryScanActions(store: LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite")))
+        let shell = LibraryWindowShellView(playerContainer: NSView(), scanner: scanner, startLocation: .library) { _ in }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1220, height: 720),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        defer { window.close() }
+        window.isReleasedWhenClosed = false
+        window.titlebarAppearsTransparent = true
+        window.minSize = NSSize(width: 400, height: 260)
+        window.contentView = shell
+        let toolbar = try XCTUnwrap(window.toolbar)
+        XCTAssertTrue(toolbar.items.isEmpty)
+        let originalFrame = window.frame.size
+        shell.setLibraryFullscreenToolbarSuppressed(true)
+        XCTAssertNil(window.toolbar)
+        XCTAssertEqual(window.minSize.width, LibraryHomeLayout.minimumWindowSize.width)
+        XCTAssertEqual(window.frame.size, originalFrame)
+        shell.showLibrary()
+        XCTAssertNil(window.toolbar, "Library navigation must not remount empty fullscreen toolbar")
+        shell.setPlaybackActive(true)
+        XCTAssertNil(window.toolbar)
+        XCTAssertEqual(window.minSize.width, 400)
+        shell.setPlaybackActive(false)
+        XCTAssertNil(window.toolbar, "Playback ending inside Library fullscreen stays toolbar-free")
+        XCTAssertEqual(window.minSize.width, LibraryHomeLayout.minimumWindowSize.width)
+        shell.setLibraryFullscreenToolbarSuppressed(false)
+        XCTAssertTrue(window.toolbar === toolbar)
+        XCTAssertEqual(window.minSize.width, LibraryHomeLayout.minimumWindowSize.width)
+        shell.setPlaybackActive(true)
+        XCTAssertEqual(window.minSize.width, 400)
+        shell.setPlaybackActive(false, deferLibraryToolbar: true)
+        shell.setLibraryFullscreenToolbarSuppressed(false)
+        XCTAssertNil(window.toolbar, "Deferred player fullscreen exit must still wait for restoration")
+        shell.finishDeferredLibraryToolbar()
+        XCTAssertTrue(window.toolbar === toolbar)
+    }
+
+    @MainActor
     func testFolderRemovalPublishesRefreshWithoutRescan() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let folder = root.appendingPathComponent("Videos")
@@ -228,7 +270,8 @@ final class LibraryWindowShellTests: XCTestCase {
     @MainActor
     func testHomeGeometryMatchesApprovedPreview() async {
         XCTAssertEqual(LibraryHomeLayout.windowSize, NSSize(width: 1220, height: 720))
-        XCTAssertEqual(LibraryHomeLayout.heroRatio, 16.0 / 9.0)
+        XCTAssertEqual(LibraryHomeLayout.homeHeroHeight, 400)
+        XCTAssertEqual(LibraryHomeLayout.minimumWindowSize.width, 760)
         XCTAssertEqual(LibraryHomeLayout.continueCard, CGSize(width: 294, height: 196))
         XCTAssertEqual(LibraryHomeLayout.posterCard, CGSize(width: 168, height: 252))
         XCTAssertEqual(LibraryHomeLayout.posterCard.width / LibraryHomeLayout.posterCard.height,
@@ -266,7 +309,7 @@ final class LibraryWindowShellTests: XCTestCase {
             guard let color = result.colorAt(x: result.pixelsWide / 2, y: y)?.usingColorSpace(.deviceRGB) else { return false }
             return color.redComponent > 0.8 && color.greenComponent < 0.3
         }
-        XCTAssertEqual(headerRows, Array(16..<68) + Array(92..<120))
+        XCTAssertEqual(headerRows, Array(16..<68) + Array(104..<132))
         let firstRedColumn = (0..<result.pixelsWide).first { x in
             guard let color = result.colorAt(x: x, y: 35)?.usingColorSpace(.deviceRGB) else { return false }
             return color.redComponent > 0.8 && color.greenComponent < 0.3
@@ -354,14 +397,21 @@ final class LibraryWindowShellTests: XCTestCase {
     }
 
     func testGeneratedPosterStyleIsStableAndVaried() {
-        XCTAssertEqual(LibraryPosterStyle.backgroundCount, 108)
-        let movie = LibraryPosterStyle(mediaID: 21)
-        XCTAssertEqual(movie, LibraryPosterStyle(mediaID: 21))
-        XCTAssertEqual(LibraryPosterStyle(mediaID: 22, showID: 9),
-                       LibraryPosterStyle(mediaID: 23, showID: 9))
-        let styles = (1...1500).map { LibraryPosterStyle(mediaID: Int64($0)) }
-        XCTAssertEqual(Set(styles.map(\.backgroundIndex)).count, 108)
-        XCTAssertEqual(Set(styles.map(\.fontIndex)).count, 4)
+        XCTAssertEqual(LibraryPosterStyle.backgroundCount, 5)
+        XCTAssertEqual(LibraryPosterStyle(displayTitle: "Example").backgroundIndex, 4)
+        XCTAssertEqual(LibraryPosterStyle(displayTitle: "Blade Runner 2049").backgroundIndex, 0)
+        XCTAssertEqual(LibraryPosterStyle(displayTitle: "The Matrix").backgroundIndex, 1)
+        XCTAssertEqual(LibraryPosterStyle(displayTitle: "  CAFÉ  ").backgroundIndex, 4)
+        XCTAssertEqual(LibraryPosterStyle(displayTitle: "").backgroundIndex, 1)
+        XCTAssertEqual(LibraryVideoCard.remainingLabel(minutes: 144), "2h 24m left")
+        XCTAssertEqual(LibraryVideoCard.remainingLabel(minutes: 18), "18m left")
+        XCTAssertEqual(LibraryVideoCard.remainingLabel(minutes: 60), "1h left")
+        XCTAssertEqual(LibraryPosterStyle(displayTitle: "Example"), LibraryPosterStyle(displayTitle: " EXAMPLE "))
+        let styles = (1...100).map { LibraryPosterStyle(displayTitle: "Title \($0)") }
+        XCTAssertEqual(Set(styles.map(\.backgroundIndex)).count, 5)
+        XCTAssertEqual(LibraryPosterStyle.darkPalette, [0x242933, 0x242B26, 0x2C2522, 0x232431, 0x292826])
+        XCTAssertEqual(LibraryPosterStyle.lightPalette, [0xE4E7EE, 0xE3EAE5, 0xEDE6E3, 0xE4E5F0, 0xEAE9E6])
+        XCTAssertEqual(LibraryHomeLayout.posterFootprint, CGSize(width: 168, height: 296))
     }
 
     func testVideoCardPillFollowsLibraryClassification() {
@@ -470,7 +520,7 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertTrue(LibraryRecentWindow(now: later).flattenedEntries(from: videos).isEmpty)
         let show = try XCTUnwrap(posters.first { $0.showTitle != nil })
         XCTAssertEqual(show.showTitle, "Example Show")
-        XCTAssertEqual(show.seriesMetadata, ["S1–S2"])
+        XCTAssertEqual(show.seriesMetadata, ["2 Seasons"])
         XCTAssertNil(show.portraitStatus, "One partially played episode must not label the show New or Watched")
 
         var titleFilter = LibraryTitleFilter(query: "sHoW")
@@ -488,9 +538,9 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertEqual(titleFilter.entries(posters, for: .movies).map(\.id), [movie.id])
         titleFilter.clear()
         XCTAssertEqual(titleFilter.entries(posters, for: .recentlyAdded).map(\.id), posters.map(\.id))
-        XCTAssertEqual(LibraryPosterEntry.grouped([show.video], allVideos: videos).first?.seriesMetadata, ["S1–S2"])
+        XCTAssertEqual(LibraryPosterEntry.grouped([show.video], allVideos: videos).first?.seriesMetadata, ["2 Seasons"])
         XCTAssertEqual(LibraryPosterEntry.grouped([show.video]).first?.seriesMetadata,
-                       show.video.seasonNumber.map { ["Season \($0)"] })
+                       show.video.seasonNumber.map { _ in ["1 Season"] })
         guard case .show(let showID) = show.id else { return XCTFail("Expected a series card") }
         let episodes = LibraryPosterEntry.episodes(videos, showID: showID)
         XCTAssertEqual(episodes.map(\.episodeNumber), [1, 3, 7])
@@ -509,7 +559,7 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertEqual(moviePoster.detailDestination, .video(moviePoster.video.id))
         XCTAssertEqual(show.detailDestination, .series(showID))
 
-        XCTAssertEqual(LibraryVideoCard.timeLeft(pilot), "20 min left")
+        XCTAssertEqual(LibraryVideoCard.timeLeft(pilot), "20m left")
         XCTAssertEqual(LibrarySeriesPage.episodeCardLabel(pilot), "Episode 3")
         let seriesCard = LibraryVideoCard.continueWatching(video: pilot, title: LibrarySeriesPage.episodeCardLabel(pilot), showType: false) {}
         let homeCard = LibraryVideoCard.continueWatching(video: pilot) {}
@@ -549,23 +599,25 @@ final class LibraryWindowShellTests: XCTestCase {
             let size = CGSize(width: width, height: card.height)
             let rendered = try XCTUnwrap(ImageRenderer(content:
                 LibraryEpisodeHoverDetails(rows: longRows, cardSize: size, centerTitleHeight: 24)
-                    .frame(width: size.width, height: size.height, alignment: .bottomLeading).background(.black)).cgImage)
-            let blank = try XCTUnwrap(ImageRenderer(content: Color.black.frame(width: size.width, height: size.height)).cgImage)
+                    .frame(width: size.width, height: size.height, alignment: .bottomLeading).background(.black)
+                    .environment(\.colorScheme, .dark)).cgImage)
             XCTAssertEqual(rendered.width, Int(width))
             XCTAssertEqual(rendered.height, Int(card.height))
-            func png(_ image: CGImage, region: CGRect) throws -> Data {
-                try XCTUnwrap(NSBitmapImageRep(cgImage: try XCTUnwrap(image.cropping(to: region))).representation(using: .png, properties: [:]))
+            let bitmap = NSBitmapImageRep(cgImage: rendered)
+            let visibleRows = (0..<bitmap.pixelsHigh).filter { y in
+                (0..<bitmap.pixelsWide).contains { x in
+                    guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+                    return max(color.redComponent, color.greenComponent, color.blueComponent) > 0.08
+                }
             }
-            // The two rows live just above the controls (which retain their
-            // 12pt bottom inset), leaving both the center and bottom 30pt clear.
-            for region in [CGRect(x: 0, y: 0, width: width, height: 130), CGRect(x: 0, y: card.height - 30, width: width, height: 30)] {
-                XCTAssertEqual(try png(rendered, region: region), try png(blank, region: region))
-            }
-            XCTAssertNotEqual(try png(rendered, region: CGRect(x: 0, y: 130, width: width, height: card.height - 160)),
-                              try png(blank, region: CGRect(x: 0, y: 130, width: width, height: card.height - 160)))
+            // Exactly bottom42 above the controls; verify actual drawn glyphs,
+            // not PNG byte encoding.
+            XCTAssertGreaterThanOrEqual(try XCTUnwrap(visibleRows.first), 120)
+            XCTAssertLessThan(try XCTUnwrap(visibleRows.last), 154)
+
         }
         XCTAssertEqual(LibraryHeroPlaybackControls.metadataRows(for: pilot).first, ["Season 2 · Episode 3"])
-        XCTAssertEqual(LibraryHeroPlaybackControls.metadataRows(for: pilot).last, ["30m", "20 min left"])
+        XCTAssertEqual(LibraryHeroPlaybackControls.metadataRows(for: pilot).last, ["30m", "20m left"])
         episodeCard.toggleWatched()
         XCTAssertEqual(episodeSelection?.0, [pilot.id])
         XCTAssertEqual(episodeSelection?.1, true)
@@ -837,7 +889,7 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertEqual(sameShow.featured?.video.id, episode4.id, "The same series is represented only once, even with a different hero episode")
         XCTAssertEqual(LibraryHomeView.visibleContinueWatching(in: videos, hero: nil).map(\.video.id), [episode4.id])
         XCTAssertEqual(LibraryHeroPlaybackControls.metadataRows(for: episode4).first, ["Season 1 · Episode 4"])
-        XCTAssertEqual(LibraryHeroPlaybackControls.metadataRows(for: episode4).last, ["40m", "30 min left"])
+        XCTAssertEqual(LibraryHeroPlaybackControls.metadataRows(for: episode4).last, ["40m", "30m left"])
         XCTAssertNil(LibraryHeroPlaybackControls.episodeSubtitle(for: episode4))
         XCTAssertEqual(videos.first { $0.episodeNumber == 3 }?.resumePosition, 1200)
         let currentEpisodeMenu = try XCTUnwrap(LibraryHomeView.continueWatchingPresentation(in: videos, hero: LibraryHomeView.featuredVideo(in: videos)).featured)
@@ -973,9 +1025,10 @@ final class LibraryWindowShellTests: XCTestCase {
     func testTinyPlaybackProgressRendersAsRoundDot() async throws {
         let tiny = 0.01
         XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: 0), 0)
-        XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: tiny), 5)
-        XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: 0.5), 19)
-        XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: 1), 38)
+        XCTAssertEqual(LibraryCardProgressTrack.height, 4)
+        XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: tiny), 4)
+        XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: 0.5), 22)
+        XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: 1), 44)
 
         let renderer = ImageRenderer(content: LibraryCardProgressTrack(progress: tiny).background(.black))
         renderer.scale = 4
@@ -983,10 +1036,12 @@ final class LibraryWindowShellTests: XCTestCase {
         func isWhite(_ x: Int, _ y: Int) -> Bool {
             (bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB)?.redComponent ?? 0) > 0.95
         }
-        XCTAssertTrue(isWhite(10, 10), "The positive fill must have a visibly white center")
+        XCTAssertEqual(bitmap.pixelsWide, 44 * 4)
+        XCTAssertEqual(bitmap.pixelsHigh, 4 * 4)
+        XCTAssertTrue(isWhite(8, 8), "The positive fill must have a visibly white center")
         XCTAssertFalse(isWhite(0, 0), "Its leading corner should stay rounded")
-        XCTAssertFalse(isWhite(19, 0), "Its trailing corner should stay rounded")
-        XCTAssertFalse(isWhite(23, 10), "A tiny value must not fill beyond the end cap")
+        XCTAssertFalse(isWhite(15, 0), "Its trailing corner should stay rounded")
+        XCTAssertFalse(isWhite(19, 8), "A tiny value must not fill beyond the end cap")
     }
 
     @MainActor
@@ -1211,10 +1266,10 @@ final class LibraryWindowShellTests: XCTestCase {
     @MainActor
     func testHeroButtonKeepsHUDHeightWithMoreSidePadding() async {
         for (title, symbol) in [("Resume", "play.fill"), ("Play", "play.fill"), ("Add Folder", "plus")] {
-            let padding: CGFloat = title == "Add Folder" ? 18 : 24
+            let padding: CGFloat = title == "Add Folder" ? 18 : 20
             let button = NSHostingView(rootView: LibraryHeroButton(title: title, symbol: symbol, horizontalPadding: padding, action: {}))
             let text = NSHostingView(rootView: Text(title)
-                .font(.system(size: 15, weight: .semibold)))
+                .font(.system(size: 13, weight: .semibold)))
             let icon = NSHostingView(rootView: Image(systemName: symbol)
                 .font(.system(size: symbol == "play.fill" ? 16 : 14, weight: .semibold)))
             XCTAssertLessThan(icon.fittingSize.width, HUDTopBarLayout.supportIconSize, title)
