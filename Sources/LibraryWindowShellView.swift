@@ -248,8 +248,8 @@ private struct LibraryShellContent: View {
     @State private var errorMessage: String?
     @StateObject private var edits = LibrarySettingsEdits()
     @State private var itemInfoWindow: LibraryItemInfoWindow?
-    @State private var infoGeneration = UUID()
-    @State private var infoSelection: LibraryItemSelection?
+    @State private var openItemInfo: LibraryOpenItemInfo?
+    @State private var infoProbeTask: Task<Void, Never>?
     @State private var focusedItem: LibraryItemSelection?
     @State private var toastMessage: String?
     @State private var toastGeneration = UUID()
@@ -1244,7 +1244,12 @@ private struct LibraryShellContent: View {
     }
 
     private func revealItem(_ selection: LibraryItemSelection) {
-        guard let context = actionContext(selection), context.canReveal else { return }
+        guard let context = actionContext(selection) else { return }
+        revealItem(context)
+    }
+
+    private func revealItem(_ context: LibraryItemActionContext) {
+        guard context.canReveal else { return }
         Task {
             do {
                 if let video = context.exactVideo {
@@ -1269,18 +1274,37 @@ private struct LibraryShellContent: View {
     private func presentItemInfo(_ context: LibraryItemActionContext) {
         let panel = itemInfoWindow ?? LibraryItemInfoWindow()
         itemInfoWindow = panel
-        let generation = UUID()
-        infoGeneration = generation
-        infoSelection = context.selection
+        infoProbeTask?.cancel()
         panel.present(snapshot: context.snapshot(),
                       copyMetadata: { copyItemText($0, message: "Copied metadata") },
                       copyFileInfo: { copyItemText($0, message: "Copied file info") },
-                      showInFinder: { revealItem(context.selection) })
-        guard let video = context.exactVideo, context.playbackAvailable else { return }
-        Task {
+                      showInFinder: {
+                          guard let info = openItemInfo, let currentPanel = itemInfoWindow,
+                                info.isActive(in: currentPanel),
+                                let latest = info.context(in: indexedRows, folders: folders, canPlay: canPlay) else { return }
+                          revealItem(latest)
+                      })
+        let info = LibraryOpenItemInfo(context: context, panel: panel)
+        openItemInfo = info
+        panel.onClose = {
+            infoProbeTask?.cancel()
+            infoProbeTask = nil
+            openItemInfo = nil
+        }
+        probeItemInfo(context, info: info, panel: panel)
+    }
+
+    private func probeItemInfo(_ context: LibraryItemActionContext, info: LibraryOpenItemInfo, panel: LibraryItemInfoWindow) {
+        infoProbeTask?.cancel()
+        infoProbeTask = nil
+        guard let video = context.exactVideo, let probe = info.probe(for: context, panel: panel) else { return }
+        // Sufficient cached technical facts already belong to this version.
+        if let cached = video.trackMetadata, let duration = cached.duration, duration.isFinite, duration > 0,
+           cached.width != nil, cached.videoCodec != nil { return }
+        infoProbeTask = Task {
             let tracks = await loadInfoTracks(video)
-            guard generation == infoGeneration, let latest = actionContext(context.selection) else { return }
-            panel.update(snapshot: latest.snapshot(tracks: tracks))
+            guard !Task.isCancelled, openItemInfo === info else { return }
+            _ = info.apply(tracks, probe: probe, panel: panel, rows: indexedRows, folders: folders, canPlay: canPlay)
         }
     }
 
@@ -1365,17 +1389,26 @@ private struct LibraryShellContent: View {
             case .series(let id): scope = .show(id)
             case nil: scope = nil
             }
+            let requestedInfo = openItemInfo
             let updatedFolders = try await scanner.store.folders()
-            let rows = try await scanner.store.indexedVideos(includingMissingFor: scope, includingMissingShowMembers: true)
+            let rows = try await scanner.store.indexedVideos(includingMissingFor: scope, includingMissingShowMembers: true,
+                                                             retainingInfoVideoID: requestedInfo?.retainedVideoID)
             guard !Task.isCancelled, generation == refreshGeneration, navigation.detail == target else { return }
             folders = updatedFolders
             let projection = LibraryItemRows(rows)
             indexedRows = projection
-            if let panel = itemInfoWindow, panel.window?.isVisible == true,
-               let selection = infoSelection, case .show = selection {
-                if !projection.refreshOpenShowInfo(panel, selection: selection, folders: updatedFolders, canPlay: { video in
-                    video.isOnline && updatedFolders.contains { $0.id == video.folderID && $0.isAvailable }
-                }) { infoSelection = nil }
+            if let panel = itemInfoWindow, let info = openItemInfo, info.isActive(in: panel) {
+                if info === requestedInfo || info.retainedVideoID == requestedInfo?.retainedVideoID {
+                    infoProbeTask?.cancel()
+                    if let latest = info.refresh(panel: panel, rows: projection, folders: updatedFolders, canPlay: { video in
+                        video.isOnline && updatedFolders.contains { $0.id == video.folderID && $0.isAvailable }
+                    }) { probeItemInfo(latest, info: info, panel: panel) }
+                } else {
+                    // A different exact utility was opened while the index
+                    // read awaited. Refresh its own missing identity instead
+                    // of treating its absence in the older scope as deletion.
+                    Task { await refresh() }
+                }
             }
             navigation.reconcile(folders: Set(updatedFolders.map(\.id)), needsReviewCount: needsReviewCount)
         } catch {

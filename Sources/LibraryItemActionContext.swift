@@ -54,7 +54,7 @@ struct LibraryItemMenuCommand: Identifiable, Equatable {
 }
 
 /// One consistent index read serves all Library routes. Missing members
-/// remain available only for selected detail or complete show actions;
+/// remain available only for selected detail, open exact Info or complete show actions;
 /// neither ordinary browse nor playback shelves receive extra rows.
 struct LibraryItemRows {
     typealias Video = LibraryFolderStore.IndexedVideo
@@ -88,20 +88,7 @@ struct LibraryItemRows {
         return detail(for: destination)
     }
 
-    @MainActor
-    func refreshOpenShowInfo(_ panel: LibraryItemInfoWindow, selection: LibraryItemSelection,
-                             folders: [LibraryFolderStore.Folder], canPlay: (Video) -> Bool) -> Bool {
-        guard case .show = selection else { return false }
-        guard let context = LibraryItemActionContext(selection: selection, rows: action(for: selection, detail: nil),
-                                                     folders: folders, canPlay: canPlay) else {
-            // No eligible members remain (e.g. hidden/deleted/reclassified).
-            // A stale panel must not continue copying obsolete metadata.
-            panel.close()
-            return false
-        }
-        panel.update(snapshot: context.snapshot())
-        return true
-    }
+
 }
 
 struct LibraryItemActionContext {

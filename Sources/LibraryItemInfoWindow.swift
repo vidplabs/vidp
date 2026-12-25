@@ -70,7 +70,16 @@ final class LibraryItemInfoWindowModel: ObservableObject {
     }
 
     func update(snapshot: LibraryItemInfoSnapshot) {
+        guard self.snapshot != nil else { return }
         self.snapshot = snapshot
+    }
+
+    func invalidate() {
+        presentationGeneration = UUID()
+        snapshot = nil
+        copyMetadataAction = { _ in }
+        copyFileInfoAction = { _ in }
+        revealAction = {}
     }
 
     func copyMetadata() {
@@ -95,6 +104,15 @@ final class LibraryItemInfoWindowModel: ObservableObject {
 /// the player window. The app menu also disables playback actions while this
 /// independent window owns focus.
 final class LibraryItemInfoNativeWindow: NSWindow {
+    var onNativeClose: (() -> Void)?
+
+    override func close() {
+        // A utility may be configured or reused while hidden; AppKit does
+        // not guarantee a delegate close notification in that state.
+        onNativeClose?()
+        super.close()
+    }
+
     static func isCloseEquivalent(_ event: NSEvent) -> Bool {
         event.type == .keyDown
             && event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command
@@ -120,6 +138,7 @@ final class LibraryItemInfoWindow: NSWindowController, NSWindowDelegate {
     let model: LibraryItemInfoWindowModel
     private(set) var measuredNaturalHeight: CGFloat?
     private(set) var measuredFooterFrame: CGRect?
+    var onClose: (() -> Void)?
 
     init(waitBeforeFit: @escaping @MainActor (LibraryItemInfoTab, CGFloat) async -> Void = { _, _ in
         try? await Task.sleep(for: .milliseconds(120))
@@ -137,6 +156,7 @@ final class LibraryItemInfoWindow: NSWindowController, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         super.init(window: window)
         window.delegate = self
+        window.onNativeClose = { [weak self] in self?.invalidatePresentation() }
         constrainToScreen(window)
         window.setContentSize(LibraryItemInfoLayout.boundedSize(LibraryItemInfoLayout.defaultSize, available: availableContentSize(for: window)))
         window.center()
@@ -192,8 +212,26 @@ final class LibraryItemInfoWindow: NSWindowController, NSWindowDelegate {
     }
 
     func update(snapshot: LibraryItemInfoSnapshot) {
+        guard model.snapshot != nil else { return }
         window?.title = "\(snapshot.title) Info"
         model.update(snapshot: snapshot)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        invalidatePresentation()
+    }
+
+    func invalidateAndClose() {
+        invalidatePresentation()
+        close()
+    }
+
+    private func invalidatePresentation() {
+        guard model.snapshot != nil || onClose != nil else { return }
+        model.invalidate()
+        let callback = onClose
+        onClose = nil
+        callback?()
     }
 
     private func availableContentSize(for window: NSWindow) -> CGSize {

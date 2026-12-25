@@ -114,6 +114,7 @@ final class LibraryShowInfoTests: XCTestCase {
         defer { panel.close() }
         var copiedMetadata: String?, copiedFiles: String?
         panel.configure(snapshot: snapshot, copyMetadata: { copiedMetadata = $0 }, copyFileInfo: { copiedFiles = $0 }, showInFinder: {})
+        let info = LibraryOpenItemInfo(context: show, panel: panel)
         panel.model.tab = .file
         panel.model.copyMetadata(); panel.model.copyFileInfo()
         XCTAssertEqual(copiedMetadata, snapshot.metadataCopyText)
@@ -126,7 +127,7 @@ final class LibraryShowInfoTests: XCTestCase {
         }
         rows = try await projection()
         XCTAssertEqual(Set(rows.browse.map(\.id)), Set([a.id, b.id, c.id]))
-        XCTAssertTrue(rows.refreshOpenShowInfo(panel, selection: selection, folders: folders, canPlay: { $0.isOnline }))
+        XCTAssertNotNil(info.refresh(panel: panel, rows: rows, folders: folders, canPlay: { $0.isOnline }))
         XCTAssertEqual(panel.model.tab, .file, "Open File tab is retained while metadata refreshes")
         XCTAssertEqual(panel.model.snapshot?.detailRows.first { $0.label == "Availability" }?.value, "Available")
         XCTAssertEqual(panel.model.snapshot?.metadataCopyText, try context(rows).snapshot().metadataCopyText)
@@ -141,7 +142,7 @@ final class LibraryShowInfoTests: XCTestCase {
         }
         rows = try await projection()
         XCTAssertTrue(rows.browse.isEmpty)
-        XCTAssertTrue(rows.refreshOpenShowInfo(panel, selection: selection, folders: folders, canPlay: { $0.isOnline }))
+        XCTAssertNotNil(info.refresh(panel: panel, rows: rows, folders: folders, canPlay: { $0.isOnline }))
         XCTAssertEqual(panel.model.snapshot?.status, "Missing")
         XCTAssertFalse(try XCTUnwrap(panel.model.snapshot).canReveal)
         XCTAssertNil(try context(rows).revealWitness)
@@ -149,6 +150,7 @@ final class LibraryShowInfoTests: XCTestCase {
         XCTAssertEqual(panel.model.snapshot?.fileRows.first { $0.label == "Location" }?.value, snapshot.fileRows.first { $0.label == "Location" }?.value)
         _ = try await store.setLibraryHidden(.show(showID), hidden: true)
         rows = try await projection()
-        XCTAssertFalse(rows.refreshOpenShowInfo(panel, selection: selection, folders: folders, canPlay: { $0.isOnline }))
+        XCTAssertNil(info.refresh(panel: panel, rows: rows, folders: folders, canPlay: { $0.isOnline }))
+        XCTAssertNil(panel.model.snapshot)
     }
 }

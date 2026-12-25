@@ -241,6 +241,19 @@ public actor LibraryFolderStore {
         case new, watched, mixed
     }
 
+    /// Identity of one indexed file version, unchanged by playback or
+    /// metadata updates and by temporary unavailability.
+    public struct IndexedFileVersion: Hashable, Sendable {
+        public let id: Int64
+        public let folderID: Int64
+        public let relativePath: String
+        public let addedAt: Date
+        public let size: Int64?
+        public let modifiedAt: Double?
+        public let fingerprint: Data?
+        public let resourceID: Data?
+    }
+
     public struct IndexedVideo: Identifiable, Sendable {
         public let id: Int64
         public let folderID: Int64
@@ -268,6 +281,11 @@ public actor LibraryFolderStore {
         public let fileSize: Int64?
         public let fileModifiedAt: Double?
         public let fileFingerprint: Data?
+        public let fileResourceID: Data?
+        public var fileVersion: IndexedFileVersion {
+            .init(id: id, folderID: folderID, relativePath: relativePath, addedAt: addedAt,
+                  size: fileSize, modifiedAt: fileModifiedAt, fingerprint: fileFingerprint, resourceID: fileResourceID)
+        }
         public let trackMetadata: TrackMetadata?
         public let resumePosition: Double?
         public let playbackDuration: Double?
@@ -361,7 +379,8 @@ public actor LibraryFolderStore {
     /// also requests complete show members in this same index snapshot for
     /// whole-show metadata and consent, never for additional browse cards.
     public func indexedVideos(includingMissingFor scope: DetailScope? = nil,
-                              includingMissingShowMembers: Bool = false) async throws -> [IndexedVideo] {
+                              includingMissingShowMembers: Bool = false,
+                              retainingInfoVideoID: Int64? = nil) async throws -> [IndexedVideo] {
         let videoID: Int64?
         let showID: Int64?
         switch scope {
@@ -395,7 +414,7 @@ public actor LibraryFolderStore {
                        coalesce(lv.version_count, 1) AS linked_version_count,
                        i.year, i.genres, i.match_state, i.show_id, i.season_number, i.episode_number, s.title AS show_title,
                        s.year AS show_year, s.genres AS show_genres, m.duration AS media_duration,
-                       m.size, m.mtime, m.fingerprint, m.audio_langs, m.sub_langs, m.width, m.height, m.video_codec, m.hdr,
+                       m.size, m.mtime, m.fingerprint, m.file_resource_id, m.audio_langs, m.sub_langs, m.width, m.height, m.video_codec, m.hdr,
                        p.position, p.duration, p.last_played_at, p.watched, sp.status AS show_playback_status,
                        p.continue_watching_dismissed_at >= coalesce(p.last_played_at, 0) AS continue_watching_dismissed
                 FROM media_file m JOIN library_folder f ON f.id = m.folder_id
@@ -405,9 +424,9 @@ public actor LibraryFolderStore {
                 LEFT JOIN show_playback sp ON sp.show_id = i.show_id
                 WHERE \(LibraryManualClassificationStore.eligibleMembership)
                   AND (m.state IN ('present', 'offline') OR (m.state = 'missing'
-                    AND (m.id = ? OR (i.kind = 'episode' AND (i.show_id = ? OR (? AND i.show_id IS NOT NULL))))))
+                    AND (m.id = ? OR m.id = ? OR (i.kind = 'episode' AND (i.show_id = ? OR (? AND i.show_id IS NOT NULL))))))
                 ORDER BY m.added_at DESC, m.id DESC
-                """, arguments: [videoID, showID, includingMissingShowMembers])
+                """, arguments: [videoID, retainingInfoVideoID, showID, includingMissingShowMembers])
             return rows.map { row in
                 let path: String = row["rel_path"]
                 let genres: String? = row["genres"]
@@ -420,7 +439,7 @@ public actor LibraryFolderStore {
                     genres: genres.flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
                     showGenres: (row["show_genres"] as String?).flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
                     mediaDuration: row["media_duration"], fileSize: row["size"], fileModifiedAt: row["mtime"],
-                    fileFingerprint: row["fingerprint"], trackMetadata: Self.decodeTracks(row),
+                    fileFingerprint: row["fingerprint"], fileResourceID: row["file_resource_id"], trackMetadata: Self.decodeTracks(row),
                     resumePosition: row["position"], playbackDuration: row["duration"],
                     lastPlayedAt: (row["last_played_at"] as Double?).map(Date.init(timeIntervalSince1970:)),
                     isWatched: (row["watched"] as Bool?) ?? false,
@@ -446,10 +465,10 @@ public actor LibraryFolderStore {
             guard let row = try Row.fetchOne(db, sql: """
                 SELECT m.audio_langs, m.sub_langs, m.duration AS media_duration, m.width, m.height, m.video_codec, m.hdr FROM media_file m JOIN library_folder f ON f.id = m.folder_id
                 LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
-                WHERE m.id = ? AND m.folder_id = ? AND m.rel_path = ? AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND f.enabled = 1
+                WHERE m.id = ? AND m.folder_id = ? AND m.rel_path = ? AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND m.file_resource_id IS ? AND m.added_at = ? AND f.enabled = 1
                 AND m.user_ignored = 0 AND coalesce(i.user_hidden, 0) = 0 AND coalesce(s.user_hidden, 0) = 0
                 AND m.state IN ('present','offline')
-                """, arguments: [video.id, video.folderID, video.relativePath, video.fileSize, video.fileModifiedAt, video.fileFingerprint]) else { return nil }
+                """, arguments: [video.id, video.folderID, video.relativePath, video.fileSize, video.fileModifiedAt, video.fileFingerprint, video.fileResourceID, video.addedAt.timeIntervalSince1970]) else { return nil }
             return Self.decodeTracks(row)
         }
     }
@@ -464,13 +483,14 @@ public actor LibraryFolderStore {
                     width = coalesce(?, width), height = coalesce(?, height), video_codec = coalesce(?, video_codec),
                     hdr = coalesce(?, hdr), probed_at = ?
                 WHERE id = ? AND folder_id = ? AND rel_path = ? AND size IS ? AND mtime IS ? AND fingerprint IS ?
-                  AND user_ignored = 0 AND state = 'present'
+                  AND file_resource_id IS ? AND added_at = ? AND user_ignored = 0 AND state = 'present'
                   AND NOT EXISTS (SELECT 1 FROM item i LEFT JOIN show s ON s.id = i.show_id
                     WHERE i.id = media_file.item_id AND (i.user_hidden = 1 OR s.user_hidden = 1))
                   AND EXISTS(SELECT 1 FROM library_folder WHERE id = media_file.folder_id AND enabled = 1)
                 """, arguments: [audio, subtitles, tracks.duration, tracks.width, tracks.height, tracks.videoCodec, tracks.hdr,
                                     Date().timeIntervalSince1970, video.id, video.folderID,
-                                    video.relativePath, video.fileSize, video.fileModifiedAt, video.fileFingerprint])
+                                    video.relativePath, video.fileSize, video.fileModifiedAt, video.fileFingerprint,
+                                    video.fileResourceID, video.addedAt.timeIntervalSince1970])
             return db.changesCount == 1
         }
     }
@@ -483,9 +503,11 @@ public actor LibraryFolderStore {
                 SELECT f.bookmark, f.is_security_scoped, f.volume_uuid, m.rel_path
                 FROM media_file m JOIN library_folder f ON f.id = m.folder_id
                 LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
-                WHERE m.id = ? AND m.folder_id = ? AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND f.enabled = 1 AND m.user_ignored = 0 AND m.state = 'present'
+                WHERE m.id = ? AND m.folder_id = ? AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND m.file_resource_id IS ? AND m.added_at = ?
+                  AND f.enabled = 1 AND m.user_ignored = 0 AND m.state = 'present'
                   AND coalesce(i.user_hidden, 0) = 0 AND coalesce(s.user_hidden, 0) = 0
-                """, arguments: [video.id, video.folderID, video.fileSize, video.fileModifiedAt, video.fileFingerprint]),
+                """, arguments: [video.id, video.folderID, video.fileSize, video.fileModifiedAt, video.fileFingerprint,
+                                video.fileResourceID, video.addedAt.timeIntervalSince1970]),
                 (row["rel_path"] as String) == video.relativePath else { return nil }
             return (Grant(data: row["bookmark"], scoped: row["is_security_scoped"]), row["volume_uuid"], row["rel_path"])
         }
@@ -502,10 +524,16 @@ public actor LibraryFolderStore {
             let base = root.resolvingSymlinksInPath().standardizedFileURL
             let file = base.appendingPathComponent(relative).resolvingSymlinksInPath().standardizedFileURL
             func matchesVersion() -> Bool {
-                guard let values = try? URL(fileURLWithPath: file.path).resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                guard let values = try? URL(fileURLWithPath: file.path).resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey, .fileResourceIdentifierKey]),
                       values.isRegularFile == true else { return false }
                 guard values.fileSize.map(Int64.init) == video.fileSize,
                       (values.contentModificationDate?.timeIntervalSince1970 ?? 0) == video.fileModifiedAt else { return false }
+                if let resourceID = video.fileResourceID {
+                    let observed: Data?
+                    if let number = values.fileResourceIdentifier as? NSNumber { observed = Data(number.stringValue.utf8) }
+                    else { observed = values.fileResourceIdentifier as? Data }
+                    guard observed == resourceID else { return false }
+                }
                 if let fingerprint = video.fileFingerprint {
                     return LibraryScanWalk.playbackFingerprint(at: file.path) == fingerprint
                 }
@@ -525,9 +553,11 @@ public actor LibraryFolderStore {
                 SELECT EXISTS(SELECT 1 FROM media_file m JOIN library_folder f ON f.id = m.folder_id
                 LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
                 WHERE m.id = ? AND m.folder_id = ? AND m.rel_path = ? AND m.size IS ? AND m.mtime IS ?
-                  AND m.fingerprint IS ? AND f.enabled = 1 AND m.user_ignored = 0 AND m.state = 'present'
+                  AND m.fingerprint IS ? AND m.file_resource_id IS ? AND m.added_at = ?
+                  AND f.enabled = 1 AND m.user_ignored = 0 AND m.state = 'present'
                   AND coalesce(i.user_hidden, 0) = 0 AND coalesce(s.user_hidden, 0) = 0)
-                """, arguments: [video.id, video.folderID, video.relativePath, video.fileSize, video.fileModifiedAt, video.fileFingerprint]) == true
+                """, arguments: [video.id, video.folderID, video.relativePath, video.fileSize, video.fileModifiedAt, video.fileFingerprint,
+                                video.fileResourceID, video.addedAt.timeIntervalSince1970]) == true
         }
         return stillVisible ? result : nil
     }

@@ -26,17 +26,11 @@ extension LibraryTrackDetails {
 /// share work merely because their local row IDs happen to match.
 struct LibraryTrackProbeKey: Hashable, Sendable {
     let store: ObjectIdentifier
-    let id: Int64
-    let folderID: Int64
-    let path: String
-    let size: Int64?
-    let modifiedAt: Double?
-    let fingerprint: Data?
+    let version: LibraryFolderStore.IndexedFileVersion
 
     init(store: LibraryFolderStore, video: LibraryFolderStore.IndexedVideo) {
         self.store = ObjectIdentifier(store)
-        id = video.id; folderID = video.folderID; path = video.relativePath
-        size = video.fileSize; modifiedAt = video.fileModifiedAt; fingerprint = video.fileFingerprint
+        version = video.fileVersion
     }
 }
 

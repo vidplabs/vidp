@@ -627,7 +627,7 @@ private struct LibraryMediaTrackSnapshot {
     let key: String
     let details: LibraryTrackDetails
     static func key(for video: LibraryFolderStore.IndexedVideo, canPlay: Bool) -> String {
-        "\(video.id):\(video.folderID):\(video.relativePath):\(video.isOnline):\(video.fileSize ?? -1):\(video.fileModifiedAt ?? -1):\(video.fileFingerprint?.base64EncodedString() ?? "-"):\(canPlay)"
+        "\(video.id):\(video.folderID):\(video.relativePath):\(video.isOnline):\(video.fileSize ?? -1):\(video.fileModifiedAt ?? -1):\(video.fileFingerprint?.base64EncodedString() ?? "-"):\(video.fileResourceID?.base64EncodedString() ?? "-"):\(video.addedAt.timeIntervalSince1970):\(canPlay)"
     }
     static func value(_ snapshot: Self?, video: LibraryFolderStore.IndexedVideo, canPlay: Bool) -> LibraryTrackDetails? {
         if let snapshot, snapshot.key == key(for: video, canPlay: canPlay) { return snapshot.details }
@@ -656,7 +656,7 @@ struct LibraryHeroPlaybackControls: View {
     private var itemSelection: LibraryItemSelection { continueWatchingEntry.map(LibraryItemSelection.init) ?? .video(video.id) }
     @State private var loadedTracks: (key: String, details: LibraryTrackDetails)?
     private var trackKey: String {
-        "\(video.id):\(video.folderID):\(video.relativePath):\(video.isOnline):\(video.fileSize ?? -1):\(video.fileModifiedAt ?? -1):\(video.fileFingerprint?.base64EncodedString() ?? "-"):\(canPlay)"
+        "\(video.id):\(video.folderID):\(video.relativePath):\(video.isOnline):\(video.fileSize ?? -1):\(video.fileModifiedAt ?? -1):\(video.fileFingerprint?.base64EncodedString() ?? "-"):\(video.fileResourceID?.base64EncodedString() ?? "-"):\(video.addedAt.timeIntervalSince1970):\(canPlay)"
     }
     private var tracks: LibraryTrackDetails? {
         if detailHero { return detailTracks ?? video.trackMetadata }
