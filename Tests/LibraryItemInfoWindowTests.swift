@@ -132,8 +132,24 @@ final class LibraryItemInfoWindowTests: XCTestCase {
             print("Info fit line \(line) tab \(controller.model.tab.rawValue): natural \(natural), actual \(size), expected \(expected), frame \(window.frame), min \(window.contentMinSize)")
             XCTAssertEqual(size.height, expected.height, accuracy: 1, "Panel fits natural selected content, capped by the screen", file: file, line: line)
             let tabs = try XCTUnwrap(nativeTabs(in: content), file: file, line: line)
-            XCTAssertEqual(tabs.bounds.width, size.width - 2 * LibraryItemInfoLayout.contentInset, accuracy: 1, file: file, line: line)
-            XCTAssertEqual(tabs.bounds.height, LibraryItemInfoLayout.tabHeight, accuracy: 1, file: file, line: line)
+            // Native AppKit controls can have decorative frame overhangs; the
+            // visual/layout alignment rect, not the raw bounds, must fill the
+            // allocated SwiftUI slot. Check both edges in window coordinates.
+            let parent = try XCTUnwrap(tabs.superview, file: file, line: line)
+            let alignment = parent.convert(tabs.alignmentRect(forFrame: tabs.frame), to: content)
+            let native = tabs.convert(tabs.bounds, to: content)
+            let expectedLeft = content.bounds.minX + LibraryItemInfoLayout.contentInset
+            let expectedRight = content.bounds.maxX - LibraryItemInfoLayout.contentInset
+            print("Info tabs frame \(native), alignment \(alignment), native insets \(tabs.alignmentRectInsets), parent \(parent.convert(parent.bounds, to: content))")
+            XCTAssertEqual(alignment.minX, expectedLeft, accuracy: 1, file: file, line: line)
+            XCTAssertEqual(alignment.maxX, expectedRight, accuracy: 1, file: file, line: line)
+            XCTAssertEqual(alignment.height, LibraryItemInfoLayout.tabHeight, accuracy: 1, file: file, line: line)
+            XCTAssertTrue(native.insetBy(dx: -1, dy: -1).contains(alignment), "Native hit frame must cover the entire aligned control", file: file, line: line)
+            XCTAssertTrue(content.bounds.insetBy(dx: -1, dy: -1).contains(native), "Native control must remain inside the utility panel", file: file, line: line)
+            for fraction: CGFloat in [0.25, 0.75] {
+                let point = NSPoint(x: alignment.minX + fraction * alignment.width, y: alignment.midY)
+                XCTAssertTrue(tabs.bounds.contains(content.convert(point, to: tabs)), "Both segment centers must be inside the native hit bounds", file: file, line: line)
+            }
             XCTAssertEqual(tabs.selectedSegment, LibraryItemInfoTab.allCases.firstIndex(of: controller.model.tab), file: file, line: line)
             try assertFooterAtBottom("settled \(controller.model.tab.rawValue)", file: file, line: line)
         }

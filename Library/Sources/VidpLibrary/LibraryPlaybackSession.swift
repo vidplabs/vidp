@@ -104,17 +104,28 @@ public final class LibraryPlaybackSession: @unchecked Sendable {
         }
         if !migrated {
             let values = defaults.dictionaryRepresentation()
-            let cleanup = try opened.importLegacy(LegacyPlaybackSnapshot(defaults: values) {
+            let outcome = try opened.importLegacy(LegacyPlaybackSnapshot(defaults: values) {
                 var isDirectory: ObjCBool = false
-                return FileManager.default.fileExists(atPath: $0, isDirectory: &isDirectory) && !isDirectory.boolValue
+                let files = FileManager.default
+                return files.fileExists(atPath: $0, isDirectory: &isDirectory) && !isDirectory.boolValue
+                    && files.isReadableFile(atPath: $0)
             })
-            for key in cleanup {
-                if let previous = values[key] as? NSNumber, previous == defaults.object(forKey: key) as? NSNumber {
-                    defaults.removeObject(forKey: key)
-                }
+            Self.cleanupLegacy(outcome.cleanupKeys, snapshot: values, defaults: defaults)
+            if !outcome.cleanupKeys.isEmpty || !outcome.deferred.isEmpty {
+                NSLog("vidp: Legacy playback reconciliation: %d imported, %d superseded by SQLite, %d permanently removed, %d deferred",
+                      outcome.imported.count, outcome.superseded.count, outcome.permanentlyRemoved.count, outcome.deferred.count)
             }
             migrated = true
         }
         return opened
     }
+
+    /// Only account for the exact numeric snapshot from this defaults suite.
+    /// A later value (or non-numeric/Boolean replacement) remains untouched.
+    static func cleanupLegacy(_ keys: [String], snapshot: [String: Any], defaults: UserDefaults) {
+        for key in keys where LegacyPlaybackSnapshot.sameNumericValue(snapshot[key], defaults.object(forKey: key)) {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
 }

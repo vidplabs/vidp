@@ -38,6 +38,14 @@ final class LibrarySettingsWindow: NSWindowController, NSWindowDelegate {
     private var openingTask: Task<Void, Never>?
     private(set) var measuredNaturalHeight: CGFloat?
 
+    /// Read-only diagnostic of the actual model backing the native Settings
+    /// fit. Invisible test windows do not expose reliable accessibility rows.
+    var visibilityFitState: (generation: UUID, loaded: Bool, refreshing: Bool, failed: Bool,
+                             entries: Set<LibraryFolderStore.VisibilityEntry.ID>, overrides: Set<String>) {
+        (data.generation, data.visibilityLoaded, data.isRefreshing, data.visibilityLoadFailed,
+         Set(data.visibilityEntries.map(\.id)), Set(data.classificationOverrides.map(\.id)))
+    }
+
     init(scanner: LibraryScanActions, suggestedPlaces: (() -> [URL])? = nil) {
         self.scanner = scanner
         let data = LibrarySettingsData(scanner: scanner, suggestionProvider: suggestedPlaces)

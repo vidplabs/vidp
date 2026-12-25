@@ -18,34 +18,110 @@ public struct LibraryPlaybackState: Equatable, Sendable {
 struct LibraryPlaybackStore {
     typealias State = LibraryPlaybackState
 
-    private static let receiptKey = "legacy-playback-import-v1"
+    private static let obsoleteReceiptKey = "legacy-playback-import-v1"
     let pool: DatabasePool
 
-    /// The receipt and imported rows share one transaction. If the caller
-    /// stops before removing defaults, a retry returns the same cleanup keys.
-    func importLegacy(_ snapshot: @autoclosure () -> LegacyPlaybackSnapshot, now: Date = Date()) throws -> [String] {
-        try pool.write { db in
-            if let receipt = try Data.fetchOne(db, sql: "SELECT value FROM settings_kv WHERE key = ?",
-                                              arguments: [Self.receiptKey]) {
-                return try JSONDecoder().decode([String].self, from: receipt)
-            }
+    struct LegacyImportOutcome {
+        var imported: [String] = []
+        var superseded: [String] = []
+        var permanentlyRemoved: [String] = []
+        var deferred: [String] = []
+        var cleanupKeys: [String] { (imported + superseded + permanentlyRemoved).sorted() }
+    }
+
+    /// Each startup reconciles the calling defaults domain's actual snapshot.
+    /// Existing valid SQLite fields (including explicit watched/zero resume
+    /// and subtitle-off) win, while unrecorded fields and new files can import.
+    /// The database transaction itself makes retries idempotent: after a crash
+    /// between commit and defaults cleanup those same fields are authoritative.
+    /// An old v1 database-wide list of key names proves nothing about a new
+    /// defaults domain or changed values, so it must never be used for cleanup.
+    func importLegacy(_ snapshot: LegacyPlaybackSnapshot, now: Date = Date()) throws -> LegacyImportOutcome {
+        let available = Set(snapshot.entries.map(\.path))
+        let entries = snapshot.entries + snapshot.unavailableEntries
+        // Resolve path aliases outside the database transaction. The stored
+        // permanent-removal marker is a path hash only, not former media data.
+        let canonical = Dictionary(uniqueKeysWithValues: entries.map { entry in
+            (entry.path, URL(fileURLWithPath: entry.path).standardizedFileURL.resolvingSymlinksInPath().path)
+        })
+        return try pool.write { db in
             let timestamp = now.timeIntervalSince1970
-            var cleanup: [String] = []
-            for entry in snapshot().entries {
-                let id = try Self.ensureMediaFile(path: entry.path, timestamp: timestamp, in: db)
-                try db.execute(sql: """
-                    INSERT INTO playback_state (media_file_id, position, aid, sid, updated_at,
-                        position_updated_at, aid_updated_at, sid_updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_file_id) DO NOTHING
-                    """, arguments: [id, entry.position ?? 0, entry.audioTrackID, entry.subtitleTrackID, timestamp,
-                        entry.position.map { _ in timestamp }, entry.audioTrackID.map { _ in timestamp },
-                        entry.subtitleTrackID.map { _ in timestamp }])
-                cleanup.append(contentsOf: entry.sourceKeys)
+            var outcome = LegacyImportOutcome()
+            for entry in entries {
+                let keys = [Self.permanentRemovalPathKey(entry.path), Self.permanentRemovalPathKey(canonical[entry.path] ?? entry.path)]
+                if try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM permanent_removal_path_epoch WHERE path_hash IN (?, ?))", arguments: StatementArguments(keys)) == true {
+                    // Legacy path-only values have no generation or file
+                    // fingerprint. A prior explicit permanent deletion wins;
+                    // never attach its old history to a newly acquired file.
+                    // Normal new SQLite playback is unaffected by this rule.
+                    outcome.permanentlyRemoved += entry.sourceKeys
+                    continue
+                }
+                guard available.contains(entry.path) else {
+                    outcome.deferred += entry.sourceKeys
+                    continue
+                }
+                let resolved = try Int64.fetchOne(db, sql: Self.resolvedPathsSQL(count: 1, preferObserved: true, includeUnavailable: true) + "SELECT media_id FROM resolved", arguments: [entry.path])
+                let id: Int64
+                if let resolved {
+                    // Retired scan identities are not safe import targets.
+                    guard try String.fetchOne(db, sql: "SELECT state FROM media_file WHERE id = ?", arguments: [resolved]) != "ignored" else {
+                        outcome.deferred += entry.sourceKeys
+                        continue
+                    }
+                    id = resolved
+                } else {
+                    // An observed replacement with no corresponding row
+                    // cannot safely inherit an older path-only checkpoint.
+                    guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM playback_path_identity WHERE path = ?)", arguments: [entry.path]) != true else {
+                        outcome.deferred += entry.sourceKeys
+                        continue
+                    }
+                    id = try Self.ensureMediaFile(path: entry.path, timestamp: timestamp, in: db)
+                }
+                let existing = try Row.fetchOne(db, sql: """
+                    SELECT position, duration, watched, play_count, last_played_at, aid, sid,
+                           position_updated_at FROM playback_state WHERE media_file_id = ?
+                    """, arguments: [id])
+                let hasPosition: Bool
+                if let existing {
+                    let position: Double = existing["position"]
+                    hasPosition = (existing["watched"] as Bool) || (position.isFinite && position >= 0 &&
+                        ((existing["position_updated_at"] as Double?) != nil || position != 0 ||
+                         (existing["duration"] as Double?) != nil || (existing["last_played_at"] as Double?) != nil ||
+                         (existing["play_count"] as Int) != 0))
+                } else { hasPosition = false }
+                let audio: Int? = existing.flatMap { $0["aid"] as Int? }
+                let subtitle: Int? = existing.flatMap { $0["sid"] as Int? }
+                let position = hasPosition ? nil : entry.position
+                let aid = audio.map { $0 > 0 } == true ? nil : entry.audioTrackID
+                let sid = subtitle.map { $0 >= 0 } == true ? nil : entry.subtitleTrackID
+                if existing == nil {
+                    try db.execute(sql: """
+                        INSERT INTO playback_state (media_file_id, position, aid, sid, updated_at,
+                            position_updated_at, aid_updated_at, sid_updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """, arguments: [id, position ?? 0, aid, sid, timestamp,
+                            position.map { _ in timestamp }, aid.map { _ in timestamp }, sid.map { _ in timestamp }])
+                } else if position != nil || aid != nil || sid != nil {
+                    // Fill only genuinely unrecorded fields, never overwrite
+                    // a more recent checkpoint or invent duration/watched data.
+                    try db.execute(sql: """
+                        UPDATE playback_state SET position = coalesce(?, position), aid = coalesce(?, aid), sid = coalesce(?, sid),
+                            position_updated_at = coalesce(?, position_updated_at), aid_updated_at = coalesce(?, aid_updated_at),
+                            sid_updated_at = coalesce(?, sid_updated_at), updated_at = max(updated_at, ?) WHERE media_file_id = ?
+                        """, arguments: [position, aid, sid, position.map { _ in timestamp }, aid.map { _ in timestamp },
+                            sid.map { _ in timestamp }, timestamp, id])
+                }
+                for key in entry.sourceKeys {
+                    let imported = key.hasPrefix("pos:") ? position != nil : key.hasPrefix("aid:") ? aid != nil : sid != nil
+                    if imported { outcome.imported.append(key) }
+                    else { outcome.superseded.append(key) }
+                }
             }
-            let receipt = try JSONEncoder().encode(cleanup)
-            try db.execute(sql: "INSERT INTO settings_kv (key, value) VALUES (?, ?)",
-                           arguments: [Self.receiptKey, String(decoding: receipt, as: UTF8.self)])
-            return cleanup
+            // This obsolete receipt contained paths and only key names. Clear
+            // it transactionally, without replaying any cleanup from it.
+            try db.execute(sql: "DELETE FROM settings_kv WHERE key = ?", arguments: [Self.obsoleteReceiptKey])
+            return outcome
         }
     }
 

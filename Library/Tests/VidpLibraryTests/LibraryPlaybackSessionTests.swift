@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Foundation
+import GRDB
 @testable import VidpLibrary
 import XCTest
 
@@ -74,6 +75,133 @@ final class LibraryPlaybackSessionTests: XCTestCase {
             loaded.fulfill()
         }
         wait(for: [loaded], timeout: 5)
+    }
+
+    private func load(_ defaults: UserDefaults, _ db: URL, _ paths: [String]) async throws -> [String: LibraryPlaybackState] {
+        let session = LibraryPlaybackSession(defaults: defaults, databaseURL: db)
+        let states: [String: LibraryPlaybackState]? = await withCheckedContinuation { continuation in
+            session.load(paths: paths) { continuation.resume(returning: $0) }
+        }
+        return try XCTUnwrap(states)
+    }
+
+    func testMissingPathRetriesAfterAnOldEmptyReceiptAndReopen() async throws {
+        let (db, path, defaults) = try fixture()
+        try FileManager.default.removeItem(atPath: path)
+        defaults.set(88.0, forKey: "pos:" + path); defaults.set(3, forKey: "aid:" + path); defaults.set(0, forKey: "sid:" + path)
+        let first = try await load(defaults, db, [path])
+        XCTAssertNil(first[path]); XCTAssertEqual(defaults.double(forKey: "pos:" + path), 88)
+        XCTAssertNotNil(defaults.object(forKey: "sid:" + path))
+        let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        try await database.pool.write { try $0.execute(sql: "INSERT INTO settings_kv VALUES ('legacy-playback-import-v1', '[]')") }
+        try Data(repeating: 7, count: 1000).write(to: URL(fileURLWithPath: path))
+        let reopened = try await load(defaults, db, [path])
+        XCTAssertEqual(reopened[path], .init(position: 88, duration: nil, watched: false, audioTrackID: 3, subtitleTrackID: 0))
+        for prefix in ["pos:", "aid:", "sid:"] { XCTAssertNil(defaults.object(forKey: prefix + path)) }
+        try await database.pool.read { XCTAssertNil(try String.fetchOne($0, sql: "SELECT value FROM settings_kv WHERE key='legacy-playback-import-v1'")) }
+        let third = try await load(defaults, db, [path]); XCTAssertEqual(third, reopened)
+    }
+
+    func testUnreadableLegacyClipDefersUntilReadableOnReopen() async throws {
+        let (db, path, defaults) = try fixture()
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path) }
+        guard !FileManager.default.isReadableFile(atPath: path) else { throw XCTSkip("Test process bypasses owner permissions") }
+        defaults.set(61.0, forKey: "pos:" + path)
+        let inaccessible = try await load(defaults, db, [path])
+        XCTAssertNil(inaccessible[path]); XCTAssertEqual(defaults.double(forKey: "pos:" + path), 61)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        let reopened = try await load(defaults, db, [path]); XCTAssertEqual(reopened[path]?.position, 61)
+        XCTAssertNil(defaults.object(forKey: "pos:" + path))
+    }
+
+    func testDebugFirstSharedDBReconcilesProductionOnlyAndPreservesExistingFields() async throws {
+        let (db, shared, debug) = try fixture()
+        let suite = "vidp-production-fixture-" + UUID().uuidString
+        let production = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { production.removePersistentDomain(forName: suite) }
+        let productionOnly = db.deletingLastPathComponent().appendingPathComponent("production-only.mp4").path
+        let trackOnly = db.deletingLastPathComponent().appendingPathComponent("track-only.mp4").path
+        try Data(repeating: 2, count: 1000).write(to: URL(fileURLWithPath: productionOnly))
+        try Data(repeating: 3, count: 1000).write(to: URL(fileURLWithPath: trackOnly))
+        debug.set(12.0, forKey: "pos:" + shared); debug.set(1, forKey: "aid:" + shared); debug.set(1, forKey: "sid:" + shared)
+        debug.set(3, forKey: "aid:" + trackOnly)
+        _ = try await load(debug, db, [shared, trackOnly])
+        let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        let store = LibraryPlaybackStore(pool: database.pool)
+        try store.savePosition(for: shared, position: 950, duration: 1000)
+        // Recreate the buggy v1 receipt from the other defaults domain.
+        let receipt = try String(decoding: JSONEncoder().encode(["pos:" + shared, "aid:" + shared, "sid:" + shared]), as: UTF8.self)
+        try await database.pool.write { try $0.execute(sql: "INSERT INTO settings_kv VALUES ('legacy-playback-import-v1', ?)", arguments: [receipt]) }
+        for path in [shared, productionOnly, trackOnly] {
+            production.set(112.0, forKey: "pos:" + path); production.set(4, forKey: "aid:" + path); production.set(0, forKey: "sid:" + path)
+        }
+        production.set(6, forKey: "aid:last")
+        let state = try await load(production, db, [shared, productionOnly, trackOnly])
+        XCTAssertEqual(state[shared], .init(position: 950, duration: 1000, watched: true, audioTrackID: 1, subtitleTrackID: 1))
+        XCTAssertEqual(state[productionOnly], .init(position: 112, duration: nil, watched: false, audioTrackID: 4, subtitleTrackID: 0))
+        XCTAssertEqual(state[trackOnly], .init(position: 112, duration: nil, watched: false, audioTrackID: 3, subtitleTrackID: 0))
+        for path in [shared, productionOnly, trackOnly] { for prefix in ["pos:", "aid:", "sid:"] { XCTAssertNil(production.object(forKey: prefix+path)) } }
+        XCTAssertEqual(production.integer(forKey: "aid:last"), 6)
+        let reopened = try await load(production, db, [shared, productionOnly, trackOnly]); XCTAssertEqual(reopened, state)
+    }
+
+    func testExplicitSQLiteZeroResumeAndSubtitleOffAreAuthoritative() async throws {
+        let (db, path, defaults) = try fixture()
+        let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        let store = LibraryPlaybackStore(pool: database.pool)
+        try store.savePosition(for: path, position: 0, duration: 1000)
+        try store.saveTrack(for: path, track: .subtitle, id: 0)
+        defaults.set(150.0, forKey: "pos:" + path); defaults.set(2, forKey: "aid:" + path); defaults.set(4, forKey: "sid:" + path)
+        let result = try await load(defaults, db, [path])
+        XCTAssertEqual(result[path], .init(position: 0, duration: 1000, watched: false, audioTrackID: 2, subtitleTrackID: 0))
+        for prefix in ["pos:", "aid:", "sid:"] { XCTAssertNil(defaults.object(forKey: prefix + path)) }
+    }
+
+    func testCommittedSnapshotCrashAndChangedKeyCleanupIsValueSpecific() async throws {
+        let (db, path, defaults) = try fixture()
+        defaults.set(40.5, forKey: "pos:" + path); defaults.set(2, forKey: "aid:" + path); defaults.set(0, forKey: "sid:" + path)
+        let original = defaults.dictionaryRepresentation()
+        let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        let store = LibraryPlaybackStore(pool: database.pool)
+        let outcome = try store.importLegacy(LegacyPlaybackSnapshot(defaults: original, fileExists: { $0 == path }))
+        XCTAssertEqual(outcome.imported.count, 3)
+        // Simulate termination after the SQLite commit and before cleanup.
+        try store.savePosition(for: path, position: 90, duration: 1000)
+        let next = try await load(defaults, db, [path]); XCTAssertEqual(next[path]?.position, 90)
+        for prefix in ["pos:", "aid:", "sid:"] { XCTAssertNil(defaults.object(forKey: prefix+path)) }
+        // A numeric replacement and a Boolean replacement are not the exact
+        // source snapshot and must survive even if NSNumber compares equal.
+        defaults.set(71.0, forKey: "pos:" + path); defaults.set(true, forKey: "aid:" + path); defaults.set(0, forKey: "sid:" + path)
+        LibraryPlaybackSession.cleanupLegacy(outcome.cleanupKeys, snapshot: original, defaults: defaults)
+        XCTAssertEqual(defaults.double(forKey: "pos:" + path), 71)
+        XCTAssertEqual(defaults.object(forKey: "aid:" + path) as? Bool, true)
+        XCTAssertNil(defaults.object(forKey: "sid:" + path))
+        let third = try await load(defaults, db, [path]); XCTAssertEqual(third[path]?.position, 90)
+        XCTAssertNil(defaults.object(forKey: "pos:" + path)); XCTAssertEqual(defaults.object(forKey: "aid:" + path) as? Bool, true)
+    }
+
+    func testPermanentDeletionBarrierSuppressesLegacyHistoryButNotFreshPlayback() async throws {
+        let (db, path, defaults) = try fixture()
+        let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        let canonical = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+        try await database.pool.write { db in
+            let revision = try LibraryPlaybackStore.nextObservationRevision(in: db)
+            try db.execute(sql: "INSERT INTO permanent_removal_path_epoch VALUES (?, ?)", arguments: [LibraryPlaybackStore.permanentRemovalPathKey(canonical), revision])
+        }
+        try FileManager.default.removeItem(atPath: path)
+        defaults.set(42.0, forKey: "pos:" + path); defaults.set(2, forKey: "aid:" + path)
+        let absent = try await load(defaults, db, [path]); XCTAssertNil(absent[path])
+        XCTAssertNil(defaults.object(forKey: "pos:" + path)); XCTAssertNil(defaults.object(forKey: "aid:" + path))
+        try Data(repeating: 55, count: 1000).write(to: URL(fileURLWithPath: path))
+        defaults.set(99.0, forKey: "pos:" + path)
+        let reacquired = try await load(defaults, db, [path]); XCTAssertNil(reacquired[path]); XCTAssertNil(defaults.object(forKey: "pos:" + path))
+        let fresh = LibraryPlaybackSession(defaults: defaults, databaseURL: db)
+        fresh.savePosition(path: path, position: 25, duration: 900)
+        await withCheckedContinuation { continuation in fresh.flush { continuation.resume() } }
+        defaults.set(100.0, forKey: "pos:" + path)
+        let withNewHistory = try await load(defaults, db, [path]); XCTAssertEqual(withNewHistory[path]?.position, 25)
+        XCTAssertNil(defaults.object(forKey: "pos:" + path))
     }
 
     private func fixture() throws -> (URL, String, UserDefaults) {

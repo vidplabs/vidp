@@ -16,6 +16,16 @@ struct LegacyPlaybackSnapshot {
     }
 
     let entries: [Entry]
+    // Retain valid unavailable keys for a future launch. The importer may
+    // account for these only if an explicit permanent-delete barrier exists.
+    let unavailableEntries: [Entry]
+
+    static func sameNumericValue(_ previous: Any?, _ current: Any?) -> Bool {
+        guard let previous = previous as? NSNumber, let current = current as? NSNumber,
+              CFGetTypeID(previous) != CFBooleanGetTypeID(),
+              CFGetTypeID(current) != CFBooleanGetTypeID() else { return false }
+        return String(cString: previous.objCType) == String(cString: current.objCType) && previous == current
+    }
 
     init(defaults: [String: Any], fileExists: (String) -> Bool) {
         var byPath: [String: Entry] = [:]
@@ -42,6 +52,13 @@ struct LegacyPlaybackSnapshot {
             entry.sourceKeys.append(key)
             byPath[path] = entry
         }
-        entries = byPath.values.filter { fileExists($0.path) }.sorted { $0.path < $1.path }
+        let ordered = byPath.values.sorted { $0.path < $1.path }
+        var available: [Entry] = [], unavailable: [Entry] = []
+        for entry in ordered {
+            if fileExists(entry.path) { available.append(entry) }
+            else { unavailable.append(entry) }
+        }
+        entries = available
+        unavailableEntries = unavailable
     }
 }

@@ -278,6 +278,31 @@ final class LibraryV2SettingsTests: XCTestCase {
                 view.layoutSubtreeIfNeeded()
             }
         }
+        func awaitVisibilityFit(after generation: UUID, entries: Set<LibraryFolderStore.VisibilityEntry.ID>,
+                                overrides: Set<String>, heightMatches: (CGFloat) -> Bool) async throws {
+            // Wait for the actual published model AND its measured native fit,
+            // instead of assuming a slow CI runner processed every refresh in
+            // a fixed number of sleeps. Do not bypass the UI's refresh route.
+            let deadline = ContinuousClock.now + .seconds(12)
+            while ContinuousClock.now < deadline {
+                view.layoutSubtreeIfNeeded()
+                let state = controller.visibilityFitState
+                let available = window.contentRect(forFrameRect: (window.screen ?? screen).visibleFrame).size.height
+                if state.generation != generation, state.loaded, !state.refreshing, !state.failed,
+                   state.entries == entries, state.overrides == overrides,
+                   let natural = controller.measuredNaturalHeight,
+                   let document = scrollView(in: view)?.documentView,
+                   abs(document.bounds.height - natural) <= 1,
+                   heightMatches(natural),
+                   abs(view.bounds.height - LibrarySettingsLayout.fittingHeight(content: natural, available: available)) <= 1 {
+                    print("Settings visibility settled generation \(state.generation), entries \(state.entries.count), overrides \(state.overrides.count), natural \(natural), actual \(view.bounds.height)")
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(40))
+            }
+            let state = controller.visibilityFitState
+            XCTFail("Settings visibility did not settle: generation \(state.generation) (previous \(generation)), loaded \(state.loaded), refreshing \(state.refreshing), failed \(state.failed), entries \(state.entries) expected \(entries), overrides \(state.overrides) expected \(overrides), natural \(String(describing: controller.measuredNaturalHeight)), viewport \(view.bounds.height), document \(String(describing: scrollView(in: view)?.documentView?.bounds.height))")
+        }
         func assertFits() throws {
             let available = window.contentRect(forFrameRect: (window.screen ?? screen).visibleFrame).size
             let measured = try XCTUnwrap(controller.measuredNaturalHeight)
@@ -314,16 +339,18 @@ final class LibraryV2SettingsTests: XCTestCase {
         _ = try await store.setUserIgnored(mediaID: ignored.id, ignored: true)
         let override = try await store.markNotMovieOrShow(.video(other.id))
         let overrideID = try XCTUnwrap(override).id
+        let entries = try await store.libraryVisibilityEntries()
+        XCTAssertEqual(entries.count, 2)
+        let visibilityGeneration = controller.visibilityFitState.generation
         scanner.publishLibraryItemChange()
-        try await settle()
+        try await awaitVisibilityFit(after: visibilityGeneration, entries: Set(entries.map(\.id)), overrides: [overrideID]) { $0 > oneHeight }
         try assertFits()
         let visibilityHeight = view.bounds.height
         XCTAssertGreaterThan(visibilityHeight, oneHeight, "Actual Hidden/Ignored/Other rows grow the same panel")
-        let entries = try await store.libraryVisibilityEntries()
-        XCTAssertEqual(entries.count, 2)
+        let restoreGeneration = controller.visibilityFitState.generation
         for entry in entries { _ = try await scanner.restoreItemVisibility(entry.id) }
         _ = try await scanner.resetItemClassification(overrideID)
-        try await settle()
+        try await awaitVisibilityFit(after: restoreGeneration, entries: [], overrides: []) { abs($0 - oneHeight) <= 1 }
         try assertFits()
         XCTAssertEqual(view.bounds.height, oneHeight, accuracy: 1)
 

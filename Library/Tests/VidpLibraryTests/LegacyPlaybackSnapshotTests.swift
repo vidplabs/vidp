@@ -28,5 +28,8 @@ final class LegacyPlaybackSnapshotTests: XCTestCase {
             .init(path: path, position: nil, audioTrackID: 3, subtitleTrackID: nil,
                   sourceKeys: ["aid:" + path])
         ])
+        XCTAssertEqual(plan.unavailableEntries, [.init(path: "/offline.mkv", position: 99, audioTrackID: nil, subtitleTrackID: nil, sourceKeys: ["pos:/offline.mkv"])])
+        XCTAssertFalse(LegacyPlaybackSnapshot.sameNumericValue(NSNumber(value: 1), NSNumber(value: true)))
+        XCTAssertFalse(LegacyPlaybackSnapshot.sameNumericValue(NSNumber(value: 2), NSNumber(value: 3)))
     }
 }

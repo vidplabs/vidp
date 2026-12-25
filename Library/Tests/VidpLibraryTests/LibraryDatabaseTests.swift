@@ -93,6 +93,34 @@ extension LibraryDatabaseTests {
         }
     }
 
+    func testV12PreservesV11FilePlaybackVisibilityAndLegacyReceipt() throws {
+        let url = try fixtureDirectory().appendingPathComponent("Library.sqlite")
+        let v11 = try DatabaseQueue(path: url.path)
+        try LibrarySchema.migrator.migrate(v11, upTo: "library-v11-user-ignored")
+        try v11.write { db in
+            try db.execute(sql: """
+                INSERT INTO library_folder (id, bookmark, last_known_path, display_name, added_at) VALUES (1,X'01','/fixture','Fixture',1);
+                INSERT INTO item (id,kind,title,user_hidden) VALUES (1,'movie','Fixture',1);
+                INSERT INTO media_file (id,folder_id,rel_path,item_id,added_at,duration,user_ignored) VALUES (7,1,'film.mp4',1,1,1000,1);
+                INSERT INTO playback_state (media_file_id,position,duration,watched,aid,sid,updated_at) VALUES (7,950,1000,1,2,0,1);
+                INSERT INTO settings_kv (key,value) VALUES ('legacy-playback-import-v1','["pos:/fixture/film.mp4"]');
+                """)
+        }
+        for _ in 0..<2 {
+            let opened = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator)
+            try opened.pool.read { db in
+                let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT m.id, m.user_ignored, m.duration, p.position,p.watched,p.aid,p.sid,i.user_hidden FROM media_file m JOIN playback_state p ON p.media_file_id=m.id JOIN item i ON i.id=m.item_id WHERE m.id=7"))
+                XCTAssertEqual(row["id"] as Int, 7); XCTAssertTrue(row["user_ignored"] as Bool)
+                XCTAssertEqual(row["duration"] as Double, 1000); XCTAssertEqual(row["position"] as Double, 950)
+                XCTAssertTrue(row["watched"] as Bool); XCTAssertEqual(row["aid"] as Int, 2); XCTAssertEqual(row["sid"] as Int, 0)
+                XCTAssertTrue(row["user_hidden"] as Bool)
+                XCTAssertTrue(try db.tableExists("permanent_removal_path_epoch"))
+                XCTAssertTrue(try db.tableExists("permanent_removal_revoked_binding"))
+                XCTAssertEqual(try String.fetchOne(db, sql: "SELECT value FROM settings_kv WHERE key='legacy-playback-import-v1'"), "[\"pos:/fixture/film.mp4\"]")
+            }
+        }
+    }
+
     func testSearchRebuildIndexesJoinedFieldsAndFindsOneItemForTwoVersions() throws {
         let url = try fixtureDirectory().appendingPathComponent("Library.sqlite")
         let opened = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator)

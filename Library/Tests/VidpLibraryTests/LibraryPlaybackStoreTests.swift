@@ -7,7 +7,7 @@ import GRDB
 import XCTest
 
 final class LibraryPlaybackStoreTests: XCTestCase {
-    func testImportReceiptSurvivesReopenAndDoesNotOverwriteNewerProgress() throws {
+    func testLegacyReconciliationSurvivesReopenAndDoesNotOverwriteNewerProgress() throws {
         let url = try fixtureURL()
         let path = "/media/A: Part 1.mkv"
         let plan = LegacyPlaybackSnapshot(defaults: ["pos:" + path: 27.5, "aid:" + path: 2, "sid:" + path: 0,
@@ -16,14 +16,14 @@ final class LibraryPlaybackStoreTests: XCTestCase {
         do {
             let database = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator)
             let store = LibraryPlaybackStore(pool: database.pool)
-            XCTAssertEqual(try store.importLegacy(plan), expected)
+            XCTAssertEqual(try store.importLegacy(plan).cleanupKeys, expected)
             XCTAssertEqual(try store.position(for: path),
                            .init(position: 27.5, duration: nil, watched: false, audioTrackID: 2, subtitleTrackID: 0))
             try store.savePosition(for: path, position: 100, duration: 1_800)
         }
         let database = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator)
         let store = LibraryPlaybackStore(pool: database.pool)
-        XCTAssertEqual(try store.importLegacy(plan), expected)
+        XCTAssertEqual(try store.importLegacy(plan).cleanupKeys, expected)
         XCTAssertEqual(try store.position(for: path),
                        .init(position: 100, duration: 1_800, watched: false, audioTrackID: 2, subtitleTrackID: 0))
         try database.pool.read { db in
@@ -130,12 +130,13 @@ final class LibraryPlaybackStoreTests: XCTestCase {
         }
     }
 
-    func testFailedImportRollsBackRowsAndCleanupReceipt() throws {
+    func testFailedImportRollsBackRowsAndLeavesObsoleteReceipt() throws {
         let database = try LibraryDatabase(url: fixtureURL(), migrator: LibrarySchema.migrator)
         try database.pool.write { db in
             try db.execute(sql: """
-                CREATE TRIGGER test_reject_receipt BEFORE INSERT ON settings_kv
-                BEGIN SELECT RAISE(ABORT, 'test receipt failure'); END
+                INSERT INTO settings_kv VALUES ('legacy-playback-import-v1', '[]');
+                CREATE TRIGGER test_reject_import BEFORE INSERT ON playback_state
+                BEGIN SELECT RAISE(ABORT, 'test import failure'); END
                 """)
         }
         let store = LibraryPlaybackStore(pool: database.pool)
@@ -144,6 +145,7 @@ final class LibraryPlaybackStoreTests: XCTestCase {
         XCTAssertNil(try store.position(for: "/media/test.mkv"))
         try database.pool.read { db in
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file"), 0)
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT value FROM settings_kv WHERE key = 'legacy-playback-import-v1'"), "[]")
         }
     }
 
