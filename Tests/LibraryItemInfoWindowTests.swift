@@ -143,7 +143,21 @@ final class LibraryItemInfoWindowTests: XCTestCase {
             print("Info tabs frame \(native), alignment \(alignment), native insets \(tabs.alignmentRectInsets), parent \(parent.convert(parent.bounds, to: content))")
             XCTAssertEqual(alignment.minX, expectedLeft, accuracy: 1, file: file, line: line)
             XCTAssertEqual(alignment.maxX, expectedRight, accuracy: 1, file: file, line: line)
-            XCTAssertEqual(alignment.height, LibraryItemInfoLayout.tabHeight, accuracy: 1, file: file, line: line)
+            // The 24pt contract belongs to the allocated native height. Classic
+            // AppKit's alignment rectangle can be shorter by its own bezel
+            // insets; an independently configured native control provides the
+            // expected geometry on the running OS, not a fixed OS tolerance.
+            let reference = NSSegmentedControl(labels: LibraryItemInfoTab.allCases.map(\.rawValue),
+                                               trackingMode: .selectOne, target: nil, action: nil)
+            reference.segmentDistribution = .fillEqually
+            reference.appearance = tabs.effectiveAppearance
+            reference.frame = CGRect(origin: .zero, size: CGSize(width: native.width, height: LibraryItemInfoLayout.tabHeight))
+            let referenceAlignment = reference.alignmentRect(forFrame: reference.frame)
+            XCTAssertEqual(native.height, LibraryItemInfoLayout.tabHeight, accuracy: 1, file: file, line: line)
+            XCTAssertEqual(alignment.height, referenceAlignment.height, accuracy: 1, file: file, line: line)
+            XCTAssertEqual(alignment.width, referenceAlignment.width, accuracy: 1, file: file, line: line)
+            XCTAssertEqual(alignment.midY, native.midY - reference.frame.midY + referenceAlignment.midY, accuracy: 1, file: file, line: line)
+            XCTAssertEqual(native.minY, content.bounds.minY + LibraryItemInfoLayout.contentInset, accuracy: 1, file: file, line: line)
             XCTAssertTrue(native.insetBy(dx: -1, dy: -1).contains(alignment), "Native hit frame must cover the entire aligned control", file: file, line: line)
             XCTAssertTrue(content.bounds.insetBy(dx: -1, dy: -1).contains(native), "Native control must remain inside the utility panel", file: file, line: line)
             for fraction: CGFloat in [0.25, 0.75] {
