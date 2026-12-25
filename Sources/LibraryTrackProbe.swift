@@ -39,6 +39,25 @@ actor LibraryTrackProbeGate {
     }
 }
 
+/// Reuse a current cache and the same bounded read-only probe for heroes,
+/// episodes and visible Continue Watching cards; never write playback state.
+enum LibraryTrackMetadataLoader {
+    static func load(for video: LibraryFolderStore.IndexedVideo, store: LibraryFolderStore,
+                     inspect: @escaping @Sendable (URL) -> LibraryTrackDetails? = LibraryTrackProbe.inspect) async -> LibraryTrackDetails? {
+        guard video.isOnline, !video.isMissing, !Task.isCancelled else { return nil }
+        if let cached = video.trackMetadata, cached.duration != nil { return cached }
+        return await LibraryTrackProbeGate.shared.run {
+            let cached = try? await store.cachedTrackMetadata(for: video)
+            if let cached, cached.duration != nil { return cached }
+            guard !Task.isCancelled,
+                  let tracks = try? await store.inspectVideo(video, inspect: inspect),
+                  !Task.isCancelled else { return cached }
+            guard (try? await store.saveTrackMetadata(tracks, for: video)) == true else { return cached }
+            return tracks
+        }
+    }
+}
+
 /// Separate, paused libmpv instance. No window, audio output, user configuration,
 /// external subtitle auto-loading or interaction with the actual player.
 enum LibraryTrackProbe {

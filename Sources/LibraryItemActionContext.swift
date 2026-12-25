@@ -178,9 +178,9 @@ struct LibraryItemActionContext {
         typealias Row = LibraryItemInfoSnapshot.Row
         var details: [Row] = [.init(label: "Title", value: title), .init(label: "Type", value: type)]
         var file: [Row] = []
-        func append(_ rows: inout [Row], _ label: String, _ value: String?, mono: Bool = false) {
+        func append(_ rows: inout [Row], _ label: String, _ value: String?) {
             guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            rows.append(.init(label: label, value: value, monospaced: mono))
+            rows.append(.init(label: label, value: value))
         }
         if let video = exactVideo {
             if video.kind == "episode" { append(&details, "Season / Episode", LibrarySeriesPage.episodeNumberLabel(video)) }
@@ -189,10 +189,10 @@ struct LibraryItemActionContext {
             append(&details, "Runtime", LibraryDisplayMetadata.runtime(seconds: video.mediaDuration ?? knownTracks?.duration ?? video.playbackDuration))
             append(&details, "Playback", video.isWatched ? "Watched" : (isInProgress ? (LibraryVideoCard.timeLeft(video) ?? "In Progress") : "Unwatched"))
             if let parts = Self.components(video.relativePath), let name = parts.last {
-                append(&file, "File Name", name, mono: true)
+                append(&file, "File Name", name)
                 if let root = folder?.path, root.hasPrefix("/") {
                     let parent = parts.dropLast().reduce(URL(fileURLWithPath: root, isDirectory: true)) { $0.appendingPathComponent($1, isDirectory: true) }
-                    append(&file, "Location", (parent.standardizedFileURL.path as NSString).abbreviatingWithTildeInPath, mono: true)
+                    append(&file, "Location", (parent.standardizedFileURL.path as NSString).abbreviatingWithTildeInPath)
                 }
                 append(&file, "Container", (name as NSString).pathExtension.uppercased())
             }
@@ -211,7 +211,7 @@ struct LibraryItemActionContext {
             append(&details, "Year", LibraryDisplayMetadata.series(videos).first { !$0.contains("Season") })
             append(&details, "Playback", "\(videos.filter(\.isWatched).count) of \(videos.count) watched")
             append(&file, "Files", String(videos.count))
-            append(&file, "Location", commonFolderURL.map { ($0.path as NSString).abbreviatingWithTildeInPath }, mono: true)
+            append(&file, "Location", commonFolderURL.map { ($0.path as NSString).abbreviatingWithTildeInPath })
         }
         append(&details, "Availability", availability)
         func copy(_ rows: [Row]) -> String { rows.map { "\($0.label): \($0.value)" }.joined(separator: "\n") }

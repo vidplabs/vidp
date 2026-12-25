@@ -233,6 +233,57 @@ final class LibraryV2RenderingTests: XCTestCase {
         }))
         XCTAssertLessThan(firstPlay, trackStart)
         XCTAssertGreaterThanOrEqual(firstPlay, 8 * 4)
+        let noTrack = ImageRenderer(content: LibraryWidePlaybackStrip(progress: nil, playbackTime: "18m left", unavailable: false))
+        noTrack.scale = 4
+        let runtime = try XCTUnwrap(noTrack.cgImage)
+        XCTAssertEqual(runtime.height, bitmap.pixelsHigh)
+        XCTAssertEqual(bitmap.pixelsWide - runtime.width, (36 + 6) * 4, "Only the exact 36pt progress and its 6pt gap are removed when no progress exists")
+    }
+
+    @MainActor
+    func testWidePlaybackLabelsUseNormalSystemFontWithoutTabularDigits() throws {
+        // The entire shared strip should render identically to native
+        // proportional system text, keeping its existing controls and insets.
+        func reference(progress: Double?, playbackTime: String?, unavailable: Bool) -> some View {
+            HStack(spacing: 6) {
+                if unavailable {
+                    Image(systemName: "externaldrive.badge.xmark").font(.system(size: 12))
+                    Text("Unavailable").font(.system(size: 11, weight: .regular, design: .default))
+                } else {
+                    Image(systemName: "play.fill").font(.system(size: 12, weight: .semibold))
+                    if let progress { LibraryCardProgressTrack(progress: progress) }
+                    if let playbackTime {
+                        Text(playbackTime).font(.system(size: 11, weight: .regular, design: .default))
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                    }
+                }
+            }
+            .foregroundStyle(.white.opacity(0.88))
+            .padding(.horizontal, 8).frame(height: 22)
+        }
+        func image<V: View>(_ view: V) throws -> NSBitmapImageRep {
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 4
+            return NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+        }
+        let fixtures: [(Double?, String?, Bool, String)] = [
+            (0.5, "18m left", false, "remaining"),
+            (0.8, "1h 11m left", false, "remaining-long"),
+            (nil, "2h 41m", false, "runtime"),
+            (nil, nil, true, "unavailable")
+        ]
+        for (progress, time, unavailable, name) in fixtures {
+            let actual = try image(LibraryWidePlaybackStrip(progress: progress, playbackTime: time, unavailable: unavailable))
+            let expected = try image(reference(progress: progress, playbackTime: time, unavailable: unavailable))
+            XCTAssertEqual(actual.pixelsHigh, 88)
+            XCTAssertEqual(actual.pixelsWide, expected.pixelsWide)
+            let data = try XCTUnwrap(actual.representation(using: .png, properties: [:]))
+            XCTAssertEqual(data, expected.representation(using: .png, properties: [:]),
+                           "Exactly proportional native SF rendering including existing play and progress controls")
+            if let path = ProcessInfo.processInfo.environment["VIDP_DESIGN_QA_DIR"] {
+                try data.write(to: URL(fileURLWithPath: path).appendingPathComponent("wide-playback-normal-\(name).png"))
+            }
+        }
     }
 
     @MainActor

@@ -10,7 +10,6 @@ struct LibraryItemInfoSnapshot: Equatable {
     struct Row: Equatable, Identifiable {
         let label: String
         let value: String
-        var monospaced = false
         var id: String { label }
     }
 
@@ -340,7 +339,7 @@ private struct LibraryItemInfoContent: View {
                         .multilineTextAlignment(.trailing)
                         .frame(width: LibraryItemInfoLayout.labelWidth, alignment: .trailing)
                     Text(row.value)
-                        .font(row.monospaced ? .system(size: 11, design: .monospaced) : .system(size: 12))
+                        .font(.system(size: 12))
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)

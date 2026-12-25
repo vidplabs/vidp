@@ -763,19 +763,8 @@ private struct LibraryShellContent: View {
     }
 
     private func loadTracks(_ video: LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails? {
-        if let cached = video.trackMetadata, cached.duration != nil { return cached }
-        let store = scanner.store
-        return await LibraryTrackProbeGate.shared.run {
-            // Recheck after waiting so another visible view's successful probe
-            // can satisfy this request without opening another mpv instance.
-            let cached = try? await store.cachedTrackMetadata(for: video)
-            if let cached, cached.duration != nil { return cached }
-            guard !Task.isCancelled,
-                  let tracks = try? await store.inspectVideo(video, inspect: { LibraryTrackProbe.inspect($0) }),
-                  !Task.isCancelled else { return cached }
-            guard (try? await store.saveTrackMetadata(tracks, for: video)) == true else { return cached }
-            return tracks
-        }
+        guard canPlay(video) else { return nil }
+        return await LibraryTrackMetadataLoader.load(for: video, store: scanner.store)
     }
 
     private func openPoster(_ entry: LibraryPosterEntry) {
