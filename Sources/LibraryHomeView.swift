@@ -926,6 +926,7 @@ struct LibraryCardShelf<Content: View>: View {
                         .padding(.horizontal, contentInset)
                 }
                 .scrollIndicators(.hidden)
+                .background { LibraryShelfSwipeRegion() }
                 .scrollPosition($position)
                 .onScrollGeometryChange(for: LibraryShelfPaging.self) { geometry in
                     // The native split view can include its sidebar in the scroll

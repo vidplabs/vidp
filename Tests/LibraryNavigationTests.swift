@@ -31,6 +31,83 @@ final class LibraryNavigationTests: XCTestCase {
         XCTAssertNil(LibraryPageSwipe.nativeDirection(x: 0, y: 1))
     }
 
+    @MainActor
+    func testNativeShelfViewportOwnsHorizontalGesturesAtBothEdges() async throws {
+        let view = ScrollView(.vertical) {
+            VStack(spacing: 20) {
+                Text("Page area").frame(maxWidth: .infinity).frame(height: 90)
+                LibraryCardShelf(title: "Home Shelf", heading: .headline) {
+                    ForEach(0..<12) { _ in Color.red.frame(width: 168, height: 120) }
+                }
+                LibraryCardShelf(title: "Short Season", heading: .headline) {
+                    Color.blue.frame(width: 120, height: 60)
+                }
+                Color.clear.frame(height: 550)
+            }
+        }
+        .background { LibrarySwipeNavigation(canGoBack: true, canGoForward: true) { _ in } }
+        let host = NSHostingView(rootView: view.frame(width: 600, height: 500))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.alphaValue = 0
+        window.orderBack(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(100))
+        host.layoutSubtreeIfNeeded()
+        func descendants<T: NSView>(_ view: NSView, type: T.Type) -> [T] {
+            (view as? T).map { [$0] } ?? view.subviews.flatMap { descendants($0, type: type) }
+        }
+        let router = try XCTUnwrap(descendants(host, type: LibrarySwipeNavigation.Anchor.self).first)
+        let markers = descendants(host, type: LibraryShelfSwipeRegion.Marker.self)
+        XCTAssertEqual(markers.count, 2)
+        let long = try XCTUnwrap(markers.max { $0.bounds.height < $1.bounds.height })
+        let short = try XCTUnwrap(markers.min { $0.bounds.height < $1.bounds.height })
+        XCTAssertGreaterThan(long.visibleRect.width, 550)
+        XCTAssertGreaterThan(short.visibleRect.width, 550, "Short rows also own gestures anywhere in their viewport")
+        let longRect = long.bounds.intersection(long.visibleRect)
+        let shortRect = short.bounds.intersection(short.visibleRect)
+        let left = long.convert(NSPoint(x: longRect.minX + 2, y: longRect.midY), to: nil)
+        let right = long.convert(NSPoint(x: longRect.maxX - 2, y: longRect.midY), to: nil)
+        let shortPoint = short.convert(NSPoint(x: shortRect.midX, y: shortRect.midY), to: nil)
+        let outside = try XCTUnwrap(stride(from: 5.0, to: 500.0, by: 5.0).map { y in
+            router.convert(NSPoint(x: router.bounds.midX, y: y), to: nil)
+        }.first { !LibraryShelfSwipeRegion.contains($0, in: host) })
+        // Modern SwiftUI can host the shelf without any overflowing AppKit
+        // NSScrollView, which made the old document-width/ancestor test miss it.
+        let nativeScrollViews = descendants(host, type: NSScrollView.self)
+        print("Native shelf viewport", longRect.size, "short", shortRect.size,
+              "AppKit scroll views", nativeScrollViews.count)
+        XCTAssertFalse(LibraryShelfSwipeRegion.contains(outside, in: host))
+        for point in [left, right, shortPoint] {
+            XCTAssertTrue(LibraryShelfSwipeRegion.contains(point, in: host))
+            for delta: CGFloat in [-1, 1] {
+                // Previously this branch navigated with no shelf check at all.
+                XCTAssertNil(router.routeNativeSwipe(at: point, x: delta, y: 0))
+                XCTAssertNil(router.routeScroll(at: point, phase: .mayBegin, x: 0, y: 0))
+                XCTAssertNil(router.routeScroll(at: point, phase: .began, x: delta * 40, y: 0))
+                XCTAssertNil(router.routeScroll(at: outside, phase: .changed, x: delta * 100, y: 1))
+                XCTAssertNil(router.routeNativeSwipe(at: outside, x: delta, y: 0), "Pointer movement does not transfer ownership")
+                XCTAssertNil(router.routeScroll(at: outside, phase: .ended, x: 0, y: 0))
+                XCTAssertNil(router.routeScroll(at: outside, phase: [], momentumPhase: .began, x: 150, y: 0))
+                XCTAssertNil(router.routeNativeSwipe(at: outside, x: delta, y: 0))
+                XCTAssertNil(router.routeScroll(at: outside, phase: [], momentumPhase: .ended, x: 0, y: 0))
+            }
+        }
+        XCTAssertEqual(router.routeNativeSwipe(at: outside, x: -1, y: 0), .back)
+        XCTAssertEqual(router.routeNativeSwipe(at: outside, x: 1, y: 0), .forward)
+        for delta: CGFloat in [-1, 1] {
+            XCTAssertNil(router.routeScroll(at: outside, phase: .began, x: 20 * delta, y: 0))
+            XCTAssertNil(router.routeScroll(at: left, phase: .changed, x: 80 * delta, y: 0))
+            XCTAssertEqual(router.routeScroll(at: right, phase: .ended, x: 0, y: 0), delta > 0 ? .back : .forward)
+        }
+        XCTAssertNil(router.routeScroll(at: outside, phase: .began, x: 8, y: 50))
+        XCTAssertNil(router.routeScroll(at: outside, phase: .ended, x: 8, y: 100), "Vertical scrolling never navigates")
+        XCTAssertNil(router.routeScroll(at: outside, phase: .began, x: 90, y: 0))
+        XCTAssertNil(router.routeScroll(at: outside, phase: .cancelled, x: 90, y: 0))
+    }
+
     func testTitleFilterIsOnlyAvailableOnApprovedBrowseDestinations() {
         for section: LibraryDestination in [.movies, .tvShows, .otherVideos, .recentlyAdded, .needsReview, .folder(1)] {
             XCTAssertTrue(section.supportsTitleFilter)
