@@ -85,7 +85,8 @@ final class LibraryManualClassificationTests: XCTestCase {
         let afterFirst = try await store.indexedVideos()
         XCTAssertEqual(afterFirst.first { $0.id == first.id }?.kind, "other")
         XCTAssertEqual(afterFirst.filter { $0.showID == showID }.count, 2)
-        let groupChanged = try await store.markNotMovieOrShow(.show(showID))
+        let groupPlan = try await store.prepareClassification(.show(showID))
+        let groupChanged = try await store.markNotMovieOrShow(XCTUnwrap(groupPlan))
         XCTAssertEqual(groupChanged?.fileCount, 2)
         _ = try await store.scan()
         let final = try await store.indexedVideos()
@@ -136,13 +137,94 @@ final class LibraryManualClassificationTests: XCTestCase {
         try await pool.write { db in
             try db.execute(sql: "UPDATE media_file SET user_ignored = 1 WHERE id = ?", arguments: [ignored.id])
         }
-        let count = try await store.markNotMovieOrShow(.show(showID))
+        let groupPlan = try await store.prepareClassification(.show(showID))
+        let count = try await store.markNotMovieOrShow(XCTUnwrap(groupPlan))
         XCTAssertEqual(count?.fileCount, 1)
         try await pool.read { db in
             let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT i.kind, i.show_id, i.locked FROM media_file m JOIN item i ON i.id = m.item_id WHERE m.id = ?", arguments: [ignored.id]))
             XCTAssertEqual(row["kind"] as String, "episode")
             XCTAssertEqual(row["show_id"] as Int64, showID)
             XCTAssertFalse(row["locked"] as Bool)
+        }
+    }
+
+    func testShowConfirmationIncludesKnownMissingFilesAndPreservesHistory() async throws {
+        let (folder, store, pool) = try await fixture(["Example Show S01E01.mkv", "Example Show S01E02.mkv"])
+        let rows = try await store.indexedVideos()
+        let missing = try XCTUnwrap(rows.first { $0.episodeNumber == 2 })
+        let showID = try XCTUnwrap(missing.showID)
+        try await pool.write { db in
+            try db.execute(sql: "INSERT INTO playback_state (media_file_id, position, updated_at) VALUES (?, 25, 1)", arguments: [missing.id])
+        }
+        try FileManager.default.removeItem(at: folder.appendingPathComponent(missing.relativePath))
+        _ = try await store.scan()
+        let visible = try await store.indexedVideos().filter { $0.showID == showID }
+        XCTAssertEqual(visible.count, 1)
+        let prepared = try await store.prepareClassification(.show(showID), expected: visible)
+        let plan = try XCTUnwrap(prepared)
+        XCTAssertEqual(plan.fileCount, 2); XCTAssertEqual(plan.unavailableCount, 1)
+        let result = try await store.markNotMovieOrShow(plan)
+        XCTAssertEqual(result?.fileCount, 2)
+        try await pool.read { db in
+            let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT i.kind, i.locked, p.position, m.state FROM media_file m JOIN item i ON i.id = m.item_id LEFT JOIN playback_state p ON p.media_file_id = m.id WHERE m.id = ?", arguments: [missing.id]))
+            XCTAssertEqual(row["kind"] as String, "other"); XCTAssertTrue(row["locked"] as Bool)
+            XCTAssertEqual(row["position"] as Double, 25); XCTAssertEqual(row["state"] as String, "missing")
+        }
+    }
+
+    func testShowConfirmationRejectsAddedAndEqualCountReplacementMembersAtomically() async throws {
+        let (folder, store, pool) = try await fixture(["Example Show S01E01.mkv", "Example Show S01E02.mkv"])
+        let rows = try await store.indexedVideos()
+        let first = try XCTUnwrap(rows.first { $0.episodeNumber == 1 })
+        let showID = try XCTUnwrap(first.showID)
+        let initial = try await store.prepareClassification(.show(showID))
+        let plan = try XCTUnwrap(initial)
+        XCTAssertEqual(plan.fileCount, 2)
+        try Data(repeating: 91, count: 1_100_003).write(to: folder.appendingPathComponent("Example Show S01E03.mkv"))
+        _ = try await store.scan()
+        do { _ = try await store.markNotMovieOrShow(plan); XCTFail("Unconfirmed new episode classified") }
+        catch is LibraryFolderStore.ClassificationSelectionChanged {}
+        try await pool.write { db in
+            // Exchange one eligible identity for a new one, preserving count.
+            try db.execute(sql: "UPDATE media_file SET user_ignored = 1 WHERE id = ?", arguments: [first.id])
+        }
+        let substituted = try await store.prepareClassification(.show(showID))
+        XCTAssertEqual(substituted?.fileCount, plan.fileCount)
+        do { _ = try await store.markNotMovieOrShow(plan); XCTFail("Equal-count substitution classified") }
+        catch is LibraryFolderStore.ClassificationSelectionChanged {}
+        try await pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM item WHERE user_other_override = 1 OR kind = 'other'"), 0)
+        }
+        // The now-confirmed set succeeds; ignored member is not altered.
+        let fresh = try XCTUnwrap(substituted)
+        let applied = try await store.markNotMovieOrShow(fresh)
+        XCTAssertEqual(applied?.fileCount, 2)
+        try await pool.read { db in
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT i.kind FROM media_file m JOIN item i ON i.id = m.item_id WHERE m.id = ?", arguments: [first.id]), "episode")
+        }
+    }
+
+    func testConfirmationRejectsSameIDReplacedFileAndExactEpisodeScope() async throws {
+        let (_, store, pool) = try await fixture(["Example Show S01E01.mkv", "Example Show S01E02.mkv"])
+        let rows = try await store.indexedVideos()
+        let first = try XCTUnwrap(rows.first { $0.episodeNumber == 1 })
+        let second = try XCTUnwrap(rows.first { $0.episodeNumber == 2 })
+        let prior = try await store.prepareClassification(.video(first.id))
+        let plan = try XCTUnwrap(prior)
+        try await pool.write { db in
+            try db.execute(sql: "UPDATE media_file SET size = size + 1, mtime = mtime + 1 WHERE id = ?", arguments: [first.id])
+        }
+        do { _ = try await store.markNotMovieOrShow(plan); XCTFail("Replaced identity classified") }
+        catch is LibraryFolderStore.ClassificationSelectionChanged {}
+        do { _ = try await store.prepareClassification(.video(first.id), expected: [first]); XCTFail("Stale card prepared for confirmation") }
+        catch is LibraryFolderStore.ClassificationSelectionChanged {}
+        let after = try await store.prepareClassification(.video(first.id))
+        let exact = try XCTUnwrap(after)
+        XCTAssertEqual(exact.fileCount, 1)
+        let applied = try await store.markNotMovieOrShow(exact)
+        XCTAssertEqual(applied?.fileCount, 1)
+        try await pool.read { db in
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT i.kind FROM media_file m JOIN item i ON i.id = m.item_id WHERE m.id = ?", arguments: [second.id]), "episode")
         }
     }
 }

@@ -6,13 +6,38 @@ import GRDB
 
 /// Keep manual classification independent of playback and filesystem changes.
 enum LibraryManualClassificationStore {
-    struct Selection {
+    struct Selection: Sendable, Equatable {
         let mediaID: Int64
         let itemID: Int64?
         let path: String
+        let folderID: Int64
+        let folderPath: String
+        let volume: String?
+        let state: String
+        let addedAt: Double
+        let size: Int64?
+        let mtime: Double?
+        let fingerprint: Data?
+        let resourceID: Data?
+        let kind: String?
+        let showID: Int64?
+
+        init(_ row: Row) {
+            mediaID = row["id"]; itemID = row["item_id"]; path = row["rel_path"]
+            folderID = row["folder_id"]; folderPath = row["last_known_path"]; volume = row["volume_uuid"]
+            state = row["state"]; addedAt = row["added_at"]; size = row["size"]; mtime = row["mtime"]
+            fingerprint = row["fingerprint"]; resourceID = row["file_resource_id"]
+            kind = row["kind"]; showID = row["show_id"]
+        }
+
+        func matches(_ video: LibraryFolderStore.IndexedVideo) -> Bool {
+            mediaID == video.id && folderID == video.folderID && path == video.relativePath
+                && kind == video.kind && showID == video.showID && addedAt == video.addedAt.timeIntervalSince1970
+                && size == video.fileSize && mtime == video.fileModifiedAt && fingerprint == video.fileFingerprint
+        }
     }
 
-    static func markOther(_ target: LibraryFolderStore.ItemActionTarget, in db: Database) throws -> LibraryFolderStore.ClassificationOverride? {
+    private static func eligibleRows(_ target: LibraryFolderStore.ItemActionTarget, in db: Database) throws -> [Row] {
         let predicate: String
         let identifier: Int64
         switch target {
@@ -26,8 +51,11 @@ enum LibraryManualClassificationStore {
         // Only an explicitly selected registered file or confirmed show can be
         // changed; inactive retired tombstones and explicitly ignored files
         // must not be relabelled as a side effect of a visible item action.
-        let rows = try Row.fetchAll(db, sql: """
-            SELECT m.id, m.item_id, m.rel_path, i.title, s.title AS show_title FROM media_file m
+        return try Row.fetchAll(db, sql: """
+            SELECT m.id, m.item_id, m.rel_path, m.folder_id, m.state, m.added_at,
+                   m.size, m.mtime, m.fingerprint, m.file_resource_id,
+                   f.last_known_path, f.volume_uuid, i.kind, i.show_id,
+                   i.title, s.title AS show_title FROM media_file m
             JOIN library_folder f ON f.id = m.folder_id
             LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
             WHERE f.enabled = 1 AND m.user_ignored = 0
@@ -36,14 +64,31 @@ enum LibraryManualClassificationStore {
               AND (i.kind IS NULL OR i.kind IN ('movie','episode')) AND \(predicate)
             ORDER BY m.id
             """, arguments: [identifier])
-        let selected = rows.map { Selection(mediaID: $0["id"], itemID: $0["item_id"], path: $0["rel_path"]) }
-        guard let first = rows.first, !selected.isEmpty else { return nil }
-        let group = UUID().uuidString
+    }
+
+    static func prepare(_ target: LibraryFolderStore.ItemActionTarget, in db: Database) throws -> LibraryFolderStore.ClassificationPlan? {
+        let rows = try eligibleRows(target, in: db)
+        let selected = rows.map(Selection.init)
+        guard let first = rows.first else { return nil }
         let label: String
         switch target {
         case .show: label = (first["show_title"] as String?) ?? "TV Show"
         case .video: label = (first["title"] as String?) ?? ((selected[0].path as NSString).lastPathComponent as NSString).deletingPathExtension
         }
+        return .init(target: target, selection: selected, title: label)
+    }
+
+    static func markOther(_ plan: LibraryFolderStore.ClassificationPlan, in db: Database) throws -> LibraryFolderStore.ClassificationOverride? {
+        // The exact manifest used to present the confirmation must still be
+        // eligible in this same write transaction; neither a missing known
+        // member nor a newly discovered/replaced file may expand its scope.
+        guard let current = try prepare(plan.target, in: db), current.selection == plan.selection,
+              current.title == plan.title else {
+            throw LibraryFolderStore.ClassificationSelectionChanged()
+        }
+        let selected = current.selection
+        let label = plan.title
+        let group = UUID().uuidString
 
         // In local inference each file generally owns its item. If a future
         // provider match associates several file versions with an item, a

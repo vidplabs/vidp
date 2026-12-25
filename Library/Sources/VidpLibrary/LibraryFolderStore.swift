@@ -292,10 +292,50 @@ public actor LibraryFolderStore {
         public let fileCount: Int
     }
 
+    /// The complete eligible registered selection, captured before consent.
+    /// A later write must match this exact manifest, not merely its count.
+    public struct ClassificationPlan: Sendable {
+        let target: ItemActionTarget
+        let selection: [LibraryManualClassificationStore.Selection]
+        public let title: String
+        public var fileCount: Int { selection.count }
+        public var unavailableCount: Int { selection.filter { $0.state != "present" }.count }
+    }
+
+    public struct ClassificationSelectionChanged: LocalizedError, Sendable {
+        public init() {}
+        public var errorDescription: String? { "The selected files changed. Reopen Not a Movie or Show to confirm the updated selection." }
+    }
+
+    public func prepareClassification(_ target: ItemActionTarget, expected: [IndexedVideo] = []) async throws -> ClassificationPlan? {
+        try await pool().read { db in
+            let plan = try LibraryManualClassificationStore.prepare(target, in: db)
+            // Verify the visible card identities are still represented before
+            // an alert is shown; additional known unavailable members can be
+            // counted explicitly in the complete show manifest.
+            if !expected.isEmpty {
+                let byID = Dictionary(uniqueKeysWithValues: (plan?.selection ?? []).map { ($0.mediaID, $0) })
+                guard expected.allSatisfy({ byID[$0.id]?.matches($0) == true }) else {
+                    throw ClassificationSelectionChanged()
+                }
+            }
+            return plan
+        }
+    }
+
+    @discardableResult
+    public func markNotMovieOrShow(_ plan: ClassificationPlan) async throws -> ClassificationOverride? {
+        try await pool().write { try LibraryManualClassificationStore.markOther(plan, in: $0) }
+    }
+
+    /// Immediate exact-file classification for noninteractive callers only.
+    /// A grouped action must carry a previously prepared confirmation plan.
     @discardableResult
     public func markNotMovieOrShow(_ target: ItemActionTarget) async throws -> ClassificationOverride? {
-        try await pool().write { db in
-            try LibraryManualClassificationStore.markOther(target, in: db)
+        guard case .video = target else { throw ClassificationSelectionChanged() }
+        return try await pool().write { db in
+            guard let plan = try LibraryManualClassificationStore.prepare(target, in: db) else { return nil }
+            return try LibraryManualClassificationStore.markOther(plan, in: db)
         }
     }
 

@@ -1029,17 +1029,28 @@ private struct LibraryShellContent: View {
         case .copyMetadata: copyItemText(context.snapshot().metadataCopyText, message: "Copied metadata")
         case .showInFinder: revealItem(context.selection)
         case .notMovieOrShow:
-            confirmItem(title: "Move ‘\(context.title)’ to Other Videos?",
-                        body: "Locks the local classification for \(context.videos.count) selected file(s). No files are moved on disk.",
-                        button: "Move to Other Videos") {
-                edits.enqueue {
-                    do {
-                        if let override = try await scanner.store.markNotMovieOrShow(context.selection.target) {
-                            scanner.publishLibraryItemChange(); await refresh()
-                            showItemToast("Moved to Other Videos", undo: .classified(override.id))
+            edits.enqueue {
+                do {
+                    guard let plan = try await scanner.store.prepareClassification(context.selection.target, expected: context.videos) else {
+                        throw LibraryFolderStore.ClassificationSelectionChanged()
+                    }
+                    let files = plan.fileCount == 1 ? "1 selected file" : "\(plan.fileCount) selected files"
+                    let unavailable = plan.unavailableCount > 0
+                        ? " Includes \(plan.unavailableCount) unavailable \(plan.unavailableCount == 1 ? "file" : "files"); only Library classification changes."
+                        : ""
+                    confirmItem(title: "Move ‘\(context.title)’ to Other Videos?",
+                                body: "Locks the local classification for \(files).\(unavailable) No files are moved on disk.",
+                                button: "Move to Other Videos") {
+                        edits.enqueue {
+                            do {
+                                if let override = try await scanner.store.markNotMovieOrShow(plan) {
+                                    scanner.publishLibraryItemChange(); await refresh()
+                                    showItemToast("Moved to Other Videos", undo: .classified(override.id))
+                                }
+                            } catch { errorMessage = error.localizedDescription }
                         }
-                    } catch { errorMessage = error.localizedDescription }
-                }
+                    }
+                } catch { errorMessage = error.localizedDescription }
             }
         case .removeFromLibrary:
             confirmItem(title: "Remove ‘\(context.title)’ from Library?",
