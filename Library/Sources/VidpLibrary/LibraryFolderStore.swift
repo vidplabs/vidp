@@ -1369,6 +1369,7 @@ public actor LibraryFolderStore {
                   current.nextWatched == plan.nextWatched else { throw ShowWatchedSelectionChanged() }
             try Self.setWatched(Set(plan.members.map { $0.identity.mediaID }), watched: plan.nextWatched, now: now, in: db)
         }
+        _ = try? recomputeAutoDelete(now: now)
     }
 
     /// Apply an exact-file selection atomically, retaining playback
@@ -1377,6 +1378,7 @@ public actor LibraryFolderStore {
         let unique = Set(ids)
         guard !unique.isEmpty else { return }
         try await pool().write { db in try Self.setWatched(unique, watched: watched, now: now, in: db) }
+        _ = try? recomputeAutoDelete(now: now)
     }
 
     private static func setWatched(_ ids: Set<Int64>, watched: Bool, now: Date, in db: Database) throws {
@@ -1389,7 +1391,6 @@ public actor LibraryFolderStore {
                     updated_at = excluded.updated_at, position_updated_at = excluded.position_updated_at
                 """, arguments: [watched, timestamp, timestamp, id])
         }
-        _ = try? recomputeAutoDelete(now: now)
     }
 
     /// Set or clear the explicit ignore decision for one registered media

@@ -248,4 +248,26 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].path))
     }
 
+
+    func testConfirmedWholeShowWatchedTransactionSchedulesAndUnwatchedCancels() async throws {
+        let names = (1...4).map { "QA Show/Season 01/QA Show S01E0\($0).mkv" }
+        let (_, db, store, files) = try await fixture(names)
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let rows = try await store.indexedVideos()
+        let showID = try XCTUnwrap(rows.first?.showID)
+        let plan = try await store.prepareShowWatched(showID, expected: rows, nextWatched: true)
+        try await store.setShowWatched(plan, now: completion)
+        let scheduled = try state(db)
+        XCTAssertEqual(scheduled.pending.compactMap { $0.eligibility.episode }, [1, 2, 3])
+        XCTAssertTrue(scheduled.pending.allSatisfy { $0.due == completion.addingTimeInterval(3600) })
+        let watchedRows = try await store.indexedVideos()
+        XCTAssertTrue(watchedRows.allSatisfy(\.isWatched))
+        let unwatch = try await store.prepareShowWatched(showID, expected: watchedRows, nextWatched: false)
+        try await store.setShowWatched(unwatch, now: completion.addingTimeInterval(100))
+        let canceled = try state(db)
+        XCTAssertEqual(canceled.rules.count, 1)
+        XCTAssertTrue(canceled.pending.isEmpty, "The actual reviewed whole-show transaction must immediately withdraw all requests")
+        XCTAssertTrue(files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+    }
+
 }

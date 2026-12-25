@@ -318,6 +318,18 @@ struct LibraryItemActionRouting {
     let focus: (LibraryItemSelection, Bool) -> Void
     let detailAutoDeleteCandidate: (LibraryItemSelection) async -> LibraryAutoDeleteCandidate?
     let toggleDetailAutoDelete: (LibraryItemSelection, LibraryAutoDeleteCandidate) -> Void
+
+    init(context: @escaping (LibraryItemSelection) -> LibraryItemActionContext?,
+         perform: @escaping (LibraryItemSelection, LibraryItemMenuAction) -> Void,
+         focus: @escaping (LibraryItemSelection, Bool) -> Void,
+         detailAutoDeleteCandidate: @escaping (LibraryItemSelection) async -> LibraryAutoDeleteCandidate? = { _ in nil },
+         toggleDetailAutoDelete: @escaping (LibraryItemSelection, LibraryAutoDeleteCandidate) -> Void = { _, _ in }) {
+        self.context = context
+        self.perform = perform
+        self.focus = focus
+        self.detailAutoDeleteCandidate = detailAutoDeleteCandidate
+        self.toggleDetailAutoDelete = toggleDetailAutoDelete
+    }
 }
 
 private struct LibraryItemActionRoutingKey: EnvironmentKey {

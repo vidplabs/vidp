@@ -1083,6 +1083,7 @@ private struct LibraryShellContent: View {
                             edits.enqueue {
                                 do {
                                     try await scanner.store.setShowWatched(plan)
+                                    scanner.publishLibraryItemChange()
                                     await refresh()
                                 } catch { errorMessage = error.localizedDescription }
                             }
