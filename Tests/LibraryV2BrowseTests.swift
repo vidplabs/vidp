@@ -24,6 +24,18 @@ final class LibraryV2BrowseTests: XCTestCase {
 
     @MainActor
     func testBrowseNavigationPreservesUserWindowSize() async throws {
+        try await exerciseBrowseNavigation(chrome: .system)
+    }
+
+    @MainActor
+    func testClassicBrowseHeadersRespectNativeToolbarSafeArea() async throws {
+        // Exercise the classic layout branch against real native geometry on
+        // modern macOS too. The CI legacy runner verifies actual classic hit-testing.
+        try await exerciseBrowseNavigation(chrome: .classic)
+    }
+
+    @MainActor
+    private func exerciseBrowseNavigation(chrome: LibraryBrowseChromePolicy) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let folder = root.appendingPathComponent("QA Media")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -37,7 +49,7 @@ final class LibraryV2BrowseTests: XCTestCase {
         XCTAssertEqual(indexed.first?.kind, "movie")
         let scanner = LibraryScanActions(store: store)
         let shell = LibraryWindowShellView(playerContainer: NSView(), scanner: scanner, startLocation: .library,
-                                           initialDestination: .movies) { _ in XCTFail("Navigation cannot play") }
+                                           initialDestination: .movies, browseChromePolicy: chrome) { _ in XCTFail("Navigation cannot play") }
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: LibraryHomeLayout.windowSize),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
@@ -92,10 +104,11 @@ final class LibraryV2BrowseTests: XCTestCase {
         let firstTitleRow = (0..<yMax).first { y in (xMin..<xMax).contains { x in isBright(x, y) } }
         print("Browse native geometry: titlebar=\(titlebarHeight), detailSafeArea=\(insets), firstTitleY=\(firstTitleRow.map { CGFloat($0) / scale } ?? -1)")
         let firstTitleY = CGFloat(try XCTUnwrap(firstTitleRow)) / scale
-        // The Library uses the full-height detail surface; native titlebar
-        // space is not an additional padding reservation on root browse pages.
-        XCTAssertGreaterThanOrEqual(firstTitleY, LibraryV2BrowsePresentation.topInset)
-        XCTAssertLessThan(firstTitleY, LibraryV2BrowsePresentation.topInset + 14)
+        // Classic AppKit toolbars occupy their actual measured safe area.
+        // Modern transparent chrome must retain the approved full-height detail.
+        let expectedTop = LibraryV2BrowsePresentation.topInset + (chrome.respectsNativeTopSafeArea ? insets.top : 0)
+        XCTAssertGreaterThanOrEqual(firstTitleY, expectedTop)
+        XCTAssertLessThan(firstTitleY, expectedTop + 14)
         func nativeTextFields(in view: NSView) -> [NSTextField] {
             (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap { nativeTextFields(in: $0) }
         }
@@ -106,6 +119,10 @@ final class LibraryV2BrowseTests: XCTestCase {
         print("Native Movies filter hit-test: center=\(filterCenter), hit=\(String(describing: filterHit.map { type(of: $0) }))")
         XCTAssertTrue(filterHit === filter || filterHit?.isDescendant(of: filter) == true,
                       "Native scroll viewport and titlebar must not intercept the top-row title filter")
+        if chrome.respectsNativeTopSafeArea {
+            let fieldTop = shell.bounds.height - filter.convert(filter.bounds, to: nil).maxY
+            XCTAssertGreaterThanOrEqual(fieldTop, insets.top, "Classic filter must be completely below native toolbar")
+        }
         XCTAssertTrue(window.makeFirstResponder(filter))
         for point: CGFloat in [0, 20, 40, 60, 80, 100] {
             let color = bitmap.colorAt(x: Int(450 * scale), y: Int(point * scale))?.usingColorSpace(.deviceRGB)

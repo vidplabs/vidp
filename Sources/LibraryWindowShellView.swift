@@ -11,6 +11,27 @@ enum LibraryStartLocation: String {
     static let defaultsKey = "libraryStartLocation"
 }
 
+/// The classic AppKit toolbar intercepts pointer events in its native hit
+/// region; contemporary transparent toolbar chrome permits full-bleed detail.
+/// Let the classic browse view respect the system's measured safe area instead
+/// of adding any fixed toolbar height or altering the hero artwork.
+enum LibraryBrowseChromePolicy {
+    case system, classic
+
+    var respectsNativeTopSafeArea: Bool {
+        switch self {
+        case .classic: return true
+        case .system:
+            if #available(macOS 26.0, *) { return false }
+            return true
+        }
+    }
+
+    func detailEdges(artworkBacked: Bool) -> Edge.Set {
+        artworkBacked || !respectsNativeTopSafeArea ? .top : []
+    }
+}
+
 /// Explicit command from the native app menu; ordinary playback return
 /// changes visibility without requesting a navigation reset.
 @MainActor
@@ -53,6 +74,7 @@ final class LibraryWindowShellView: NSView {
          ) ?? .library,
          initialDestination: LibraryDestination = .home,
          initialSearchQuery: String = "",
+         browseChromePolicy: LibraryBrowseChromePolicy = .system,
          openFiles: @escaping ([String]) -> Void) {
         self.playerContainer = playerContainer
         self.openFiles = openFiles
@@ -60,7 +82,8 @@ final class LibraryWindowShellView: NSView {
         let request = LibraryHomeNavigationRequest()
         homeRequest = request
         library = NSHostingView(rootView: LibraryShellContent(scanner: scanner, homeRequest: request, openFiles: openFiles,
-                                                              initialDestination: initialDestination, initialSearchQuery: initialSearchQuery))
+                                                              initialDestination: initialDestination, initialSearchQuery: initialSearchQuery,
+                                                              browseChromePolicy: browseChromePolicy))
         // AppKit owns the player window's size (including its explicit Library
         // minimum and the user's resize). SwiftUI's intrinsic-size negotiation
         // must not turn a destination's ideal content height into a window
@@ -185,6 +208,7 @@ private struct LibraryShellContent: View {
     @ObservedObject var scanner: LibraryScanActions
     @ObservedObject var homeRequest: LibraryHomeNavigationRequest
     let openFiles: ([String]) -> Void
+    let browseChromePolicy: LibraryBrowseChromePolicy
     @State private var navigation = LibraryNavigation()
     @State private var folders: [LibraryFolderStore.Folder] = []
     @State private var videos: [LibraryFolderStore.IndexedVideo] = []
@@ -205,8 +229,10 @@ private struct LibraryShellContent: View {
     @StateObject private var edits = LibrarySettingsEdits()
 
     init(scanner: LibraryScanActions, homeRequest: LibraryHomeNavigationRequest, openFiles: @escaping ([String]) -> Void,
-         initialDestination: LibraryDestination = .home, initialSearchQuery: String = "") {
+         initialDestination: LibraryDestination = .home, initialSearchQuery: String = "",
+         browseChromePolicy: LibraryBrowseChromePolicy = .system) {
         self.scanner = scanner
+        self.browseChromePolicy = browseChromePolicy
         self.homeRequest = homeRequest
         self.openFiles = openFiles
         var initial = LibraryNavigation()
@@ -267,9 +293,10 @@ private struct LibraryShellContent: View {
                             }
                         }
                     }
-                    // Keep the approved full-height Library detail surface.
-                    // Browse content owns its explicit top inset.
-                    .ignoresSafeArea(edges: .top)
+                    // Modern chrome and artwork stay full-bleed. Classic
+                    // browse headers must remain outside AppKit's toolbar hit region.
+                    .ignoresSafeArea(edges: browseChromePolicy.detailEdges(
+                        artworkBacked: navigation.detail != nil || navigation.destination == .home))
                     .onGeometryChange(for: CGRect.self) { proxy in
                         proxy.frame(in: .named("librarySplit"))
                     } action: { frame in
