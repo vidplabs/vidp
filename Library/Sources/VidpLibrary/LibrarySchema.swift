@@ -177,6 +177,39 @@ enum LibrarySchema {
         migrator.registerMigration("library-v10-continue-watching-dismissal") { db in
             try db.execute(sql: "ALTER TABLE playback_state ADD COLUMN continue_watching_dismissed_at REAL")
         }
+        migrator.registerMigration("library-v11-user-ignored") { db in
+            // The scanner's existing 'ignored' state is for retired identity
+            // records. User visibility is a separate durable decision.
+            try db.execute(sql: """
+                ALTER TABLE media_file ADD COLUMN user_ignored INTEGER NOT NULL DEFAULT 0
+                    CHECK(user_ignored IN (0,1));
+                ALTER TABLE media_file ADD COLUMN user_visibility_updated_at REAL;
+                ALTER TABLE media_file ADD COLUMN user_ignore_filename TEXT;
+                ALTER TABLE item ADD COLUMN user_hidden INTEGER NOT NULL DEFAULT 0 CHECK(user_hidden IN (0,1));
+                ALTER TABLE item ADD COLUMN user_visibility_updated_at REAL;
+                ALTER TABLE item ADD COLUMN user_other_override INTEGER NOT NULL DEFAULT 0 CHECK(user_other_override IN (0,1));
+                ALTER TABLE item ADD COLUMN user_other_override_group TEXT;
+                ALTER TABLE item ADD COLUMN user_other_override_label TEXT;
+                ALTER TABLE show ADD COLUMN user_hidden INTEGER NOT NULL DEFAULT 0 CHECK(user_hidden IN (0,1));
+                ALTER TABLE show ADD COLUMN user_visibility_updated_at REAL;
+                CREATE INDEX media_file_user_ignored ON media_file(folder_id, rel_path)
+                    WHERE user_ignored = 1;
+
+                DROP VIEW search_item_content;
+                CREATE VIEW search_item_content AS
+                    SELECT i.id AS id, i.title, i.original_title, s.title AS show_title,
+                        (SELECT group_concat(c.name, ' ') FROM credit c
+                         WHERE c.role = 'cast' AND ((c.owner_type = 'item' AND c.owner_id = i.id)
+                           OR (c.owner_type = 'show' AND c.owner_id = i.show_id))) AS cast_names,
+                        (SELECT group_concat(m.rel_path, ' ') FROM media_file m
+                         WHERE m.item_id = i.id AND m.folder_id IS NOT NULL AND m.user_ignored = 0) AS filename
+                    FROM item i LEFT JOIN show s ON s.id = i.show_id
+                    WHERE i.user_hidden = 0 AND coalesce(s.user_hidden, 0) = 0
+                      AND (NOT EXISTS (SELECT 1 FROM media_file m WHERE m.item_id = i.id AND m.user_ignored = 1)
+                        OR EXISTS (SELECT 1 FROM media_file m WHERE m.item_id = i.id AND m.user_ignored = 0));
+                """)
+            try rebuildSearchIndex(in: db)
+        }
         return migrator
     }
 

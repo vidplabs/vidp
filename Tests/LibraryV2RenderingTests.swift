@@ -44,7 +44,7 @@ final class LibraryV2RenderingTests: XCTestCase {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(color)
         }
-        let grid = LazyVGrid(columns: LibraryDetailFacts.columns(series: true, windowWidth: 1220),
+        let grid = LazyVGrid(columns: LibraryDetailFacts.columns(windowWidth: 1220),
                              alignment: .leading, spacing: 12) {
             field("Audio: English", color: Color(red: 1, green: 0, blue: 0))
             field("Subtitles: English, Hindi, French, Spanish, Japanese, Mandarin Chinese, Italian, Portuguese", color: Color(red: 0, green: 1, blue: 0))
@@ -70,8 +70,41 @@ final class LibraryV2RenderingTests: XCTestCase {
         XCTAssertEqual(file.first, subtitles.first)
         XCTAssertGreaterThan(subtitles.count, audio.count, "The subtitle field really wraps to a taller natural row")
         XCTAssertGreaterThan(subtitles.count, file.count)
-        XCTAssertEqual(LibraryDetailFacts.columns(series: true, windowWidth: 760).count, 1)
-        XCTAssertEqual(LibraryDetailFacts.columns(series: false, windowWidth: 760).count, 2)
+        XCTAssertEqual(LibraryDetailFacts.columns(windowWidth: 760).count, 1)
+        XCTAssertEqual(LibraryDetailFacts.columns(windowWidth: 899).count, 1)
+        XCTAssertEqual(LibraryDetailFacts.columns(windowWidth: 900).count, 3)
+        XCTAssertEqual(LibraryDetailFacts.columns(windowWidth: 1220).map(\.spacing), [40, 40, 40])
+    }
+
+    @MainActor
+    func testUnifiedDetailFactsRenderAndPreserveKnownFields() async throws {
+        let movieFile = LibraryDisplayMetadata.fileInfo(relativePath: "Example Movie.mkv", fileSize: 2_400_000_000, folderPath: "/Volumes/QA")
+        let episodeFile = LibraryDisplayMetadata.fileInfo(relativePath: "Show/Season 1/Episode.mp4", fileSize: 1_234_567, folderPath: "/Volumes/QA")
+        let tracks = LibraryTrackDetails(audio: ["English", "Hindi"], subtitles: ["English", "French", "Spanish", "Japanese", "Mandarin Chinese", "Italian", "Portuguese"])
+        for file in [movieFile, episodeFile] {
+            XCTAssertEqual(LibraryDetailFacts.fields(fileInfo: file, tracks: tracks), [
+                .init(label: "Audio", value: "English, Hindi"),
+                .init(label: "Subtitles", value: tracks.subtitles.joined(separator: ", ")),
+                .init(label: "File", value: file.joined(separator: " · "))
+            ])
+        }
+        XCTAssertEqual(LibraryDetailFacts.fields(fileInfo: ["MP4", "/Volumes/QA"], tracks: nil),
+                       [.init(label: "File", value: "MP4 · /Volumes/QA")])
+        XCTAssertEqual(LibraryDetailFacts.fields(fileInfo: [], tracks: .init(audio: [], subtitles: ["English"])),
+                       [.init(label: "Subtitles", value: "English")])
+        XCTAssertTrue(LibraryDetailFacts.fields(fileInfo: [], tracks: nil).isEmpty)
+
+        for (name, file) in [("movie", movieFile), ("episode", episodeFile)] {
+            for windowWidth: CGFloat in [1220, 760] {
+                let inset = LibrarySpacing.contentInset(forWindowWidth: windowWidth)
+                let contentWidth = windowWidth - 220
+                let component = LibraryDetailFacts(fileInfo: file, tracks: tracks)
+                    .environment(\.libraryWindowWidth, windowWidth)
+                    .environment(\.libraryContentInset, inset)
+                try await render(component, width: contentWidth, height: 260, mode: .dark,
+                                 name: "unified-detail-\(name)-\(Int(windowWidth))")
+            }
+        }
     }
 
     @MainActor

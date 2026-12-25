@@ -128,6 +128,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         )
 
         homepageView = LibraryWindowShellView(playerContainer: playerContainer, scanner: libraryScanner,
+                                               openFromBeginning: { [weak self] path in
+                                                   _ = self?.open(path: path, startOver: true)
+                                               },
                                                openFiles: { [weak self] paths in self?.open(paths: paths) })
         let playerController = NSViewController()
         playerController.view = homepageView
@@ -594,6 +597,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     @objc private func playNext() { playerDidRequestNext() }
     @objc private func playPrev() { playerDidRequestPrev() }
     @objc private func closeVideo() {
+        if let info = NSApp.keyWindow as? LibraryItemInfoNativeWindow { info.performClose(nil); return }
         guard window != nil, playerView != nil, hudOverlay != nil else { return }
         closeCurrentVideo()
     }
@@ -828,6 +832,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
              #selector(toggleHUDFromMenu), #selector(togglePlaylistFromMenu),
              #selector(togglePiPFromMenu),
              #selector(closeVideo):
+            if NSApp.keyWindow is LibraryItemInfoNativeWindow { return menuItem.action == #selector(closeVideo) }
             // Disabled items don't match key equivalents, which also keeps
             // single-letter shortcuts from firing while a sheet owns focus.
             guard window?.attachedSheet == nil, NSApp.modalWindow == nil else { return false }
@@ -1000,7 +1005,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     @discardableResult
     private func open(path suppliedPath: String, advancingPlaylist: Bool = false,
-                      replacingPlaylist: [HUDPlaylistSource]? = nil) -> Bool {
+                      replacingPlaylist: [HUDPlaylistSource]? = nil,
+                      startOver: Bool = false) -> Bool {
         // Use the same absolute path for mpv, position lookup and update relaunch.
         let path = UpdatePlaybackHandoff.absolutePath(for: suppliedPath)
         var isDir: ObjCBool = false
@@ -1018,7 +1024,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         if isAutomaticPiP && !keepAutomaticPiP { exitPiP() }
         savePosition()
         recordQueueDeparture()
-        resetPlaybackLoad()
+        resetPlaybackLoad(startOver: startOver)
         // Capture the homepage size only when opening from it while windowed;
         // overwriting here with a video-sized or fullscreen frame is what leaked
         // the video size into the homepage.
@@ -1183,9 +1189,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                                         duration: playerView.doubleProperty("duration"), reachedEnd: reachedEnd)
     }
 
-    private func resetPlaybackLoad() {
+    private func resetPlaybackLoad(startOver: Bool = false) {
         playbackLoad = UUID()
-        resumeGate = PlaybackResumeGate()
+        resumeGate = PlaybackResumeGate(startOver: startOver)
         applyingSavedSeek = false
         chosenTracks.removeAll()
         lastPlaybackDuration = nil

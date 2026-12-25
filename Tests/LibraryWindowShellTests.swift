@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import AppKit
+import GRDB
 import SwiftUI
 import VidpLibrary
 import XCTest
@@ -544,6 +545,27 @@ final class LibraryWindowShellTests: XCTestCase {
         guard case .show(let showID) = show.id else { return XCTFail("Expected a series card") }
         let episodes = LibraryPosterEntry.episodes(videos, showID: showID)
         XCTAssertEqual(episodes.map(\.episodeNumber), [1, 3, 7])
+        // Every native item-menu surface projects the same exact action target.
+        let currentFolders = try await store.folders()
+        let episode = try XCTUnwrap(episodes.first { LibraryVideoCard.isInProgress($0) })
+        let groupMenu = try XCTUnwrap(LibraryItemActionContext(selection: .show(showID), rows: videos, folders: currentFolders, canPlay: { _ in true }))
+        XCTAssertEqual(groupMenu.commands.compactMap(\.action), [.play, .toggleWatched, .getInfo, .copyMetadata, .showInFinder, .notMovieOrShow, .removeFromLibrary])
+        XCTAssertEqual(groupMenu.videos.count, 3)
+        XCTAssertEqual(groupMenu.removalTitle, "Remove Show from Library…")
+        XCTAssertTrue(groupMenu.commands.first { $0.action == .toggleWatched }?.title.hasPrefix("Mark All Episodes") == true)
+        let singleMenu = try XCTUnwrap(LibraryItemActionContext(selection: .video(episode.id, activityID: episode.id), rows: videos, folders: currentFolders, canPlay: { _ in true }))
+        XCTAssertEqual(singleMenu.commands.compactMap(\.action), [.play, .startOver, .removeContinueWatching, .toggleWatched, .getInfo, .copyMetadata, .showInFinder, .notMovieOrShow, .removeFromLibrary])
+        XCTAssertEqual(singleMenu.selection.target, .video(episode.id))
+        XCTAssertEqual(singleMenu.removalTitle, "Remove from Library…")
+        let offlineMenu = try XCTUnwrap(LibraryItemActionContext(selection: .video(episode.id), rows: videos, folders: currentFolders, canPlay: { _ in false }))
+        XCTAssertEqual(Set(offlineMenu.commands.filter { $0.action != nil && !$0.enabled }.compactMap(\.action)), [.play, .startOver, .showInFinder])
+        XCTAssertFalse(offlineMenu.snapshot().canReveal)
+        XCTAssertTrue(offlineMenu.snapshot().fileRows.contains { $0.label == "File Name" })
+        XCTAssertFalse(offlineMenu.snapshot().fileRows.contains { $0.label == "Resolution" })
+        let movieMenu = try XCTUnwrap(LibraryItemActionContext(selection: LibraryItemSelection(movie), rows: videos, folders: currentFolders, canPlay: { _ in true }))
+        XCTAssertFalse(movieMenu.commands.contains { $0.action == .startOver || $0.action == .removeContinueWatching || $0.action == .ignoreFile })
+        XCTAssertEqual(movieMenu.removalTitle, "Remove from Library…")
+        XCTAssertEqual(movieMenu.snapshot().detailRows.first { $0.label == "Playback" }?.value, "Unwatched")
         let seasons = LibrarySeriesPage.seasons(for: episodes)
         XCTAssertEqual(seasons.map(\.title), ["Season 1", "Season 2"])
         XCTAssertEqual(seasons.last?.episodes.map(\.episodeNumber), [3, 7])
@@ -1159,6 +1181,13 @@ final class LibraryWindowShellTests: XCTestCase {
         func facts(_ row: LibraryFolderStore.IndexedVideo) -> [String] {
             LibraryDisplayMetadata.fileInfo(relativePath: row.relativePath, fileSize: row.fileSize, folderPath: folder.path)
         }
+        for row in [offlineMovie, offlineEpisode] {
+            XCTAssertEqual(LibraryDetailFacts.fields(fileInfo: facts(row), tracks: row.trackMetadata), [
+                .init(label: "Audio", value: "English"),
+                .init(label: "Subtitles", value: "English"),
+                .init(label: "File", value: facts(row).joined(separator: " · "))
+            ])
+        }
         func render<V: View>(_ view: V) throws {
             let host = NSHostingView(rootView: view.frame(width: 1000, height: 720))
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
@@ -1205,6 +1234,10 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertEqual(missingMovie.resumePosition, 120)
         XCTAssertEqual(missingMovie.trackMetadata?.audio, ["English"])
         XCTAssertEqual(missingEpisode.mediaDuration, 2400)
+        XCTAssertEqual(LibraryDetailFacts.fields(fileInfo: facts(missingMovie), tracks: missingMovie.trackMetadata),
+                       LibraryDetailFacts.fields(fileInfo: facts(offlineMovie), tracks: offlineMovie.trackMetadata))
+        XCTAssertEqual(LibraryDetailFacts.fields(fileInfo: facts(missingEpisode), tracks: missingEpisode.trackMetadata),
+                       LibraryDetailFacts.fields(fileInfo: facts(offlineEpisode), tracks: offlineEpisode.trackMetadata))
         XCTAssertEqual(LibraryHeroPlaybackControls.availabilityReason(for: missingMovie, folderAvailable: true), "File is missing")
         XCTAssertEqual(LibrarySeriesPage.featuredEpisode(in: [missingEpisode], canPlay: { $0.isOnline })?.id, episode.id)
         try render(moviePage(missingMovie, folderAvailable: true))
@@ -1237,6 +1270,21 @@ final class LibraryWindowShellTests: XCTestCase {
         try bytes.write(to: file)
         let result = try XCTUnwrap(LibraryTrackProbe.inspect(file))
         XCTAssertEqual(try XCTUnwrap(result.duration), 2, accuracy: 0.1)
+        XCTAssertNil(result.width)
+        XCTAssertNil(result.height)
+        XCTAssertNil(result.videoCodec)
+        let syntheticVideo = root.appendingPathComponent("two-frames.y4m")
+        var yuv = Data("YUV4MPEG2 W16 H16 F1:1 Ip A1:1 C420jpeg\n".utf8)
+        for _ in 0..<2 {
+            yuv.append(Data("FRAME\n".utf8))
+            yuv.append(Data(repeating: 128, count: 16 * 16 * 3 / 2))
+        }
+        try yuv.write(to: syntheticVideo)
+        let technical = try XCTUnwrap(LibraryTrackProbe.inspect(syntheticVideo))
+        XCTAssertEqual(technical.width, 16)
+        XCTAssertEqual(technical.height, 16)
+        XCTAssertNotNil(technical.videoCodec)
+        XCTAssertNil(technical.hdr)
         let broken = root.appendingPathComponent("broken.mkv")
         try Data("not media".utf8).write(to: broken)
         XCTAssertNil(LibraryTrackProbe.inspect(broken))
@@ -1317,4 +1365,102 @@ final class LibraryWindowShellTests: XCTestCase {
         shell.setPlaybackActive(false)
         XCTAssertTrue(player.isHidden)
     }
+
+    @MainActor
+    func testItemMenuRemovalScopesFollowActualLinkedVersions() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("QA Media")
+        let season = folder.appendingPathComponent("QA Show/Season 01")
+        try FileManager.default.createDirectory(at: season, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let urls = [
+            folder.appendingPathComponent("Aster (2024).mkv"),
+            folder.appendingPathComponent("Aster (2024) [720p].mkv"),
+            folder.appendingPathComponent("Aster (2024) [1080p].mkv"),
+            season.appendingPathComponent("QA Show S01E01.mkv"),
+            season.appendingPathComponent("QA Show S01E01 [720p].mkv"),
+            season.appendingPathComponent("QA Show S01E02.mkv"),
+            folder.appendingPathComponent("Screen Recording 2026-12-25 at 12.00.00.mov")
+        ]
+        for (index, url) in urls.enumerated() {
+            try Data(repeating: UInt8(index + 1), count: 1_100_000 + index).write(to: url)
+        }
+        let database = root.appendingPathComponent("Library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        _ = try await store.scan()
+        let initial = try await store.indexedVideos()
+        let ids = try urls.map { url in try XCTUnwrap(initial.first { $0.relativePath.hasSuffix(url.lastPathComponent) }?.id) }
+        let folders = try await store.folders()
+        let db = try DatabaseQueue(path: database.path)
+        // Seed proven shared item relationships only; the similarly titled
+        // third movie deliberately retains its independent item ID.
+        try await db.write { connection in
+            for (first, second) in [(ids[0], ids[1]), (ids[3], ids[4])] {
+                let item = try XCTUnwrap(Int64.fetchOne(connection, sql: "SELECT item_id FROM media_file WHERE id = ?", arguments: [first]))
+                try connection.execute(sql: "UPDATE media_file SET item_id = ? WHERE id = ?", arguments: [item, second])
+            }
+            let independent = try XCTUnwrap(Int64.fetchOne(connection, sql: "SELECT item_id FROM media_file WHERE id = ?", arguments: [ids[2]]))
+            let shared = try XCTUnwrap(Int64.fetchOne(connection, sql: "SELECT item_id FROM media_file WHERE id = ?", arguments: [ids[0]]))
+            XCTAssertNotEqual(independent, shared)
+        }
+
+        func context(_ id: Int64, rows: [LibraryFolderStore.IndexedVideo], activityID: Int64? = nil) throws -> LibraryItemActionContext {
+            try XCTUnwrap(LibraryItemActionContext(selection: .video(id, activityID: activityID), rows: rows, folders: folders, canPlay: { $0.isOnline }))
+        }
+        func assertRemove(_ menu: LibraryItemActionContext, title: String, ignore: Bool, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertEqual(menu.commands.first { $0.action == .removeFromLibrary }?.title, title, file: file, line: line)
+            XCTAssertEqual(menu.commands.first { $0.action == .ignoreFile }?.title, ignore ? "Ignore This File…" : nil, file: file, line: line)
+        }
+        var rows = try await store.indexedVideos()
+        for id in [ids[0], ids[1]] {
+            let movie = try context(id, rows: rows)
+            XCTAssertEqual(movie.exactVideo?.linkedVersionCount, 2)
+            assertRemove(movie, title: "Remove Title from Library…", ignore: true)
+        }
+        assertRemove(try context(ids[2], rows: rows), title: "Remove from Library…", ignore: false)
+        assertRemove(try context(ids[5], rows: rows), title: "Remove from Library…", ignore: false)
+        let recording = try context(ids[6], rows: rows)
+        XCTAssertEqual(recording.exactVideo?.kind, "other")
+        assertRemove(recording, title: "Remove from Library…", ignore: false)
+        XCTAssertFalse(recording.commands.contains { $0.action == .notMovieOrShow })
+        let episode = try context(ids[3], rows: rows)
+        assertRemove(episode, title: "Remove Episode from Library…", ignore: true)
+        let cwEpisode = try context(ids[3], rows: rows, activityID: ids[5])
+        XCTAssertEqual(cwEpisode.selection.target, .video(ids[3]))
+        XCTAssertTrue(cwEpisode.commands.contains { $0.action == .removeContinueWatching })
+        assertRemove(cwEpisode, title: "Remove Episode from Library…", ignore: true)
+        let showID = try XCTUnwrap(episode.exactVideo?.showID)
+        let show = try XCTUnwrap(LibraryItemActionContext(selection: .show(showID), rows: rows, folders: folders, canPlay: { $0.isOnline }))
+        assertRemove(show, title: "Remove Show from Library…", ignore: false)
+
+        // Actual retained offline and missing variants still have proven
+        // links; ordinary browse omits missing rows but the count stays valid.
+        try await db.write { connection in
+            try connection.execute(sql: "UPDATE media_file SET state = 'offline' WHERE id = ?", arguments: [ids[0]])
+            try connection.execute(sql: "UPDATE media_file SET state = 'missing' WHERE id = ?", arguments: [ids[1]])
+        }
+        rows = try await store.indexedVideos()
+        XCTAssertFalse(rows.contains { $0.id == ids[1] })
+        let offline = try context(ids[0], rows: rows)
+        XCTAssertEqual(offline.exactVideo?.linkedVersionCount, 2)
+        assertRemove(offline, title: "Remove Title from Library…", ignore: true)
+        XCTAssertFalse(try XCTUnwrap(offline.commands.first { $0.action == .play }).enabled)
+        XCTAssertFalse(try XCTUnwrap(offline.commands.first { $0.action == .showInFinder }).enabled)
+        let detail = try await store.indexedVideos(includingMissingFor: .video(ids[1]))
+        let missing = try context(ids[1], rows: detail)
+        XCTAssertTrue(try XCTUnwrap(missing.exactVideo).isMissing)
+        assertRemove(missing, title: "Remove Title from Library…", ignore: true)
+
+        // The remaining visible variant becomes a single-file menu after
+        // exact-file exclusion, and expands again after restoring it.
+        _ = try await store.setUserIgnored(mediaID: ids[1], ignored: true)
+        rows = try await store.indexedVideos()
+        assertRemove(try context(ids[0], rows: rows), title: "Remove from Library…", ignore: false)
+        XCTAssertTrue(rows.contains { $0.id == ids[2] }, "Independent same-title file is not excluded")
+        _ = try await store.restoreLibraryVisibility(.file(ids[1]))
+        rows = try await store.indexedVideos()
+        assertRemove(try context(ids[0], rows: rows), title: "Remove Title from Library…", ignore: true)
+    }
+
 }

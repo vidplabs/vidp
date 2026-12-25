@@ -42,14 +42,21 @@ enum LibraryLocalGroupingStore {
     }
 
     static func assign(mediaID: Int64, path: String, folderName: String, hint: LibraryLocalGrouping.Hint,
-                       inferenceYear: Int, in db: Database) throws {
+                       inferenceYear: Int, allowHiddenReclassification: Bool = false, in db: Database) throws {
         let row = try Row.fetchOne(db, sql: """
-            SELECT m.item_id, m.local_grouping_context, i.local_grouping, i.locked, i.provider, i.match_state
-            FROM media_file m LEFT JOIN item i ON i.id = m.item_id WHERE m.id = ?
+            SELECT m.item_id, m.local_grouping_context, i.local_grouping, i.locked, i.provider, i.match_state,
+                   i.user_hidden, s.user_hidden AS show_hidden
+            FROM media_file m LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
+            WHERE m.id = ?
             """, arguments: [mediaID])
         guard let row else { return }
         let itemID: Int64? = row["item_id"]
         if itemID != nil {
+            // A hidden logical item/show retains its known group association
+            // during rescans and moves. A new episode still resolves through
+            // the show's stable group key. Explicit restore allows normal
+            // inference again; hidden state doesn't masquerade as a lock.
+            if !allowHiddenReclassification && ((row["user_hidden"] as Bool?) == true || (row["show_hidden"] as Bool?) == true) { return }
             // Never reinterpret provider data or a manually assigned item.
             guard (row["local_grouping"] as Bool?) == true, (row["locked"] as Bool?) == false,
                   (row["provider"] as String?) == nil,

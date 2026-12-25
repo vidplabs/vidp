@@ -117,6 +117,10 @@ struct LibraryPlaybackStore {
     /// An audio selection never stands in for a position or subtitle update.
     static func mergePlayback(from source: Int64, into target: Int64, in db: Database) throws {
         guard source != target else { return }
+        // Callers merge only proven aliases of one media identity. Preserve
+        // the most recent explicit visibility decision without changing
+        // playback state, paths, or scanner availability.
+        try LibraryItemVisibilityStore.mergeDecision(from: source, into: target, in: db)
         let groups = [
             ("position_updated_at", ["position", "duration", "watched", "play_count", "last_played_at"]),
             ("aid_updated_at", ["aid"]),
@@ -271,7 +275,16 @@ struct LibraryPlaybackStore {
                         SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? AND fingerprint = ?
                         """, arguments: [path, fingerprint])
                     for duplicate in duplicates {
-                        try mergePlayback(from: duplicate, into: id, in: db)
+                        let hasLogicalVisibility = try Bool.fetchOne(db, sql: """
+                            SELECT EXISTS(SELECT 1 FROM media_file m JOIN item i ON i.id = m.item_id
+                                LEFT JOIN show s ON s.id = i.show_id WHERE m.id = ?
+                                AND (i.user_visibility_updated_at IS NOT NULL OR s.user_visibility_updated_at IS NOT NULL))
+                            """, arguments: [duplicate]) == true
+                        if hasLogicalVisibility {
+                            try LibraryScanIndex.absorbPlayback(from: duplicate, into: id, in: db)
+                        } else {
+                            try mergePlayback(from: duplicate, into: id, in: db)
+                        }
                         try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [duplicate])
                     }
                 }

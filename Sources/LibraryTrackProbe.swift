@@ -69,17 +69,39 @@ enum LibraryTrackProbe {
                     defer { mpv_free(value) }
                     return String(cString: value)
                 }
+                func number(_ name: String) -> Int? {
+                    var value: Int64 = 0
+                    guard mpv_get_property(handle, name, MPV_FORMAT_INT64, &value) >= 0, value > 0 else { return nil }
+                    return Int(exactly: value)
+                }
                 var audio: [String] = [], subtitles: [String] = []
+                var videoTrack: String?
                 for index in 0..<count {
                     let prefix = "track-list/\(index)/"
-                    guard let type = string(prefix + "type"), type == "audio" || type == "sub" else { continue }
-                    guard let label = LibraryTrackDetails.label(language: string(prefix + "lang")) else { continue }
-                    if type == "audio" { audio.append(label) } else { subtitles.append(label) }
+                    guard let type = string(prefix + "type") else { continue }
+                    if type == "video", string(prefix + "albumart") != "yes" {
+                        if videoTrack == nil || string(prefix + "selected") == "yes" { videoTrack = prefix }
+                    } else if type == "audio" || type == "sub" {
+                        guard let label = LibraryTrackDetails.label(language: string(prefix + "lang")) else { continue }
+                        if type == "audio" { audio.append(label) } else { subtitles.append(label) }
+                    }
                 }
                 var duration: Double = 0
                 let hasDuration = mpv_get_property(handle, "duration", MPV_FORMAT_DOUBLE, &duration) >= 0
+                let width = videoTrack.flatMap { number($0 + "demux-w") ?? number("video-params/w") }
+                let height = videoTrack.flatMap { number($0 + "demux-h") ?? number("video-params/h") }
+                let codec = videoTrack.flatMap { string($0 + "codec") }
+                // Report only the transfer function actually exposed by mpv,
+                // not an inferred HDR standard, and never label an unknown as SDR.
+                let hdr: String?
+                switch videoTrack.flatMap({ _ in string("video-params/gamma") })?.lowercased() {
+                case "pq", "smpte2084": hdr = "PQ"
+                case "hlg", "arib-std-b67": hdr = "HLG"
+                default: hdr = nil
+                }
                 return LibraryTrackDetails(audio: LibraryTrackDetails.unique(audio), subtitles: LibraryTrackDetails.unique(subtitles),
-                                           duration: hasDuration ? duration : nil)
+                                           duration: hasDuration ? duration : nil, width: width, height: height,
+                                           videoCodec: codec, hdr: hdr)
             }
             if event.event_id == MPV_EVENT_END_FILE || event.event_id == MPV_EVENT_SHUTDOWN { return nil }
         }

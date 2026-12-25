@@ -70,7 +70,7 @@ extension LibraryDatabaseTests {
             try opened.pool.read { db in
                 for name in names { XCTAssertTrue(try db.tableExists(name), name) }
                 XCTAssertEqual(try String.fetchOne(db, sql: "SELECT value FROM fixture"), "keep")
-                XCTAssertEqual(try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations"), ["library-v1", "library-v2-scan-identity", "library-v3-playback-field-clocks", "library-v4-detached-playback", "library-v5-observed-playback-paths", "library-v6-observation-revision", "library-v7-playback-bindings", "library-v8-local-grouping", "library-v9-finder-date-added", "library-v10-continue-watching-dismissal"])
+                XCTAssertEqual(try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations"), ["library-v1", "library-v2-scan-identity", "library-v3-playback-field-clocks", "library-v4-detached-playback", "library-v5-observed-playback-paths", "library-v6-observation-revision", "library-v7-playback-bindings", "library-v8-local-grouping", "library-v9-finder-date-added", "library-v10-continue-watching-dismissal", "library-v11-user-ignored"])
             }
         }
     }

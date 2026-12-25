@@ -56,6 +56,7 @@ final class LibraryWindowShellView: NSView {
     private let library: NSHostingView<LibraryShellContent>
     private let homeRequest: LibraryHomeNavigationRequest
     private let openFiles: ([String]) -> Void
+    private let openFromBeginning: (String) -> Void
     private var showingIdlePlayer: Bool
     private weak var libraryResponder: NSResponder?
     private var previousMinimum: NSSize?
@@ -75,15 +76,18 @@ final class LibraryWindowShellView: NSView {
          initialDestination: LibraryDestination = .home,
          initialSearchQuery: String = "",
          browseChromePolicy: LibraryBrowseChromePolicy = .system,
+         openFromBeginning: @escaping (String) -> Void = { _ in },
          openFiles: @escaping ([String]) -> Void) {
         self.playerContainer = playerContainer
         self.openFiles = openFiles
+        self.openFromBeginning = openFromBeginning
         showingIdlePlayer = startLocation == .player
         let request = LibraryHomeNavigationRequest()
         homeRequest = request
         library = NSHostingView(rootView: LibraryShellContent(scanner: scanner, homeRequest: request, openFiles: openFiles,
                                                               initialDestination: initialDestination, initialSearchQuery: initialSearchQuery,
-                                                              browseChromePolicy: browseChromePolicy))
+                                                              browseChromePolicy: browseChromePolicy,
+                                                              openFromBeginning: openFromBeginning))
         // AppKit owns the player window's size (including its explicit Library
         // minimum and the user's resize). SwiftUI's intrinsic-size negotiation
         // must not turn a destination's ideal content height into a window
@@ -208,6 +212,7 @@ private struct LibraryShellContent: View {
     @ObservedObject var scanner: LibraryScanActions
     @ObservedObject var homeRequest: LibraryHomeNavigationRequest
     let openFiles: ([String]) -> Void
+    let openFromBeginning: (String) -> Void
     let browseChromePolicy: LibraryBrowseChromePolicy
     @State private var navigation = LibraryNavigation()
     @State private var folders: [LibraryFolderStore.Folder] = []
@@ -227,12 +232,29 @@ private struct LibraryShellContent: View {
     @State private var pendingRemoval: LibraryFolderStore.Folder?
     @State private var errorMessage: String?
     @StateObject private var edits = LibrarySettingsEdits()
+    @State private var itemInfoWindow: LibraryItemInfoWindow?
+    @State private var infoGeneration = UUID()
+    @State private var focusedItem: LibraryItemSelection?
+    @State private var toastMessage: String?
+    @State private var toastGeneration = UUID()
+    @State private var toastHovered = false
+    @State private var toastOffersUndo = false
+    @State private var lastUndo: ItemUndo?
+
+    private enum ItemUndo {
+        case hidden(LibraryFolderStore.ItemActionTarget)
+        case ignored(Int64)
+        case classified(String)
+    }
+
 
     init(scanner: LibraryScanActions, homeRequest: LibraryHomeNavigationRequest, openFiles: @escaping ([String]) -> Void,
          initialDestination: LibraryDestination = .home, initialSearchQuery: String = "",
-         browseChromePolicy: LibraryBrowseChromePolicy = .system) {
+         browseChromePolicy: LibraryBrowseChromePolicy = .system,
+         openFromBeginning: @escaping (String) -> Void = { _ in }) {
         self.scanner = scanner
         self.browseChromePolicy = browseChromePolicy
+        self.openFromBeginning = openFromBeginning
         self.homeRequest = homeRequest
         self.openFiles = openFiles
         var initial = LibraryNavigation()
@@ -311,6 +333,39 @@ private struct LibraryShellContent: View {
         }
         .environment(\.libraryContentInset, contentInset)
         .environment(\.libraryWindowWidth, windowWidth)
+        .environment(\.libraryItemActionRouting, LibraryItemActionRouting(context: actionContext, perform: performItemAction, focus: { selection, focused in
+            if focused { focusedItem = selection }
+            else if focusedItem == selection { focusedItem = nil }
+        }))
+        .background(LibraryItemShortcut { key in
+            switch key {
+            case "i":
+                guard let selection = keyboardSelection else { return false }
+                performItemAction(selection, .getInfo)
+                return true
+            case "z":
+                guard lastUndo != nil else { return false }
+                undoItemAction()
+                return true
+            default: return false
+            }
+        })
+        .overlay(alignment: .bottom) {
+            if let toastMessage {
+                HStack(spacing: 12) {
+                    Text(toastMessage)
+                    if toastOffersUndo && lastUndo != nil { Button("Undo", action: undoItemAction).buttonStyle(.plain).foregroundStyle(.blue) }
+                }
+                .font(.system(size: 13))
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.bottom, 24)
+                .onHover { toastHovered = $0 }
+                .transition(.opacity)
+            }
+        }
+        .onChange(of: navigation.detail) { _, _ in focusedItem = nil }
+
         // The native split view extends into the title bar; clipping this stack
         // would cut off that region, including the first sidebar rows.
         .task(id: RefreshKey(scan: scanner.revision, playback: scanner.playbackRevision, detail: navigation.detail)) { await refresh() }
@@ -760,6 +815,7 @@ private struct LibraryShellContent: View {
     private func selectDestination(_ destination: LibraryDestination) {
         guard destination != navigation.destination else { return }
         selectedGenre = nil
+        focusedItem = nil
         titleFilter.clear()
         titleFilterFocused = false
         homeOffset = 0
@@ -899,7 +955,195 @@ private struct LibraryShellContent: View {
         }
     }
 
+    private func actionContext(_ selection: LibraryItemSelection) -> LibraryItemActionContext? {
+        LibraryItemActionContext(selection: selection, rows: detailVideos, folders: folders, canPlay: canPlay)
+    }
+
+    private var keyboardSelection: LibraryItemSelection? {
+        if let focusedItem, actionContext(focusedItem) != nil { return focusedItem }
+        switch navigation.detail {
+        case .video(let id): return .video(id)
+        case .series(let id):
+            return LibrarySeriesPage.featuredEpisode(in: LibraryPosterEntry.episodes(detailVideos, showID: id), canPlay: canPlay).map { .video($0.id) }
+        case nil: return nil
+        }
+    }
+
+    private func performItemAction(_ selection: LibraryItemSelection, _ action: LibraryItemMenuAction) {
+        guard let context = actionContext(selection), context.commands.contains(where: { $0.action == action && $0.enabled }) else { return }
+        switch action {
+        case .play, .startOver:
+            if let video = context.playbackVideo { play(video, startOver: action == .startOver) }
+        case .removeContinueWatching:
+            if case .video(_, let activityID?) = selection {
+                edits.enqueue {
+                    do { try await scanner.store.updateContinueWatching(activityID, action: .remove); await refresh() }
+                    catch { errorMessage = error.localizedDescription }
+                }
+            }
+        case .toggleWatched:
+            let next = !context.watched
+            let apply = { markPortraitWatched(context.videos.map(\.id), next) }
+            if context.isShow {
+                let seasons = Set(context.videos.compactMap(\.seasonNumber)).count
+                confirmItem(title: "Mark All Episodes of ‘\(context.title)’ as \(next ? "Watched" : "Unwatched")?",
+                            body: "\(context.videos.count) files in \(seasons) known seasons. This clears active Continue Watching progress.",
+                            button: next ? "Mark as Watched" : "Mark as Unwatched", apply: apply)
+            } else { apply() }
+        case .getInfo: presentItemInfo(context)
+        case .copyMetadata: copyItemText(context.snapshot().metadataCopyText, message: "Copied metadata")
+        case .showInFinder: revealItem(context.selection)
+        case .notMovieOrShow:
+            confirmItem(title: "Move ‘\(context.title)’ to Other Videos?",
+                        body: "Locks the local classification for \(context.videos.count) selected file(s). No files are moved on disk.",
+                        button: "Move to Other Videos") {
+                edits.enqueue {
+                    do {
+                        if let override = try await scanner.store.markNotMovieOrShow(context.selection.target) {
+                            scanner.publishLibraryItemChange(); await refresh()
+                            showItemToast("Moved to Other Videos", undo: .classified(override.id))
+                        }
+                    } catch { errorMessage = error.localizedDescription }
+                }
+            }
+        case .removeFromLibrary:
+            confirmItem(title: "Remove ‘\(context.title)’ from Library?",
+                        body: context.removalExplanation,
+                        button: "Remove") {
+                edits.enqueue {
+                    do {
+                        if try await scanner.store.setLibraryHidden(context.selection.target, hidden: true) {
+                            scanner.publishLibraryItemChange(); await refresh()
+                            showItemToast("Removed from Library", undo: .hidden(context.selection.target))
+                        }
+                    } catch { errorMessage = error.localizedDescription }
+                }
+            }
+        case .ignoreFile:
+            guard let video = context.exactVideo else { return }
+            confirmItem(title: "Ignore This File Across Rescans?",
+                        body: "Excludes the exact file from Vidp Library even if renamed or rescanned. The file on disk is not deleted.",
+                        button: "Ignore") {
+                edits.enqueue {
+                    do {
+                        if try await scanner.store.setUserIgnored(mediaID: video.id, ignored: true) {
+                            scanner.publishLibraryItemChange(); await refresh()
+                            showItemToast("File ignored", undo: .ignored(video.id))
+                        }
+                    } catch { errorMessage = error.localizedDescription }
+                }
+            }
+        }
+    }
+
+    private func confirmItem(title: String, body: String, button: String, apply: @escaping () -> Void) {
+        guard let window = NSApp.keyWindow, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = body
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { response in
+            if response == .alertFirstButtonReturn { apply() }
+        }
+    }
+
+    private func showItemToast(_ message: String, undo: ItemUndo? = nil) {
+        if let undo { lastUndo = undo }
+        toastOffersUndo = undo != nil
+        let generation = UUID()
+        toastGeneration = generation
+        toastHovered = false
+        withAnimation(.easeInOut(duration: 0.10)) { toastMessage = message }
+        Task { @MainActor in
+            var elapsed = 0
+            while toastGeneration == generation && elapsed < 35 {
+                try? await Task.sleep(for: .milliseconds(100))
+                if !toastHovered { elapsed += 1 }
+            }
+            if toastGeneration == generation {
+                withAnimation(.easeInOut(duration: 0.10)) { toastMessage = nil }
+            }
+        }
+    }
+
+    private func undoItemAction() {
+        guard let undo = lastUndo else { return }
+        lastUndo = nil
+        edits.enqueue {
+            do {
+                switch undo {
+                case .hidden(let target): _ = try await scanner.store.setLibraryHidden(target, hidden: false)
+                case .ignored(let id): _ = try await scanner.store.setUserIgnored(mediaID: id, ignored: false)
+                case .classified(let id): _ = try await scanner.store.resetOtherClassification(id)
+                }
+                scanner.publishLibraryItemChange(); await refresh()
+                showItemToast("Restored")
+            } catch { lastUndo = undo; errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func copyItemText(_ text: String, message: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        showItemToast(message)
+    }
+
+    private func revealItem(_ selection: LibraryItemSelection) {
+        guard let context = actionContext(selection), context.canReveal else { return }
+        Task {
+            do {
+                if let video = context.exactVideo {
+                    if let file = try await scanner.store.inspectVideo(video, inspect: { $0 }) {
+                        NSWorkspace.shared.activateFileViewerSelecting([file])
+                    } else { await refresh() }
+                } else if let directory = context.commonFolderURL, let folder = context.folder,
+                          let witness = context.videos.first(where: canPlay),
+                          try await scanner.store.inspectVideo(witness, inspect: { _ in true }) == true,
+                          let current = try await scanner.store.folders().first(where: { $0.id == folder.id && $0.isAvailable && $0.path == folder.path }) {
+                    let root = URL(fileURLWithPath: current.path).resolvingSymlinksInPath()
+                    let resolved = directory.resolvingSymlinksInPath()
+                    guard resolved.path.hasPrefix(root.path == "/" ? "/" : root.path + "/"),
+                          (try? resolved.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { return }
+                    NSWorkspace.shared.activateFileViewerSelecting([resolved])
+                }
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func presentItemInfo(_ context: LibraryItemActionContext) {
+        let panel = itemInfoWindow ?? LibraryItemInfoWindow()
+        itemInfoWindow = panel
+        let generation = UUID()
+        infoGeneration = generation
+        panel.present(snapshot: context.snapshot(),
+                      copyMetadata: { copyItemText($0, message: "Copied metadata") },
+                      copyFileInfo: { copyItemText($0, message: "Copied file info") },
+                      showInFinder: { revealItem(context.selection) })
+        guard let video = context.exactVideo, context.playbackAvailable else { return }
+        Task {
+            let tracks = await loadInfoTracks(video)
+            guard generation == infoGeneration, let latest = actionContext(context.selection) else { return }
+            panel.update(snapshot: latest.snapshot(tracks: tracks))
+        }
+    }
+
+    private func loadInfoTracks(_ video: LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails? {
+        let store = scanner.store
+        return await LibraryTrackProbeGate.shared.run {
+            let cached = try? await store.cachedTrackMetadata(for: video)
+            if let cached, cached.duration != nil, cached.width != nil, cached.videoCodec != nil { return cached }
+            guard !Task.isCancelled, let tracks = try? await store.inspectVideo(video, inspect: { LibraryTrackProbe.inspect($0) }),
+                  !Task.isCancelled, (try? await store.saveTrackMetadata(tracks, for: video)) == true else { return cached }
+            return tracks
+        }
+    }
+
     private func play(_ video: LibraryFolderStore.IndexedVideo) {
+        play(video, startOver: false)
+    }
+
+    private func play(_ video: LibraryFolderStore.IndexedVideo, startOver: Bool) {
         let components = video.relativePath.split(separator: "/", omittingEmptySubsequences: false)
         guard video.isOnline, !components.isEmpty,
               components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return }
@@ -917,7 +1161,8 @@ private struct LibraryShellContent: View {
                     scanner.scan(folder.id)
                     return
                 }
-                openFiles([file.path])
+                if startOver { openFromBeginning(file.path) }
+                else { openFiles([file.path]) }
             } catch { errorMessage = error.localizedDescription }
         }
     }
