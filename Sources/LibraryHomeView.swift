@@ -9,23 +9,41 @@ import VidpLibrary
 /// Continue Watching and poster shelves at their distinct original ratios.
 enum LibraryHomeLayout {
     static let windowSize = NSSize(width: 1220, height: 720)
-    static let minimumWindowSize = NSSize(width: 700, height: 510)
+    static let minimumWindowSize = NSSize(width: 760, height: 510)
     static let heroRatio: CGFloat = 16.0 / 9.0
     static let continueCard = CGSize(width: 294, height: 196)
     static let posterCard = CGSize(width: 168, height: 252)
+    static let posterLabelGap: CGFloat = 8
+    static let posterLabelHeight: CGFloat = 36
+    static let posterFootprint = CGSize(width: 168, height: 296)
+    static let homeHeroHeight: CGFloat = 400
 }
 
 /// Shared margins and gaps for Library content. Native chrome and
 /// full-bleed artwork keep their own geometry.
 enum LibrarySpacing {
     static let contentInset: CGFloat = 40
+    static func contentInset(forWindowWidth width: CGFloat) -> CGFloat { width >= 1032 ? 40 : 24 }
     static let verticalInset: CGFloat = 16
-    static let sectionGap: CGFloat = 24
+    static let sectionGap: CGFloat = 36
     static let headingGap: CGFloat = 16
     static let cardGap: CGFloat = 20
     static let controlGap: CGFloat = 12
     static let compactControlHeight: CGFloat = 24
     static let compactControlLabelHeight: CGFloat = 16
+}
+
+private struct LibraryContentInsetKey: EnvironmentKey { static let defaultValue: CGFloat = 40 }
+private struct LibraryWindowWidthKey: EnvironmentKey { static let defaultValue: CGFloat = 1220 }
+extension EnvironmentValues {
+    var libraryContentInset: CGFloat {
+        get { self[LibraryContentInsetKey.self] }
+        set { self[LibraryContentInsetKey.self] = newValue }
+    }
+    var libraryWindowWidth: CGFloat {
+        get { self[LibraryWindowWidthKey.self] }
+        set { self[LibraryWindowWidthKey.self] = newValue }
+    }
 }
 
 /// Portrait status is conservative: playback history, not shelf visibility,
@@ -210,20 +228,21 @@ struct LibraryContinueWatchingEntry: Identifiable {
 
 struct LibraryHeroArtwork: View {
     var posterStyle: LibraryPosterStyle? = nil
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let canvas = LibraryV2Theme.canvas(scheme)
         ZStack {
-            if let posterStyle {
-                posterStyle.heroBackground
-                LinearGradient(colors: [.black.opacity(0.4), .clear],
-                               startPoint: .bottomLeading, endPoint: .bottomTrailing)
-            } else {
-                LinearGradient(colors: [Color(red: 0.19, green: 0.27, blue: 0.30),
-                                        Color(nsColor: .windowBackgroundColor)],
-                               startPoint: .topTrailing, endPoint: .bottomLeading)
-                LinearGradient(colors: [.black.opacity(0.72), .clear],
-                               startPoint: .bottomLeading, endPoint: .topTrailing)
-            }
+            if let posterStyle { posterStyle.heroBackground }
+            else { canvas }
+            LinearGradient(stops: [.init(color: canvas.opacity(0), location: 0),
+                                   .init(color: canvas.opacity(0.45), location: 0.55),
+                                   .init(color: canvas, location: 1)],
+                           startPoint: .top, endPoint: .bottom)
+            LinearGradient(stops: [.init(color: canvas.opacity(0.85), location: 0),
+                                   .init(color: canvas.opacity(0.30), location: 0.45),
+                                   .init(color: canvas.opacity(0), location: 1)],
+                           startPoint: .leading, endPoint: .trailing)
         }
         .clipped()
         .accessibilityHidden(true)
@@ -248,6 +267,7 @@ struct LibraryHomeView: View {
     let canPlay: (LibraryFolderStore.IndexedVideo) -> Bool
     let isScanning: Bool
     let allFoldersOffline: Bool
+    @Environment(\.colorScheme) private var scheme
 
     static func emptyMessage(hasFolders: Bool, isScanning: Bool, allFoldersOffline: Bool) -> String {
         if !hasFolders { return "Add a folder to get started." }
@@ -302,11 +322,9 @@ struct LibraryHomeView: View {
             }
             return true
         }
-        let lastPlayed = videos.lazy.filter { eligible($0) && $0.lastPlayedAt != nil }.max { lhs, rhs in
-            let left = lhs.lastPlayedAt ?? .distantPast, right = rhs.lastPlayedAt ?? .distantPast
-            return left == right ? lhs.id < rhs.id : left < right
-        }
-        guard let selected = lastPlayed ?? videos.first(where: eligible) else { return nil }
+        guard let selected = videos.lazy.filter(eligible).max(by: {
+            $0.recentAddedAt == $1.recentAddedAt ? $0.id < $1.id : $0.recentAddedAt < $1.recentAddedAt
+        }) else { return nil }
         if selected.kind == "episode", let showID = selected.showID,
            let featured = progressByShow[showID]?.featured(canPlay: eligible) {
             return featured
@@ -317,7 +335,18 @@ struct LibraryHomeView: View {
     var body: some View {
         let presentation = Self.continueWatchingPresentation(in: videos, hero: hero, canPlay: canPlay)
         let watching = presentation.shelf
-        LibraryHeroPage(heroHeight: $heroHeight, scrollOffset: $scrollOffset, posterStyle: hero.map(LibraryPosterStyle.init(video:))) {
+        if !hasFolders {
+            VStack(spacing: 16) {
+                Image(systemName: "film.stack").font(.system(size: 40, weight: .regular)).foregroundStyle(.secondary)
+                Text("Your Library Is Empty").font(.system(size: 20, weight: .semibold))
+                Text("Add a folder of local movies or shows to start watching.")
+                    .font(.system(size: 13)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                LibraryHeroButton(title: "Add Folder", symbol: "plus", horizontalPadding: 20, height: 40, action: addFolder)
+                    .disabled(!canAddFolder)
+            }.padding(40).frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(LibraryV2Theme.canvas(scheme))
+        } else {
+        LibraryHeroPage(heroHeight: $heroHeight, scrollOffset: $scrollOffset, posterStyle: hero.map(LibraryPosterStyle.init(video:)), artworkHeight: LibraryHomeLayout.homeHeroHeight) {
             LibraryHeroCopy(title: hero?.showTitle ?? hero?.title ?? "Your Library", subtitle: hero.flatMap(LibraryHeroPlaybackControls.episodeSubtitle(for:)),
                             posterStyle: hero.map(LibraryPosterStyle.init(video:))) {
                 if let hero {
@@ -336,8 +365,8 @@ struct LibraryHomeView: View {
         } top: {
             EmptyView()
         } shelves: {
-            LibraryCardShelf(title: "Continue Watching", heading: .system(size: 19, weight: .bold),
-                             emptyMessage: watching.isEmpty ? "Videos you start watching appear here." : nil) {
+            if !watching.isEmpty {
+            LibraryCardShelf(title: "Continue Watching", heading: .system(size: 18, weight: .semibold)) {
                 ForEach(watching) { entry in
                     LibraryVideoCard.continueWatching(video: entry.video, title: entry.title, episodeLabel: entry.episodeLabel, hasMenu: true, canPlay: canPlay(entry.video)) { play(entry.video) }
                         .overlay(alignment: .bottomTrailing) {
@@ -349,21 +378,23 @@ struct LibraryHomeView: View {
                         }
                 }
             }
+            }
             TimelineView(.everyMinute) { context in
                 let entries = LibraryRecentWindow(now: context.date).flattenedEntries(from: videos)
                 posterShelf("Recently Added", entries: entries, emptyMessage: "No recent additions.", destination: .recentlyAdded)
             }
             posterShelf("Movies", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "movie" }),
                         emptyMessage: "No movies yet.", destination: .movies)
-            posterShelf("TV Series", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "episode" }),
-                        emptyMessage: "No TV series yet.", destination: .tvShows)
+            posterShelf("TV Shows", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "episode" }),
+                        emptyMessage: "No TV shows yet.", destination: .tvShows)
             posterShelf("Other Videos", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "other" }),
                         emptyMessage: "No other videos yet.", destination: .otherVideos)
+        }
         }
     }
 
     private func posterShelf(_ title: String, entries: [LibraryPosterEntry], emptyMessage: String, destination: LibraryDestination) -> some View {
-        LibraryCardShelf(title: title, heading: .title2.bold(), emptyMessage: entries.isEmpty ? emptyMessage : nil,
+        LibraryCardShelf(title: title, heading: .system(size: 18, weight: .semibold), emptyMessage: entries.isEmpty ? emptyMessage : nil,
                          openSection: { openDestination(destination) }) {
             ForEach(entries) { entry in
                 LibraryPortraitCard(entry: entry, showType: destination.showsCardType, canPlay: canPlay(entry.video),
@@ -379,9 +410,11 @@ private struct LibraryContinueWatchingMenu: View {
     let title: String
     let select: (LibraryFolderStore.ContinueWatchingAction) -> Void
     var portraitActionTitle: String? = nil
+    var portraitStyle = false
     var onMenuOpen: (Bool) -> Void = { _ in }
     var heroStyle = false
     @State private var presenter = Presenter()
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         Group {
@@ -404,15 +437,12 @@ private struct LibraryContinueWatchingMenu: View {
             if heroStyle {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 16, weight: .regular))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(LibraryV2Theme.primary(scheme))
                     .frame(width: 36, height: 36)
                     .contentShape(Circle())
             } else {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 24, height: 20)
-                    .contentShape(Rectangle())
+                LibraryCardSlotIcon(symbol: "ellipsis", pointSize: 15,
+                                    foreground: portraitStyle ? LibraryV2Theme.primary(scheme).opacity(0.85) : .white.opacity(0.85))
             }
         }
         .buttonStyle(.plain)
@@ -464,23 +494,27 @@ struct LibraryHeroPage<Hero: View, Top: View, Shelves: View>: View {
     @Binding var heroHeight: CGFloat
     @Binding var scrollOffset: CGFloat
     var posterStyle: LibraryPosterStyle? = nil
+    var artworkHeight: CGFloat? = nil
     @ViewBuilder let hero: () -> Hero
     @ViewBuilder let top: () -> Top
     @ViewBuilder let shelves: () -> Shelves
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                Color.clear
-                    .aspectRatio(LibraryHomeLayout.heroRatio, contentMode: .fit)
-                    .background { LibraryHeroArtwork(posterStyle: posterStyle) }
-                    .overlay(alignment: .bottomLeading, content: hero)
-                    .overlay(alignment: .topLeading, content: top)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heroHeight = $0 }
+                ZStack(alignment: .bottomLeading) {
+                    Color.clear.frame(height: artworkHeight ?? LibraryHomeLayout.homeHeroHeight)
+                    hero().fixedSize(horizontal: false, vertical: true).padding(.top, 84)
+                }
+                .background { LibraryHeroArtwork(posterStyle: posterStyle) }
+                .overlay(alignment: .topLeading, content: top)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heroHeight = $0 }
                 VStack(alignment: .leading, spacing: LibrarySpacing.sectionGap, content: shelves)
-                    .padding(.vertical, LibrarySpacing.verticalInset)
+                    .padding(.top, LibrarySpacing.sectionGap).padding(.bottom, LibrarySpacing.verticalInset)
             }
         }
+        .background(LibraryV2Theme.canvas(scheme))
         .onScrollGeometryChange(for: CGFloat.self) {
             max(0, $0.contentOffset.y + $0.contentInsets.top)
         } action: { _, offset in scrollOffset = offset }
@@ -493,22 +527,25 @@ struct LibraryHeroCopy<Content: View>: View {
     var subtitle: String? = nil
     var posterStyle: LibraryPosterStyle? = nil
     @ViewBuilder let content: () -> Content
+    @Environment(\.libraryContentInset) private var contentInset
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: LibrarySpacing.controlGap) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(title).font(posterStyle?.titleFont(size: 43) ?? .system(size: 43, weight: .bold)).lineLimit(2).minimumScaleFactor(0.7)
+        VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.system(size: 32, weight: .bold)).tracking(-0.64).lineLimit(2).minimumScaleFactor(0.7)
+                    .frame(maxWidth: 576, alignment: .leading)
                 if let subtitle {
-                    Text(subtitle).font(.system(size: 18, weight: .semibold))
+                    Text(subtitle).font(.system(size: 18, weight: .semibold)).tracking(-0.18)
                         .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .frame(maxWidth: 560, alignment: .leading)
+                        .lineLimit(contentInset == 24 ? 1 : 2)
+                        .frame(maxWidth: 576, alignment: .leading)
                 }
             }
             content()
         }
-        .environment(\.colorScheme, .dark)
-        .padding(.horizontal, LibrarySpacing.contentInset).padding(.bottom, LibrarySpacing.sectionGap)
+        .foregroundStyle(LibraryV2Theme.primary(scheme))
+        .padding(.horizontal, contentInset).padding(.bottom, 32)
     }
 }
 
@@ -535,7 +572,9 @@ enum LibraryDisplayMetadata {
     static func series(_ episodes: [LibraryFolderStore.IndexedVideo]) -> [String] {
         let years = episodes.flatMap { [$0.year, $0.showYear].compactMap { $0 } }.filter { $0 > 0 }
         let seasons = episodes.compactMap(\.seasonNumber).filter { $0 >= 0 }
-        return [yearRange(years), seasonRange(seasons)].compactMap { $0 }
+        let count = Set(seasons).count
+        let label = count > 0 ? "\(count) \(count == 1 ? "Season" : "Seasons")" : nil
+        return [yearRange(years), label].compactMap { $0 }
     }
 
     static func yearAndGenres(_ video: LibraryFolderStore.IndexedVideo, includeGenres: Bool = true) -> [String] {
@@ -604,6 +643,18 @@ struct LibraryHeroWatchedMenu: View {
     }
 }
 
+private struct LibraryMediaTrackSnapshot {
+    let key: String
+    let details: LibraryTrackDetails
+    static func key(for video: LibraryFolderStore.IndexedVideo, canPlay: Bool) -> String {
+        "\(video.id):\(video.folderID):\(video.relativePath):\(video.isOnline):\(video.fileSize ?? -1):\(video.fileModifiedAt ?? -1):\(video.fileFingerprint?.base64EncodedString() ?? "-"):\(canPlay)"
+    }
+    static func value(_ snapshot: Self?, video: LibraryFolderStore.IndexedVideo, canPlay: Bool) -> LibraryTrackDetails? {
+        if let snapshot, snapshot.key == key(for: video, canPlay: canPlay) { return snapshot.details }
+        return video.trackMetadata
+    }
+}
+
 /// Shared metadata and playback action used by Home and series heroes.
 struct LibraryHeroPlaybackControls: View {
     let video: LibraryFolderStore.IndexedVideo
@@ -617,11 +668,15 @@ struct LibraryHeroPlaybackControls: View {
     var markWatched: (([Int64], Bool) -> Void)? = nil
     var fileInfo: [String] = []
     var unavailableReason: String? = nil
+    var detailHero = false
+    var detailTracks: LibraryTrackDetails? = nil
+    @Environment(\.colorScheme) private var scheme
     @State private var loadedTracks: (key: String, details: LibraryTrackDetails)?
     private var trackKey: String {
         "\(video.id):\(video.folderID):\(video.relativePath):\(video.isOnline):\(video.fileSize ?? -1):\(video.fileModifiedAt ?? -1):\(video.fileFingerprint?.base64EncodedString() ?? "-"):\(canPlay)"
     }
     private var tracks: LibraryTrackDetails? {
+        if detailHero { return detailTracks ?? video.trackMetadata }
         if let loadedTracks, loadedTracks.key == trackKey { return loadedTracks.details }
         return video.trackMetadata
     }
@@ -651,33 +706,29 @@ struct LibraryHeroPlaybackControls: View {
         return [identity, timing].filter { !$0.isEmpty }
     }
 
-    private func trackRow(_ label: String, values: [String]) -> Text {
-        Text(label + " ").fontWeight(.semibold).foregroundColor(.primary)
-        + Text(values.joined(separator: ", ")).foregroundColor(.secondary)
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: LibrarySpacing.controlGap) {
+        VStack(alignment: .leading, spacing: 12) {
             let metadataRows = Self.metadataRows(for: video, probedDuration: tracks?.duration)
-            let audio = tracks?.audio ?? []
-            let subtitles = tracks?.subtitles ?? []
-            if !metadataRows.isEmpty || !audio.isEmpty || !subtitles.isEmpty || !fileInfo.isEmpty || unavailableReason != nil {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(metadataRows.enumerated()), id: \.offset) { _, row in
-                        Text(row.joined(separator: " · "))
-                    }
-                    if !audio.isEmpty { trackRow("Audio:", values: audio) }
-                    if !subtitles.isEmpty { trackRow("Subtitles:", values: subtitles) }
-                    if !fileInfo.isEmpty { Text(fileInfo.joined(separator: " · ")) }
-                    if let unavailableReason { Text(unavailableReason) }
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(metadataRows.enumerated()), id: \.offset) { _, row in
+                    Text(row.joined(separator: " · "))
                 }
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 560, alignment: .leading)
+                if let unavailableReason { Text(unavailableReason) }
             }
-            HStack(spacing: LibrarySpacing.controlGap) {
-                LibraryHeroButton(title: LibraryVideoCard.isInProgress(video) ? "Resume" : "Play", symbol: "play.fill", horizontalPadding: 24) { play(video) }
+            .font(.system(size: 13, weight: .medium)).monospacedDigit()
+            .foregroundStyle(scheme == .dark ? .white.opacity(0.75) : LibraryV2Theme.secondary(scheme))
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: 576, alignment: .leading)
+            if detailHero, LibraryVideoCard.isInProgress(video), let duration = video.playbackDuration,
+               let position = video.resumePosition, duration.isFinite, position.isFinite, duration > 0 {
+                ZStack(alignment: .leading) {
+                    Capsule().fill(LibraryV2Theme.primary(scheme).opacity(0.25))
+                    Capsule().fill(LibraryV2Theme.primary(scheme).opacity(0.90))
+                        .frame(width: max(LibraryCardProgressTrack.height, 176 * min(1, max(0, position / duration))))
+                }.frame(width: 176, height: LibraryCardProgressTrack.height).accessibilityHidden(true)
+            }
+            HStack(spacing: 10) {
+                LibraryHeroButton(title: LibraryVideoCard.isInProgress(video) ? "Resume" : "Play", symbol: "play.fill", horizontalPadding: 20) { play(video) }
                     .disabled(!canPlay || !video.isOnline)
                 if let info {
                     LibraryHeroInfoButton(action: info)
@@ -692,7 +743,7 @@ struct LibraryHeroPlaybackControls: View {
             }
         }
         .task(id: trackKey) {
-            guard let loadTracks, canPlay, video.isOnline else { return }
+            guard !detailHero, let loadTracks, canPlay, video.isOnline else { return }
             let key = trackKey
             if let result = await loadTracks(video), !Task.isCancelled {
                 loadedTracks = (key, result)
@@ -701,14 +752,90 @@ struct LibraryHeroPlaybackControls: View {
     }
 }
 
+struct LibraryDetailFacts: View {
+    let video: LibraryFolderStore.IndexedVideo
+    let fileInfo: [String]
+    let canPlay: Bool
+    let series: Bool
+    let tracks: LibraryTrackDetails?
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.libraryContentInset) private var contentInset
+    @Environment(\.libraryWindowWidth) private var windowWidth
+    private var fields: [(String, String)] {
+        let audio = tracks?.audio ?? []
+        let subtitles = tracks?.subtitles ?? []
+        var result: [(String, String)] = []
+        if !audio.isEmpty { result.append(("Audio", audio.joined(separator: ", "))) }
+        if !subtitles.isEmpty { result.append(("Subtitles", subtitles.joined(separator: ", "))) }
+        if series {
+            if !fileInfo.isEmpty { result.append(("File", fileInfo.joined(separator: " · "))) }
+        } else {
+            let format = (video.relativePath as NSString).pathExtension.uppercased()
+            if !format.isEmpty { result.append(("Format", format)) }
+            if let size = video.fileSize, size >= 0 {
+                let sizeLabel = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+                let path = fileInfo.last.flatMap { $0.hasPrefix("/") || $0.hasPrefix("~/") ? $0 : nil }
+                result.append(("File Size", [sizeLabel, path].compactMap { $0 }.joined(separator: " · ")))
+            }
+        }
+        return result
+    }
+
+    var body: some View {
+        if !fields.isEmpty {
+            VStack(alignment: .leading, spacing: 20) {
+                Rectangle().fill(LibraryV2Theme.hairline(scheme)).frame(height: 1)
+                LazyVGrid(columns: Self.columns(series: series, windowWidth: windowWidth),
+                          alignment: .leading, spacing: series ? 12 : 16) {
+                    ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
+                        Group {
+                            if series {
+                                HStack(alignment: .top, spacing: 8) {
+                                    factLabel(field.0 + ":")
+                                    factValue(field.1)
+                                }
+                            } else {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    factLabel(field.0)
+                                    factValue(field.1)
+                                }
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .frame(maxWidth: series ? .infinity : 768, alignment: .leading)
+            }
+            .padding(.horizontal, contentInset)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    static func columns(series: Bool, windowWidth: CGFloat) -> [GridItem] {
+        Array(repeating: GridItem(.flexible(minimum: 0), spacing: series ? 40 : 48, alignment: .topLeading),
+              count: series ? (windowWidth < 900 ? 1 : 3) : 2)
+    }
+
+    private func factLabel(_ text: String) -> some View {
+        Text(text).font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(LibraryV2Theme.primary(scheme).opacity(0.90)).fixedSize()
+    }
+
+    private func factValue(_ text: String) -> some View {
+        Text(text).font(.system(size: 12)).foregroundStyle(LibraryV2Theme.secondary(scheme))
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+}
+
 struct LibraryHeroInfoButton: View {
     let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         Button(action: action) {
             Image(systemName: "info.circle")
                 .font(.system(size: 16, weight: .regular))
-                .foregroundStyle(.white)
+                .foregroundStyle(LibraryV2Theme.primary(scheme))
                 .frame(width: 36, height: 36)
                 .contentShape(Circle())
         }
@@ -724,7 +851,9 @@ struct LibraryHeroButton: View {
     let title: String
     let symbol: String
     var horizontalPadding: CGFloat = 18
+    var height: CGFloat = 36
     let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         Button(action: action) {
@@ -733,12 +862,12 @@ struct LibraryHeroButton: View {
                     .font(.system(size: symbol == "play.fill" ? 16 : 14, weight: .semibold))
                     .accessibilityHidden(true)
                 Text(title)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
             }
             .padding(.horizontal, horizontalPadding)
-            .frame(height: HUDTopBarLayout.height)
-            .foregroundStyle(.black)
-            .background(.white, in: Capsule())
+            .frame(height: height)
+            .foregroundStyle(scheme == .dark ? Color.black : .white)
+            .background(LibraryV2Theme.primary(scheme), in: Capsule())
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -757,7 +886,9 @@ struct LibraryShelfPaging: Equatable {
     func target(towardEnd: Bool) -> CGFloat? {
         guard viewport > 0 else { return nil }
         let remaining = towardEnd ? end - current : current
-        guard remaining > 1 else { return nil }
+        // 3 landscape cards occupy 922pt vs the nominal 920pt interior.
+        // A 2–3pt residual margin (including the classic divider) hides no card.
+        guard remaining > 3 else { return nil }
         // Keep a little context from the current page visible.
         let step = max(1, viewport - LibrarySpacing.contentInset)
         return towardEnd ? min(end, current + step) : max(0, current - step)
@@ -765,6 +896,7 @@ struct LibraryShelfPaging: Equatable {
 }
 
 struct LibraryCardShelf<Content: View>: View {
+    @Environment(\.libraryContentInset) private var contentInset
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var position = ScrollPosition()
     @State private var paging = LibraryShelfPaging()
@@ -781,7 +913,7 @@ struct LibraryCardShelf<Content: View>: View {
                 if let openSection {
                     Button(action: openSection) {
                         HStack(spacing: 6) {
-                            Text(title).font(heading)
+                            Text(title).font(heading).tracking(-0.18)
                             Image(systemName: "chevron.right")
                                 .font(heading)
                                 .accessibilityHidden(true)
@@ -792,7 +924,7 @@ struct LibraryCardShelf<Content: View>: View {
                     .accessibilityLabel(title)
                     .accessibilityHint("Open section")
                 } else {
-                    Text(title).font(heading)
+                    Text(title).font(heading).tracking(-0.18)
                 }
         }
         .accessibilityAddTraits(.isHeader)
@@ -806,20 +938,21 @@ struct LibraryCardShelf<Content: View>: View {
                     Spacer()
                     trailingHeader
                 }
-                .padding(.horizontal, LibrarySpacing.contentInset)
+                .padding(.horizontal, contentInset)
+                .zIndex(1)
             } else {
-                headingContent.padding(.horizontal, LibrarySpacing.contentInset)
+                headingContent.padding(.horizontal, contentInset)
             }
             if let emptyMessage {
                 VStack(alignment: .leading, spacing: LibrarySpacing.controlGap) {
                     Text(emptyMessage).foregroundStyle(.secondary)
                     if let emptyAction { emptyAction }
                 }
-                .padding(.horizontal, LibrarySpacing.contentInset)
+                .padding(.horizontal, contentInset)
             } else {
                 ScrollView(.horizontal) {
                     LazyHStack(alignment: .top, spacing: LibrarySpacing.cardGap, content: content)
-                        .padding(.horizontal, LibrarySpacing.contentInset)
+                        .padding(.horizontal, contentInset)
                 }
                 .scrollIndicators(.hidden)
                 .scrollPosition($position)
@@ -923,7 +1056,7 @@ struct LibraryRecentlyAddedView: View {
                         let emptyMessage: String = !original.isEmpty && titleFilter.hasQuery
                             ? "No matching titles in this period."
                             : (shelf == .thisWeek && emptyLibraryAction != nil ? "Add a folder to bring in more videos." : "No additions in this period.")
-                        LibraryCardShelf(title: shelf.rawValue, heading: .title2.bold(),
+                        LibraryCardShelf(title: shelf.rawValue, heading: .system(size: 18, weight: .semibold),
                                          emptyMessage: entries.isEmpty ? emptyMessage : nil,
                                          trailingHeader: shelf == .thisWeek ? filterField : nil,
                                          emptyAction: shelf == .thisWeek ? emptyLibraryAction : nil) {
@@ -935,7 +1068,7 @@ struct LibraryRecentlyAddedView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, LibrarySpacing.verticalInset)
+                .padding(.top, LibraryV2BrowsePresentation.topInset).padding(.bottom, LibrarySpacing.verticalInset)
             }
         }
     }
@@ -959,6 +1092,8 @@ struct LibrarySeriesPage: View {
     let markWatched: ([Int64], Bool) -> Void
     let fileInfo: (LibraryFolderStore.IndexedVideo) -> [String]
     let availabilityReason: (LibraryFolderStore.IndexedVideo) -> String?
+    @Environment(\.libraryContentInset) private var contentInset
+    @State private var trackSnapshot: LibraryMediaTrackSnapshot?
 
     static func seasons(for episodes: [LibraryFolderStore.IndexedVideo]) -> [Season] {
         Dictionary(grouping: episodes, by: \.seasonNumber).map { Season(id: $0.key, episodes: $0.value) }
@@ -999,7 +1134,8 @@ struct LibrarySeriesPage: View {
                 if let episode = featured {
                     LibraryHeroPlaybackControls(video: episode, play: play, canPlay: canPlay(episode), loadTracks: loadTracks,
                                                 watchedTarget: LibraryHeroWatchedTarget(video: episode),
-                                                markWatched: markWatched, fileInfo: fileInfo(episode), unavailableReason: availabilityReason(episode))
+                                                markWatched: markWatched, fileInfo: fileInfo(episode), unavailableReason: availabilityReason(episode), detailHero: true,
+                                                detailTracks: LibraryMediaTrackSnapshot.value(trackSnapshot, video: episode, canPlay: canPlay(episode)))
                 } else {
                     Text("No episodes available")
                         .font(.subheadline).foregroundStyle(.secondary)
@@ -1007,17 +1143,26 @@ struct LibrarySeriesPage: View {
             }
         } top: {
             LibrarySeriesBackButton(action: back)
-                .padding(.leading, LibrarySpacing.contentInset)
-                .padding(.top, LibrarySpacing.sectionGap)
+                .padding(.leading, contentInset)
+                .padding(.top, 24)
         } shelves: {
+            if let episode = featured {
+                LibraryDetailFacts(video: episode, fileInfo: fileInfo(episode), canPlay: canPlay(episode),
+                                   series: true, tracks: LibraryMediaTrackSnapshot.value(trackSnapshot, video: episode, canPlay: canPlay(episode))).id(episode.id)
+            }
             ForEach(Self.seasons(for: episodes)) { season in
-                LibraryCardShelf(title: season.title, heading: .system(size: 19, weight: .bold)) {
+                LibraryCardShelf(title: season.title, heading: .system(size: 18, weight: .semibold)) {
                     ForEach(season.episodes) { episode in
                         LibraryEpisodeCard(episode: episode, canPlay: canPlay(episode),
                                            markWatched: markWatched, loadTracks: loadTracks) { play(episode) }
                     }
                 }
             }
+        }
+        .task(id: featured.map { LibraryMediaTrackSnapshot.key(for: $0, canPlay: canPlay($0)) }) {
+            guard let episode = featured, canPlay(episode), episode.isOnline else { return }
+            let key = LibraryMediaTrackSnapshot.key(for: episode, canPlay: canPlay(episode))
+            if let result = await loadTracks(episode), !Task.isCancelled { trackSnapshot = .init(key: key, details: result) }
         }
     }
 }
@@ -1028,18 +1173,19 @@ struct LibraryEpisodeHoverDetails: View {
     let rows: [String]
     let cardSize: CGSize
     let centerTitleHeight: CGFloat
+    @Environment(\.colorScheme) private var scheme
 
     static let rowHeight: CGFloat = 14
     static let rowGap: CGFloat = 2
     // The control strip starts at 40pt, but the play pill lies 12pt above
     // the bottom; position text in the strip's clear upper area.
-    static let bottomInset: CGFloat = 34
+    static let bottomInset: CGFloat = 42
 
     static func visibleRows(_ rows: [String], cardSize: CGSize, centerTitleHeight: CGFloat) -> [String] {
         guard centerTitleHeight > 0, cardSize.width > 26 else { return [] }
         // The existing title has 22pt bottom padding; its center is 11pt
         // above card center. Reserve 6pt above the details to prevent overlap.
-        let titleBottom = (cardSize.height - 22) / 2 + centerTitleHeight / 2
+        let titleBottom = (cardSize.height - 24) / 2 + centerTitleHeight / 2
         let available = max(0, cardSize.height - bottomInset - titleBottom - 6)
         let count = Int(floor((available + rowGap) / (rowHeight + rowGap)))
         return Array(rows.prefix(min(2, count)))
@@ -1049,26 +1195,26 @@ struct LibraryEpisodeHoverDetails: View {
         VStack(alignment: .leading, spacing: Self.rowGap) {
             ForEach(Array(Self.visibleRows(rows, cardSize: cardSize, centerTitleHeight: centerTitleHeight).enumerated()), id: \.offset) { _, row in
                 rowText(row)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .environment(\.colorScheme, .dark)
+                    .font(.system(size: 12))
+                    .foregroundStyle(LibraryV2Theme.secondary(scheme))
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .frame(height: Self.rowHeight, alignment: .leading)
+                    .clipped()
                     .help(row)
                     .accessibilityLabel(row)
             }
         }
-        .padding(.horizontal, 13)
+        .padding(.horizontal, 12)
         .padding(.bottom, Self.bottomInset)
     }
 
     private func rowText(_ row: String) -> Text {
         let prefix = "Audio: "
         if row.hasPrefix(prefix) {
-            return Text(prefix).fontWeight(.semibold).foregroundColor(.primary)
-            + Text(String(row.dropFirst(prefix.count))).foregroundColor(.secondary)
+            return Text(prefix).fontWeight(.semibold).foregroundColor(LibraryV2Theme.primary(scheme))
+            + Text(String(row.dropFirst(prefix.count))).foregroundColor(LibraryV2Theme.secondary(scheme))
         }
         return Text(row)
     }
@@ -1162,6 +1308,8 @@ struct LibraryMoviePage: View {
     let markWatched: ([Int64], Bool) -> Void
     let fileInfo: (LibraryFolderStore.IndexedVideo) -> [String]
     let availabilityReason: (LibraryFolderStore.IndexedVideo) -> String?
+    @Environment(\.libraryContentInset) private var contentInset
+    @State private var trackSnapshot: LibraryMediaTrackSnapshot?
 
     var body: some View {
         LibraryHeroPage(heroHeight: $heroHeight, scrollOffset: $scrollOffset, posterStyle: video.map(LibraryPosterStyle.init(video:))) {
@@ -1169,15 +1317,24 @@ struct LibraryMoviePage: View {
                 if let video {
                     LibraryHeroPlaybackControls(video: video, play: play, canPlay: canPlay(video), loadTracks: loadTracks,
                                                 watchedTarget: LibraryHeroWatchedTarget(video: video),
-                                                markWatched: markWatched, fileInfo: fileInfo(video), unavailableReason: availabilityReason(video))
+                                                markWatched: markWatched, fileInfo: fileInfo(video), unavailableReason: availabilityReason(video), detailHero: true,
+                                                detailTracks: LibraryMediaTrackSnapshot.value(trackSnapshot, video: video, canPlay: canPlay(video)))
                 }
             }
         } top: {
             LibrarySeriesBackButton(action: back)
-                .padding(.leading, LibrarySpacing.contentInset)
-                .padding(.top, LibrarySpacing.sectionGap)
+                .padding(.leading, contentInset)
+                .padding(.top, 24)
         } shelves: {
-            EmptyView()
+            if let video {
+                LibraryDetailFacts(video: video, fileInfo: fileInfo(video), canPlay: canPlay(video),
+                                   series: false, tracks: LibraryMediaTrackSnapshot.value(trackSnapshot, video: video, canPlay: canPlay(video))).id(video.id)
+            }
+        }
+        .task(id: video.map { LibraryMediaTrackSnapshot.key(for: $0, canPlay: canPlay($0)) }) {
+            guard let video, canPlay(video), video.isOnline else { return }
+            let key = LibraryMediaTrackSnapshot.key(for: video, canPlay: canPlay(video))
+            if let result = await loadTracks(video), !Task.isCancelled { trackSnapshot = .init(key: key, details: result) }
         }
     }
 }
@@ -1197,6 +1354,7 @@ struct LibraryFloatingChevron: View {
     let title: String
     var style: Style = .navigation
     let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
 
     private var outline: AnyShape { style == .shelf ? AnyShape(Capsule()) : AnyShape(Circle()) }
 
@@ -1212,6 +1370,7 @@ struct LibraryFloatingChevron: View {
                         .font(.system(size: 14, weight: .semibold))
                 }
             }
+            .foregroundStyle(LibraryV2Theme.primary(scheme))
             .frame(width: style == .shelf ? 32 : 36, height: style == .shelf ? 56 : 36)
             .contentShape(outline)
         }
@@ -1266,25 +1425,29 @@ struct LibraryPortraitCard: View {
     @State private var confirmSeries = false
     @State private var pendingWatched = true
     @FocusState private var focused: Focus?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private enum Focus: Hashable { case poster, menu }
     private var nextWatched: Bool { entry.portraitStatus != .watched }
     private var actionTitle: String { LibraryPortraitStatus.actionTitle(isWatched: !nextWatched) }
 
     var body: some View {
         LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata,
-                         portraitStatus: entry.portraitStatus, showType: showType, canPlay: canPlay, action: action)
+                         portraitStatus: entry.portraitStatus, showType: showType, canPlay: canPlay,
+                         portraitFocused: focused != nil, portraitHovered: hovered || menuOpen, action: action)
             .focused($focused, equals: .poster)
             .accessibilityAction(named: Text(actionTitle), mark)
-            .overlay(alignment: .bottomTrailing) {
+            .overlay(alignment: .topTrailing) {
                 if hovered || focused != nil || menuOpen {
                     LibraryContinueWatchingMenu(title: entry.showTitle ?? entry.video.title,
-                                                select: { _ in mark() }, portraitActionTitle: actionTitle,
+                                                select: { _ in mark() }, portraitActionTitle: actionTitle, portraitStyle: true,
                                                 onMenuOpen: { menuOpen = $0 })
                         .focused($focused, equals: .menu)
-                        .padding(.trailing, 12)
-                        .padding(.bottom, 8)
+                        .padding(10)
+                        .transition(.opacity)
                 }
             }
+            .animation(reduceMotion ? .easeInOut(duration: 0.1) : .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.15),
+                       value: hovered || focused != nil || menuOpen)
             .onHover { hovered = $0 }
             .alert(pendingWatched ? "Mark all episodes as watched?" : "Mark all episodes as unwatched?", isPresented: $confirmSeries) {
                 Button("Cancel", role: .cancel) {}
@@ -1319,8 +1482,15 @@ struct LibraryVideoCard: View {
     var totalRuntime: String? = nil
     // nil for all non-episode cards; empty means episode card not hovered.
     var episodeHoverRows: [String]? = nil
+    var posterArtwork: Image? = nil
+    var portraitFocused = false
+    var portraitHovered = false
     let action: () -> Void
     @State private var centerTitleHeight: CGFloat = 0
+    @State private var hovered = false
+    @FocusState private var focused: Bool
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var size: CGSize { wide ? LibraryHomeLayout.continueCard : LibraryHomeLayout.posterCard }
 
@@ -1354,100 +1524,131 @@ struct LibraryVideoCard: View {
     }
 
     private var titleText: some View {
-        Text(title).font(posterStyle.titleFont(size: wide ? 19 : 18))
-            .foregroundStyle(.white)
+        Text(title).font(.system(size: wide ? 16 : 15, weight: .semibold))
+            .tracking(wide ? -0.16 : 0)
+            .foregroundStyle(scheme == .dark ? Color.white : LibraryV2Theme.primary(scheme))
             .lineLimit(wide ? 3 : 5)
             .minimumScaleFactor(0.75)
     }
 
-    var body: some View {
-        Button(action: action) {
-            ZStack(alignment: .bottomLeading) {
-                posterStyle.background
-                VStack(spacing: 6) {
-                    if episodeHoverRows != nil {
-                        titleText.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { centerTitleHeight = $0 }
+    static func portraitMetadata(video: LibraryFolderStore.IndexedVideo, seriesMetadata: [String]?) -> String? {
+        var fields = seriesMetadata ?? LibraryDisplayMetadata.yearAndGenres(video, includeGenres: false)
+        if seriesMetadata == nil {
+            if isInProgress(video), let remaining = timeLeft(video) { fields.append(remaining) }
+            else if let runtime = LibraryDisplayMetadata.runtime(seconds: video.mediaDuration ?? video.playbackDuration) { fields.append(runtime) }
+        }
+        var seen = Set<String>()
+        let unique = fields.filter { seen.insert($0).inserted }
+        return unique.isEmpty ? nil : unique.joined(separator: " · ")
+    }
+
+    private var metadata: String? { Self.portraitMetadata(video: video, seriesMetadata: seriesMetadata) }
+
+    @ViewBuilder private var artwork: some View {
+        ZStack(alignment: .bottomLeading) {
+            LibraryArtworkViewport(size: size, hovered: wide ? hovered : (hovered || portraitHovered),
+                                   reduceMotion: reduceMotion) {
+                ZStack(alignment: .bottomLeading) {
+                    if let posterArtwork, !wide {
+                        posterArtwork.resizable().scaledToFill().opacity(canPlay ? 1 : 0.55)
                     } else {
-                        titleText
-                    }
-                    if !wide {
-                        let metadata = seriesMetadata ?? LibraryDisplayMetadata.yearAndGenres(video, includeGenres: false)
-                        if !metadata.isEmpty {
-                            Text(metadata.joined(separator: " · "))
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.8))
-                                .lineLimit(2)
-                        }
-                    }
-                }
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 16).padding(.bottom, showProgress ? 22 : 0)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if showProgress {
-                    Rectangle().fill(.regularMaterial)
-                        .environment(\.colorScheme, .dark)
-                        .mask(LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom))
-                        .frame(height: 40).allowsHitTesting(false)
-                    if let episodeHoverRows, !episodeHoverRows.isEmpty {
-                        LibraryEpisodeHoverDetails(rows: episodeHoverRows, cardSize: size, centerTitleHeight: centerTitleHeight)
-                    }
-                    progressPill(video).padding(.leading, 13).padding(.trailing, hasMenu ? 44 : 13).padding(.bottom, 12)
-                }
-            }
-            .frame(width: size.width, height: size.height)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .overlay(alignment: .topTrailing) {
-                if wide && showType {
-                    typeBadgePill { typeBadgeSymbol(Self.typeSymbol(for: video.kind)) }
-                        .padding(8)
-                        .accessibilityHidden(true)
-                        .allowsHitTesting(false)
-                } else if !wide {
-                    HStack(spacing: 6) {
-                        if showType {
-                            typeBadgePill { typeBadgeSymbol(Self.typeSymbol(for: video.kind)) }
-                        }
-                        if let portraitStatus {
-                            typeBadgePill {
-                                Text(portraitStatus.rawValue)
+                        posterStyle.background.opacity(canPlay ? 1 : 0.55)
+                        VStack(spacing: 4) {
+                            if episodeHoverRows != nil {
+                                titleText.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { centerTitleHeight = $0 }
+                            } else {
+                                titleText
+                            }
+                            if wide, episodeHoverRows == nil, let information = episodeLabel ?? video.year.map(String.init) {
+                                Text(information).font(.system(size: 12)).foregroundStyle(scheme == .dark ? .white.opacity(0.70) : LibraryV2Theme.secondary(scheme))
+                                    .lineLimit(1)
                             }
                         }
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, wide ? 20 : 16)
+                        .padding(.bottom, wide ? 24 : 0)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .opacity(canPlay ? 1 : 0.55)
                     }
-                    .padding(8)
-                    .accessibilityHidden(true)
-                    .allowsHitTesting(false)
                 }
             }
-            .overlay {
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1)
-                    .allowsHitTesting(false)
+            if showProgress {
+                LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 40).allowsHitTesting(false)
+                if let episodeHoverRows, !episodeHoverRows.isEmpty {
+                    LibraryEpisodeHoverDetails(rows: episodeHoverRows, cardSize: size, centerTitleHeight: centerTitleHeight)
+                }
+                progressPill(video).padding(.leading, 12).padding(.trailing, hasMenu ? 44 : 12).padding(.bottom, 9)
             }
-            .contentShape(RoundedRectangle(cornerRadius: 12))
         }
-        .buttonStyle(.plain)
+        .frame(width: size.width, height: size.height)
+        .background(LibraryV2Theme.canvas(scheme))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(alignment: .topLeading) {
+            if !wide, let portraitStatus {
+                Text(portraitStatus.rawValue.uppercased()).font(.system(size: 10, weight: .semibold)).tracking(0.4)
+                    .foregroundStyle(.white).padding(.horizontal, 8).frame(height: 20)
+                    .background(.black.opacity(0.55), in: Capsule())
+                    .padding(10).accessibilityHidden(true).allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if showType && !wide && !(portraitFocused || portraitHovered) {
+                LibraryCardSlotIcon(symbol: Self.typeSymbol(for: video.kind), pointSize: 13,
+                                    foreground: LibraryV2Theme.primary(scheme).opacity(0.85))
+                    .padding(10).accessibilityHidden(true).allowsHitTesting(false).transition(.opacity)
+            }
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 12).strokeBorder(LibraryV2Theme.hairline(scheme), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .overlay {
+            if portraitFocused || focused {
+                RoundedRectangle(cornerRadius: 14).stroke(LibraryV2Theme.focus(scheme), lineWidth: 2)
+                    .padding(-3).allowsHitTesting(false)
+            }
+        }
+        .animation(reduceMotion ? .easeInOut(duration: 0.1) : .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.15),
+                   value: hovered || portraitHovered)
+        .contentShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    var body: some View {
+        Group {
+            if wide { cardButton.focused($focused) }
+            else { cardButton }
+        }
+    }
+
+    private var cardButton: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: wide ? 0 : LibraryHomeLayout.posterLabelGap) {
+                artwork
+                if !wide {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if posterArtwork != nil {
+                            Text(title).font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(LibraryV2Theme.primary(scheme).opacity(0.95))
+                                .lineLimit(1).help(title)
+                        }
+                        if let metadata {
+                            Text(metadata).font(.system(size: 12)).monospacedDigit()
+                                .foregroundStyle(LibraryV2Theme.secondary(scheme)).lineLimit(1).help(metadata)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(width: size.width, height: LibraryHomeLayout.posterLabelHeight, alignment: .topLeading)
+                }
+            }
+        }
+        .buttonStyle(LibraryV2CardButtonStyle())
+        .onHover { hovered = $0 }
         .libraryActionCursor()
         .disabled(!opensDetails && (!canPlay || !video.isOnline))
         .accessibilityLabel(([title, episodeLabel, showType ? typeLabel : nil, wide ? nil : portraitStatus?.rawValue].compactMap { $0 } +
                              LibraryEpisodeHoverDetails.visibleRows(episodeHoverRows ?? [], cardSize: size, centerTitleHeight: centerTitleHeight)).joined(separator: ", "))
         .accessibilityHint(opensDetails ? (showTitle != nil ? "Opens episodes" : "Opens details") : "Plays video")
-    }
-
-    private func typeBadgePill<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        content()
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(.regularMaterial, in: Capsule())
-    }
-
-    private func typeBadgeSymbol(_ name: String) -> some View {
-        // Reserve the original caption text's line height rather than allowing
-        // different symbol metrics to enlarge or shrink the existing pill.
-        Text("I").hidden()
-            .frame(width: 12)
-            .overlay { Image(systemName: name).font(.system(size: 10, weight: .semibold)) }
     }
 
     private var opensDetails: Bool { !wide && (showTitle != nil || video.kind == "movie") }
@@ -1461,32 +1662,100 @@ struct LibraryVideoCard: View {
               duration.isFinite, position.isFinite, duration > 0, position >= 0, duration > position else { return nil }
         let minutes = ceil((duration - position) / 60)
         guard minutes < Double(Int.max) else { return nil }
-        return "\(Int(minutes)) min left"
+        return remainingLabel(minutes: Int(minutes))
+    }
+
+    static func remainingLabel(minutes: Int) -> String {
+        let hours = minutes / 60, remainder = minutes % 60
+        let time = hours == 0 ? "\(remainder)m" : (remainder == 0 ? "\(hours)h" : "\(hours)h \(remainder)m")
+        return time + " left"
     }
 
     private func progressPill(_ video: LibraryFolderStore.IndexedVideo) -> some View {
         let duration = video.playbackDuration ?? 0
         let position = video.resumePosition ?? 0
         let progress = duration.isFinite && position.isFinite && duration > 0 ? min(1, max(0, position / duration)) : 0
-        return HStack(spacing: 6) {
-            Image(systemName: "play.fill").font(.system(size: 10, weight: .semibold))
-            LibraryCardProgressTrack(progress: progress)
-            let label = [episodeLabel, totalRuntime ?? Self.timeLeft(video)].compactMap { $0 }.joined(separator: " · ")
-            if !label.isEmpty {
-                Text(label).font(.caption).monospacedDigit().foregroundStyle(.white.opacity(0.88))
-                    .lineLimit(1).minimumScaleFactor(0.75)
+        let playbackTime = Self.isInProgress(video) ? Self.timeLeft(video)
+            : (totalRuntime ?? LibraryDisplayMetadata.runtime(seconds: video.mediaDuration ?? video.playbackDuration))
+        return LibraryWidePlaybackStrip(progress: Self.isInProgress(video) && progress > 0 ? progress : nil,
+                                        playbackTime: playbackTime, unavailable: !canPlay || !video.isOnline)
+
+    }
+
+}
+
+/// Type and card ellipsis share one unfilled 24×20 visual slot.
+struct LibraryCardSlotIcon: View {
+    let symbol: String
+    let pointSize: CGFloat
+    let foreground: Color
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: pointSize, weight: .semibold))
+            .foregroundStyle(foreground)
+            .frame(width: 24, height: 20)
+            .contentShape(Rectangle())
+    }
+}
+
+/// Both wide cards use the existing darkened lower artwork, without an
+/// additional black capsule. Keep the former 22pt layout and 8pt inset.
+struct LibraryWidePlaybackStrip: View {
+    let progress: Double?
+    let playbackTime: String?
+    let unavailable: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if unavailable {
+                Image(systemName: "externaldrive.badge.xmark").font(.system(size: 12))
+                Text("Unavailable").font(.system(size: 11, design: .monospaced))
+            } else {
+                Image(systemName: "play.fill").font(.system(size: 12, weight: .semibold))
+                if let progress { LibraryCardProgressTrack(progress: progress) }
+                if let playbackTime {
+                    Text(playbackTime).font(.system(size: 11, design: .monospaced))
+                        .lineLimit(1).minimumScaleFactor(0.75)
+                }
             }
         }
-        .foregroundStyle(.white)
+        .foregroundStyle(.white.opacity(0.88))
+        .padding(.horizontal, 8).frame(height: 22)
         .accessibilityHidden(true)
+    }
+}
+
+/// Magnify only the artwork and embedded title, inside a fixed aperture.
+/// Badge/menu/progress overlays, focus ring, and label slot remain stationary.
+struct LibraryArtworkViewport<Content: View>: View {
+    let size: CGSize
+    let hovered: Bool
+    let reduceMotion: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .frame(width: size.width, height: size.height)
+            .scaleEffect(hovered && !reduceMotion ? 1.02 : 1)
+            .frame(width: size.width, height: size.height)
+            .clipped()
+            .animation(reduceMotion ? .easeInOut(duration: 0.1) : .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.15),
+                       value: hovered)
+    }
+}
+
+private struct LibraryV2CardButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
     }
 }
 
 struct LibraryCardProgressTrack: View {
     let progress: Double
 
-    static let width: CGFloat = 38
-    static let height: CGFloat = 5
+    static let width: CGFloat = 44
+    static let height: CGFloat = 4
 
     static func fillWidth(for progress: Double) -> CGFloat {
         guard progress.isFinite, progress > 0 else { return 0 }
@@ -1496,7 +1765,7 @@ struct LibraryCardProgressTrack: View {
 
     var body: some View {
         ZStack(alignment: .leading) {
-            Capsule().fill(.white.opacity(0.32))
+            Capsule().fill(.white.opacity(0.28))
             if Self.fillWidth(for: progress) > 0 {
                 Capsule().fill(.white).frame(width: Self.fillWidth(for: progress))
             }

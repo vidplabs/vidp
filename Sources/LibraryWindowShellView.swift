@@ -11,12 +11,43 @@ enum LibraryStartLocation: String {
     static let defaultsKey = "libraryStartLocation"
 }
 
+/// The classic AppKit toolbar intercepts pointer events in its native hit
+/// region; contemporary transparent toolbar chrome permits full-bleed detail.
+/// Let the classic browse view respect the system's measured safe area instead
+/// of adding any fixed toolbar height or altering the hero artwork.
+enum LibraryBrowseChromePolicy {
+    case system, classic
+
+    var respectsNativeTopSafeArea: Bool {
+        switch self {
+        case .classic: return true
+        case .system:
+            if #available(macOS 26.0, *) { return false }
+            return true
+        }
+    }
+
+    func detailEdges(artworkBacked: Bool) -> Edge.Set {
+        artworkBacked || !respectsNativeTopSafeArea ? .top : []
+    }
+}
+
 /// Explicit command from the native app menu; ordinary playback return
 /// changes visibility without requesting a navigation reset.
 @MainActor
 private final class LibraryHomeNavigationRequest: ObservableObject {
     @Published private(set) var generation = 0
-    func requestHome() { generation += 1 }
+    private(set) var destination: LibraryDestination?
+
+    func requestHome() {
+        destination = nil
+        generation += 1
+    }
+
+    func requestDestination(_ value: LibraryDestination) {
+        destination = value
+        generation += 1
+    }
 }
 
 @MainActor
@@ -28,6 +59,7 @@ final class LibraryWindowShellView: NSView {
     private var showingIdlePlayer: Bool
     private weak var libraryResponder: NSResponder?
     private var previousMinimum: NSSize?
+    private var suppressLibraryToolbarForFullscreen = false
     private lazy var libraryToolbar: NSToolbar = {
         let toolbar = NSToolbar(identifier: "Vidp.LibraryShell")
         toolbar.allowsUserCustomization = false
@@ -40,13 +72,23 @@ final class LibraryWindowShellView: NSView {
          startLocation: LibraryStartLocation = LibraryStartLocation(
             rawValue: UserDefaults.standard.string(forKey: LibraryStartLocation.defaultsKey) ?? ""
          ) ?? .library,
+         initialDestination: LibraryDestination = .home,
+         initialSearchQuery: String = "",
+         browseChromePolicy: LibraryBrowseChromePolicy = .system,
          openFiles: @escaping ([String]) -> Void) {
         self.playerContainer = playerContainer
         self.openFiles = openFiles
         showingIdlePlayer = startLocation == .player
         let request = LibraryHomeNavigationRequest()
         homeRequest = request
-        library = NSHostingView(rootView: LibraryShellContent(scanner: scanner, homeRequest: request, openFiles: openFiles))
+        library = NSHostingView(rootView: LibraryShellContent(scanner: scanner, homeRequest: request, openFiles: openFiles,
+                                                              initialDestination: initialDestination, initialSearchQuery: initialSearchQuery,
+                                                              browseChromePolicy: browseChromePolicy))
+        // AppKit owns the player window's size (including its explicit Library
+        // minimum and the user's resize). SwiftUI's intrinsic-size negotiation
+        // must not turn a destination's ideal content height into a window
+        // resize. The four edge constraints below provide the viewport.
+        library.sizingOptions = []
         super.init(frame: .zero)
         for surface in [playerContainer, library] {
             surface.translatesAutoresizingMaskIntoConstraints = false
@@ -75,6 +117,14 @@ final class LibraryWindowShellView: NSView {
         if !active, wasPlaying, let responder = libraryResponder { window?.makeFirstResponder(responder) }
     }
 
+    /// The empty native toolbar provides windowed titlebar chrome, but AppKit
+    /// promotes it into a separate opaque fullscreen window over our content.
+    /// Suppress it before the native Space transition and restore on exit.
+    func setLibraryFullscreenToolbarSuppressed(_ suppressed: Bool) {
+        suppressLibraryToolbarForFullscreen = suppressed
+        updateVisibility()
+    }
+
     /// The native fullscreen title bar is a separate AppKit window. Do not
     /// mount the Library toolbar while the player Space is animating out.
     func finishDeferredLibraryToolbar() {
@@ -88,6 +138,13 @@ final class LibraryWindowShellView: NSView {
         showingIdlePlayer = false
         updateVisibility()
         homeRequest.requestHome()
+    }
+
+    /// Routes an explicit Library destination through the same selection path
+    /// as a sidebar selection, without recreating the hosted split view.
+    func selectLibraryDestination(_ destination: LibraryDestination) {
+        guard !isPlaybackActive, !showingIdlePlayer else { return }
+        homeRequest.requestDestination(destination)
     }
 
     func showIdlePlayer() {
@@ -106,14 +163,20 @@ final class LibraryWindowShellView: NSView {
         playerContainer.isHidden = !showPlayer
         library.isHidden = showPlayer
         guard let window else { return }
-        if showPlayer, window.toolbar === libraryToolbar {
-            window.toolbar = nil
+        if showPlayer {
+            if window.toolbar === libraryToolbar { window.toolbar = nil }
             if let previousMinimum { window.minSize = previousMinimum }
             previousMinimum = nil
-        } else if !showPlayer, !hasDeferredLibraryToolbar, window.toolbar !== libraryToolbar {
-            previousMinimum = window.minSize
-            window.toolbar = libraryToolbar
-            window.toolbarStyle = .unified
+        } else if !hasDeferredLibraryToolbar {
+            // Keep the Library's resize constraints independent of whether
+            // AppKit's empty toolbar is mounted in the current presentation.
+            if previousMinimum == nil { previousMinimum = window.minSize }
+            if suppressLibraryToolbarForFullscreen || window.styleMask.contains(.fullScreen) {
+                if window.toolbar === libraryToolbar { window.toolbar = nil }
+            } else if window.toolbar !== libraryToolbar {
+                window.toolbar = libraryToolbar
+                window.toolbarStyle = .unified
+            }
             window.minSize = LibraryHomeLayout.minimumWindowSize
         }
     }
@@ -141,9 +204,11 @@ final class LibraryWindowShellView: NSView {
 }
 
 private struct LibraryShellContent: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var scanner: LibraryScanActions
     @ObservedObject var homeRequest: LibraryHomeNavigationRequest
     let openFiles: ([String]) -> Void
+    let browseChromePolicy: LibraryBrowseChromePolicy
     @State private var navigation = LibraryNavigation()
     @State private var folders: [LibraryFolderStore.Folder] = []
     @State private var videos: [LibraryFolderStore.IndexedVideo] = []
@@ -153,6 +218,7 @@ private struct LibraryShellContent: View {
     @State private var titleFilterFocused = false
     @State private var selectedGenre: String?
     @State private var sidebarWidth = LibrarySidebarWidthCalibration()
+    @State private var windowWidth = LibraryHomeLayout.windowSize.width
     @State private var homeOffset: CGFloat = 0
     @State private var heroHeight: CGFloat = 0
     @State private var seriesHeroHeight: CGFloat = 0
@@ -161,6 +227,19 @@ private struct LibraryShellContent: View {
     @State private var pendingRemoval: LibraryFolderStore.Folder?
     @State private var errorMessage: String?
     @StateObject private var edits = LibrarySettingsEdits()
+
+    init(scanner: LibraryScanActions, homeRequest: LibraryHomeNavigationRequest, openFiles: @escaping ([String]) -> Void,
+         initialDestination: LibraryDestination = .home, initialSearchQuery: String = "",
+         browseChromePolicy: LibraryBrowseChromePolicy = .system) {
+        self.scanner = scanner
+        self.browseChromePolicy = browseChromePolicy
+        self.homeRequest = homeRequest
+        self.openFiles = openFiles
+        var initial = LibraryNavigation()
+        initial.select(initialDestination)
+        _navigation = State(initialValue: initial)
+        _query = State(initialValue: initialSearchQuery)
+    }
 
     private struct RefreshKey: Equatable {
         let scan: Int
@@ -175,6 +254,7 @@ private struct LibraryShellContent: View {
         return folders.first { $0.id == id }
     }
     private var canAddFolder: Bool { !edits.isBusy && !scanner.isScanning }
+    private var contentInset: CGFloat { LibrarySpacing.contentInset(forWindowWidth: windowWidth) }
     private var genreNames: [String] { Set(videos.flatMap(\.genres)).sorted() }
 
     private var detailVideos: [LibraryFolderStore.IndexedVideo] { videos + missingDetailVideos }
@@ -213,7 +293,10 @@ private struct LibraryShellContent: View {
                             }
                         }
                     }
-                    .ignoresSafeArea(edges: .top)
+                    // Modern chrome and artwork stay full-bleed. Classic
+                    // browse headers must remain outside AppKit's toolbar hit region.
+                    .ignoresSafeArea(edges: browseChromePolicy.detailEdges(
+                        artworkBacked: navigation.detail != nil || navigation.destination == .home))
                     .onGeometryChange(for: CGRect.self) { proxy in
                         proxy.frame(in: .named("librarySplit"))
                     } action: { frame in
@@ -223,10 +306,19 @@ private struct LibraryShellContent: View {
             .coordinateSpace(name: "librarySplit")
             .toolbar(removing: .sidebarToggle)
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            windowWidth = width
+        }
+        .environment(\.libraryContentInset, contentInset)
+        .environment(\.libraryWindowWidth, windowWidth)
         // The native split view extends into the title bar; clipping this stack
         // would cut off that region, including the first sidebar rows.
         .task(id: RefreshKey(scan: scanner.revision, playback: scanner.playbackRevision, detail: navigation.detail)) { await refresh() }
         .onChange(of: homeRequest.generation) { _, _ in
+            if let destination = homeRequest.destination {
+                selectDestination(destination)
+                return
+            }
             navigation.resetToHome()
             selectedGenre = nil
             homeOffset = 0
@@ -279,13 +371,19 @@ private struct LibraryShellContent: View {
                                          markPortraitWatched: markPortraitWatched, titleFilter: titleFilter, filterField: AnyView(titleFilterField),
                                          emptyLibraryAction: folders.isEmpty ? AnyView(Button("Add Folder", systemImage: "plus", action: chooseFolder)
                                             .libraryActionCursor().disabled(!canAddFolder)) : nil)
+                    .background {
+                        LibraryV2Theme.canvas(colorScheme).ignoresSafeArea(.container, edges: .top)
+                    }
             } else {
                 nonHomeContent
+                    .background {
+                        LibraryV2Theme.canvas(colorScheme).ignoresSafeArea(.container, edges: .top)
+                    }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            if navigation.detail == nil && showsTitleFilter {
+            if navigation.detail == nil && showsTitleFilter && folder?.isAvailable != false {
                 LibraryTitleFilterShortcut(isFieldFocused: titleFilterFocused,
                                            focus: focusTitleFilter, escape: escapeTitleFilter)
             }
@@ -296,6 +394,9 @@ private struct LibraryShellContent: View {
         switch navigation.destination {
         case .movies: "Movies"
         case .tvShows: "TV Shows"
+        case .otherVideos: "Other Videos"
+        case .genres: "Genres"
+        case .needsReview: "Needs Review"
         default: folder?.name
         }
     }
@@ -303,80 +404,265 @@ private struct LibraryShellContent: View {
     private var showsTitleFilter: Bool { navigation.destination.supportsTitleFilter }
 
     private var nonHomeContent: some View {
-        let entries = LibraryPosterEntry.grouped(displayedVideos, allVideos: videos)
+        let displayed = displayedVideos
+        let entries = LibraryPosterEntry.grouped(displayed, allVideos: videos)
         let visibleEntries = titleFilter.entries(entries, for: navigation.destination)
-        return LibraryBrowseLayout {
-            if selectedGenre != nil || (browseSectionTitle != nil && displayedVideos.isEmpty && !showsTitleFilter) {
-                contextualActions.padding(.horizontal, LibrarySpacing.contentInset)
-            }
+        return LibraryBrowseLayout(spacing: navigation.destination == .search || folder != nil ? LibrarySpacing.sectionGap : LibrarySpacing.headingGap) {
             if navigation.destination == .search {
-                searchInput.padding(.horizontal, LibrarySpacing.contentInset)
-            }
-            if navigation.destination == .genres && selectedGenre == nil && !genreNames.isEmpty {
+                searchHeader(matchCount: visibleEntries.count)
+                    .padding(.horizontal, contentInset)
+                    .zIndex(1)
+                if searchQuery.isEmpty {
+                    if folders.isEmpty {
+                        emptyBrowseContent
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .padding(.horizontal, contentInset)
+                    } else {
+                        Spacer(minLength: 0)
+                    }
+                } else if visibleEntries.isEmpty {
+                    LibraryV2BrowseEmptyState(title: LibraryV2BrowsePresentation.noResultsTitle(query: searchQuery),
+                                               symbol: "magnifyingglass",
+                                               guidance: LibraryV2BrowsePresentation.searchGuidance,
+                                               titleSize: 16) {
+                        Button("Clear Search") { query = "" }
+                            .libraryActionCursor()
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.horizontal, contentInset)
+                } else {
+                    LibraryBrowseScroll {
+                        VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
+                            HStack {
+                                browseHeading("Results for “\(searchQuery)”")
+                                Spacer()
+                                sortMenu
+                            }
+                            posterGrid(visibleEntries)
+                        }
+                    }
+                }
+            } else if let folder {
+                folderHeader(folder, itemCount: displayed.count)
+                    .padding(.horizontal, contentInset)
+                    .zIndex(1)
+                if scanner.isScanning || scanner.summary != nil {
+                    scanBanner
+                        .padding(.horizontal, contentInset)
+                }
+                if !folder.isAvailable {
+                    LibraryV2BrowseEmptyState(title: LibraryV2BrowsePresentation.offlineTitle(folderName: folder.name),
+                                               symbol: "externaldrive.badge.xmark",
+                                               guidance: LibraryV2BrowsePresentation.offlineGuidance,
+                                               titleSize: 14) { EmptyView() }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.horizontal, contentInset)
+                } else if visibleEntries.isEmpty {
+                    browseEmptyState(hasUnfilteredTitles: !entries.isEmpty)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.horizontal, contentInset)
+                } else {
+                    LibraryBrowseScroll {
+                        VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
+                            browseHeading(folder.hint == .mixed ? "Videos" : folder.hint.title)
+                            posterGrid(visibleEntries)
+                        }
+                    }
+                }
+            } else if navigation.destination == .genres && selectedGenre == nil && !genreNames.isEmpty {
+                browseHeading("Genres")
+                    .padding(.horizontal, contentInset)
                 List(genreNames, id: \.self) { genre in
                     Button(genre) { selectedGenre = genre }.libraryActionCursor()
                 }
                 .scrollContentBackground(.hidden)
-                .contentMargins(.horizontal, LibrarySpacing.contentInset, for: .scrollContent)
-            } else if !displayedVideos.isEmpty || showsTitleFilter {
-                LibraryBrowseScroll {
-                    VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
-                        if browseSectionTitle != nil {
-                            contextualActions
-                        } else {
-                            HStack(spacing: LibrarySpacing.controlGap) {
-                                Spacer()
-                                if showsTitleFilter { titleFilterField }
-                                sortMenu
-                            }
-                        }
-                        if showsTitleFilter && visibleEntries.isEmpty {
-                            // Keep this exact header/field mounted when typing yields no matches.
-                            if titleFilter.hasQuery && !entries.isEmpty {
-                                ContentUnavailableView(navigation.destination == .movies ? "No matching movies" : "No matching titles", systemImage: "magnifyingglass",
-                                                       description: Text("Try a different title."))
-                                    .frame(maxWidth: .infinity)
-                            } else {
-                                emptyBrowseContent
-                                    .frame(maxWidth: .infinity)
-                            }
-                        } else {
-                            LibraryPosterGrid {
-                                ForEach(visibleEntries) { entry in
-                                    LibraryPortraitCard(entry: entry, showType: navigation.destination.showsCardType,
-                                                        canPlay: canPlay(entry.video), markWatched: markPortraitWatched) {
-                                        openPoster(entry)
-                                    }
-                                }
-                            }
-                        }
+                .contentMargins(.horizontal, contentInset, for: .scrollContent)
+            } else {
+                // The native SwiftUI scroll container can extend through the
+                // titlebar even when its artwork starts beneath this header.
+                // Keep the actual native filter and sort controls in front.
+                contextualActions
+                    .padding(.horizontal, contentInset)
+                    .zIndex(1)
+                if visibleEntries.isEmpty {
+                    browseEmptyState(hasUnfilteredTitles: !entries.isEmpty)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.horizontal, contentInset)
+                } else {
+                    LibraryBrowseScroll {
+                        posterGrid(visibleEntries)
                     }
                 }
-            } else if navigation.destination == .search && folders.isEmpty {
-                VStack(alignment: .leading, spacing: LibrarySpacing.controlGap) {
-                    Text("Add a folder to search your videos.").foregroundStyle(.secondary)
-                    Button("Add Folder", systemImage: "plus", action: chooseFolder)
-                        .libraryActionCursor()
-                        .disabled(!canAddFolder)
-                }
-                .padding(.horizontal, LibrarySpacing.contentInset)
-                Spacer(minLength: 0)
-            } else if navigation.destination == .search && searchQuery.isEmpty {
-                Spacer(minLength: 0)
-            } else {
-                emptyBrowseContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.horizontal, LibrarySpacing.contentInset)
             }
         }
     }
 
+    private func posterGrid(_ entries: [LibraryPosterEntry]) -> some View {
+        LibraryPosterGrid {
+            ForEach(entries) { entry in
+                LibraryPortraitCard(entry: entry, showType: navigation.destination.showsCardType,
+                                    canPlay: canPlay(entry.video), markWatched: markPortraitWatched) {
+                    openPoster(entry)
+                }
+            }
+        }
+    }
+
+    private func searchHeader(matchCount: Int) -> some View {
+        VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("Search")
+                    .font(.system(size: 16, weight: .semibold))
+                    .tracking(-0.16)
+                    .foregroundStyle(LibraryV2Theme.primary(colorScheme))
+                    .accessibilityAddTraits(.isHeader)
+                if !searchQuery.isEmpty {
+                    Text(LibraryV2BrowsePresentation.matchCount(matchCount))
+                        .font(.system(size: 12))
+                        .monospacedDigit()
+                        .foregroundStyle(LibraryV2Theme.secondary(colorScheme))
+                }
+            }
+            searchInput
+        }
+    }
+
+    private func browseHeading(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 18, weight: .semibold))
+            .tracking(-0.18)
+            .foregroundStyle(LibraryV2Theme.primary(colorScheme))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .help(title)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func folderHeader(_ folder: LibraryFolderStore.Folder, itemCount: Int) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: LibrarySpacing.controlGap) {
+                folderHeading(folder, itemCount: itemCount)
+                    .fixedSize(horizontal: true, vertical: true)
+                Spacer(minLength: 0)
+                folderControls(folder)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(alignment: .leading, spacing: LibrarySpacing.controlGap) {
+                folderHeading(folder, itemCount: itemCount)
+                HStack {
+                    Spacer(minLength: 0)
+                    folderControls(folder)
+                }
+            }
+        }
+    }
+
+    private func folderHeading(_ folder: LibraryFolderStore.Folder, itemCount: Int) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(folder.name)
+                .font(.system(size: 16, weight: .semibold))
+                .tracking(-0.16)
+                .foregroundStyle(LibraryV2Theme.primary(colorScheme))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(folder.name)
+                .accessibilityAddTraits(.isHeader)
+            Text(LibraryV2BrowsePresentation.folderSummary(itemCount: itemCount, hint: folder.hint))
+                .font(.system(size: 12))
+                .monospacedDigit()
+                .foregroundStyle(LibraryV2Theme.secondary(colorScheme))
+        }
+    }
+
+    private func folderControls(_ folder: LibraryFolderStore.Folder) -> some View {
+        HStack(spacing: LibrarySpacing.controlGap) {
+            if folder.isAvailable {
+                titleFilterField
+                sortMenu
+            }
+            Button { scanner.scan(folder.id) } label: {
+                Image(systemName: "arrow.clockwise")
+                    .frame(height: LibrarySpacing.compactControlLabelHeight)
+            }
+            .frame(height: LibrarySpacing.compactControlHeight)
+            .libraryActionCursor()
+            .accessibilityLabel("Rescan \(folder.name)")
+            .disabled(scanner.isScanning || edits.isBusy || !folder.isAvailable)
+            Button { pendingRemoval = folder } label: {
+                Image(systemName: "minus.circle")
+                    .frame(height: LibrarySpacing.compactControlLabelHeight)
+            }
+            .frame(height: LibrarySpacing.compactControlHeight)
+            .libraryActionCursor()
+            .accessibilityLabel("Remove \(folder.name)")
+            .disabled(scanner.isScanning || edits.isBusy)
+        }
+    }
+
+    private var scanningFolderName: String? {
+        guard let id = scanner.scanningFolderID else { return nil }
+        return folders.first { $0.id == id }?.name
+    }
+
+    private var scanBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: LibrarySpacing.controlGap) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(LibraryV2BrowsePresentation.scanTitle(isScanning: scanner.isScanning,
+                                                               isPaused: scanner.isPaused,
+                                                               folderName: scanningFolderName))
+                        .font(.system(size: 14, weight: .semibold))
+                    if let summary = scanner.summary {
+                        Text(summary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(LibraryV2Theme.secondary(colorScheme))
+                    }
+                }
+                Spacer()
+                if scanner.isScanning {
+                    Button(scanner.isPaused ? "Resume" : "Pause", action: scanner.togglePause)
+                        .libraryActionCursor()
+                }
+            }
+            if scanner.isScanning {
+                if scanner.isPaused {
+                    Capsule()
+                        .fill(LibraryV2Theme.hairline(colorScheme))
+                        .frame(height: 4)
+                        .accessibilityHidden(true)
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                        .controlSize(.mini)
+                        .frame(height: 4)
+                        .clipped()
+                        .accessibilityLabel("Scanning Library")
+                }
+            }
+        }
+        .foregroundStyle(LibraryV2Theme.primary(colorScheme))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(LibraryV2Theme.surface(colorScheme), in: RoundedRectangle(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12).strokeBorder(LibraryV2Theme.hairline(colorScheme), lineWidth: 1)
+        }
+    }
+
+    @ViewBuilder
+    private func browseEmptyState(hasUnfilteredTitles: Bool) -> some View {
+        if showsTitleFilter && titleFilter.hasQuery && hasUnfilteredTitles {
+            LibraryV2BrowseEmptyState(title: navigation.destination == .movies ? "No matching movies" : "No matching titles",
+                                       symbol: "magnifyingglass", guidance: "Try a different title.", titleSize: 16) {
+                EmptyView()
+            }
+        } else {
+            emptyBrowseContent
+        }
+    }
+
     private var emptyBrowseContent: some View {
-        ContentUnavailableView {
-            Label(emptyTitle, systemImage: emptyIcon)
-        } description: {
-            if let emptyGuidance { Text(emptyGuidance) }
-        } actions: {
+        LibraryV2BrowseEmptyState(title: emptyTitle, symbol: emptyIcon, guidance: emptyGuidance, titleSize: 16) {
             if emptyGuidance != nil {
                 Button("Add Folder", systemImage: "plus", action: chooseFolder)
                     .libraryActionCursor()
@@ -444,7 +730,7 @@ private struct LibraryShellContent: View {
         HStack(spacing: LibrarySpacing.controlGap) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 .accessibilityHidden(true)
-            TextField("Search movies, TV shows, and filenames", text: $query)
+            TextField("Search titles, folders, and filenames", text: $query)
                 .textFieldStyle(.plain)
                 .accessibilityLabel("Search Library")
             if !query.isEmpty {
@@ -481,36 +767,40 @@ private struct LibraryShellContent: View {
     }
 
     private var contextualActions: some View {
-        HStack(alignment: browseSectionTitle != nil ? .top : .center, spacing: LibrarySpacing.controlGap) {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: LibrarySpacing.controlGap) {
+                browseContextTitle
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+                browseContextControls
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(alignment: .leading, spacing: LibrarySpacing.controlGap) {
+                browseContextTitle
+                HStack {
+                    Spacer(minLength: 0)
+                    browseContextControls
+                }
+            }
+        }
+    }
+
+    private var browseContextTitle: some View {
+        HStack(spacing: LibrarySpacing.controlGap) {
             if selectedGenre != nil {
                 Button { selectedGenre = nil } label: { Image(systemName: "chevron.left") }
                     .libraryActionCursor()
                     .accessibilityLabel("Back to genres")
             }
-            Text(selectedGenre ?? browseSectionTitle ?? "")
-                .font(browseSectionTitle != nil ? .title2.weight(.semibold) : .headline)
-                .lineLimit(1).accessibilityAddTraits(.isHeader)
-            Spacer()
-            if showsTitleFilter { titleFilterField }
-            if browseSectionTitle != nil && (!displayedVideos.isEmpty || showsTitleFilter) { sortMenu }
-            if let folder {
-                Button { scanner.scan(folder.id) } label: {
-                    Image(systemName: "arrow.clockwise").frame(height: LibrarySpacing.compactControlLabelHeight)
-                }
-                    .frame(height: LibrarySpacing.compactControlHeight)
-                    .libraryActionCursor()
-                    .accessibilityLabel("Rescan \(folder.name)")
-                    .disabled(scanner.isScanning || edits.isBusy || !folder.isAvailable)
-                Button { pendingRemoval = folder } label: {
-                    Image(systemName: "minus.circle").frame(height: LibrarySpacing.compactControlLabelHeight)
-                }
-                    .frame(height: LibrarySpacing.compactControlHeight)
-                    .libraryActionCursor()
-                    .accessibilityLabel("Remove \(folder.name)")
-                    .disabled(scanner.isScanning || edits.isBusy)
-            }
+            browseHeading(selectedGenre ?? browseSectionTitle ?? "Videos")
         }
-        .frame(minHeight: browseSectionTitle == nil ? 28 : nil, alignment: .topLeading)
+    }
+
+    private var browseContextControls: some View {
+        HStack(spacing: LibrarySpacing.controlGap) {
+            if showsTitleFilter { titleFilterField }
+            if !displayedVideos.isEmpty || showsTitleFilter { sortMenu }
+        }
     }
 
     private func focusTitleFilter() {
@@ -549,9 +839,7 @@ private struct LibraryShellContent: View {
         if let folder, !folder.isAvailable { return "Folder is offline" }
         switch navigation.destination {
         case .recentlyAdded: return "No recently added videos"
-        case .movies: return "No movies yet"
-        case .tvShows: return "No TV shows yet"
-        case .otherVideos: return "No other videos yet"
+        case .movies, .tvShows, .otherVideos: return LibraryV2BrowsePresentation.emptyCategoryTitle(navigation.destination) ?? "No videos"
         case .genres: return selectedGenre == nil ? "No genres yet" : "No videos in this genre"
         case .needsReview: return "Nothing to review"
         case .search: return "No results"
@@ -561,10 +849,10 @@ private struct LibraryShellContent: View {
 
     private var emptyGuidance: String? {
         switch navigation.destination {
-        case .movies: return "Add a folder that contains movies."
-        case .tvShows: return "Add a folder that contains TV shows."
-        case .recentlyAdded, .otherVideos: return "Add a folder to bring in more videos."
+        case .movies, .tvShows, .otherVideos: return LibraryV2BrowsePresentation.emptyCategoryGuidance
+        case .recentlyAdded: return "Add a folder to bring in more videos."
         case .genres, .needsReview: return folders.isEmpty ? "Add a folder to get started." : nil
+        case .search: return folders.isEmpty ? "Add a folder to search your videos." : nil
         default: return nil
         }
     }
@@ -583,6 +871,7 @@ private struct LibraryShellContent: View {
 
     private var displayedVideos: [LibraryFolderStore.IndexedVideo] {
         let search = searchQuery
+        let folderNamesByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.name) })
         let filtered = videos.filter { video in
             switch navigation.destination {
             case .home, .recentlyAdded: true
@@ -593,8 +882,8 @@ private struct LibraryShellContent: View {
             case .needsReview: video.needsReview
             case .folder(let id): video.folderID == id
             case .search:
-                !search.isEmpty && [video.title, video.showTitle ?? "", video.relativePath]
-                    .contains { $0.localizedStandardContains(search) }
+                LibraryV2BrowsePresentation.matches(query: search, title: video.title, showTitle: video.showTitle,
+                                                    relativePath: video.relativePath, folderName: folderNamesByID[video.folderID])
             }
         }
         switch sort {
@@ -692,6 +981,81 @@ private struct LibraryShellContent: View {
 }
 
 
+/// The browse contract works from known index fields only; it never invents
+/// match counts, metadata or availability actions.
+enum LibraryV2BrowsePresentation {
+    static let topInset: CGFloat = 16
+    static let searchGuidance = "Try searching by title, folder name, or local filename."
+    static let offlineGuidance = "Reconnect the external volume or folder to resume playback."
+    static let emptyCategoryGuidance = "Videos matching this category will appear here after scanning."
+
+    static func emptyCategoryTitle(_ destination: LibraryDestination) -> String? {
+        switch destination {
+        case .movies: "No Movies Yet"
+        case .tvShows: "No TV Shows Yet"
+        case .otherVideos: "No Other Videos Yet"
+        default: nil
+        }
+    }
+
+    static func scanTitle(isScanning: Bool, isPaused: Bool, folderName: String?) -> String {
+        guard isScanning else { return "Library scan" }
+        if isPaused { return folderName.map { "Scan of “\($0)” paused" } ?? "Library scan paused" }
+        return folderName.map { "Scanning “\($0)”…" } ?? "Scanning Library…"
+    }
+
+    static func noResultsTitle(query: String) -> String { "No Results for “\(query)”" }
+    static func offlineTitle(folderName: String) -> String { "“\(folderName)” Is Unavailable" }
+    static func matchCount(_ count: Int) -> String { "\(count) \(count == 1 ? "match" : "matches")" }
+
+    static func folderSummary(itemCount: Int, hint: LibraryFolderStore.Hint) -> String {
+        "\(itemCount) \(itemCount == 1 ? "item" : "items") · \(hint.title)"
+    }
+
+    static func matches(query: String, title: String, showTitle: String?, relativePath: String, folderName: String?) -> Bool {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        // A single letter in common codec/release tags (x264/x265) or
+        // folder names is not a useful title search: it can match an entire
+        // library. Single-character queries stay scoped to displayed titles.
+        let titleMatches = [title, showTitle ?? ""].contains { $0.localizedStandardContains(text) }
+        guard text.count > 1 else { return titleMatches }
+        return titleMatches || [relativePath, folderName ?? ""].contains { $0.localizedStandardContains(text) }
+    }
+}
+
+struct LibraryV2BrowseEmptyState<Actions: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let title: String
+    let symbol: String
+    let guidance: String?
+    let titleSize: CGFloat
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: symbol)
+                .font(.system(size: 36, weight: .regular))
+                .foregroundStyle(LibraryV2Theme.secondary(colorScheme))
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.system(size: titleSize, weight: .semibold))
+                .tracking(-titleSize * 0.01)
+                .foregroundStyle(LibraryV2Theme.primary(colorScheme))
+                .accessibilityAddTraits(.isHeader)
+            if let guidance {
+                Text(guidance)
+                    .font(.system(size: 13))
+                    .foregroundStyle(LibraryV2Theme.secondary(colorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            actions()
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: 460)
+    }
+}
+
 private struct LibrarySearchSurface: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -717,27 +1081,38 @@ struct LibraryPosterGrid<Content: View>: View {
 
 /// Put margins on the scrolling content, not the viewport or scroll indicator.
 struct LibraryBrowseScroll<Content: View>: View {
+    @Environment(\.libraryContentInset) private var contentInset
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         ScrollView(content: content)
-            .contentMargins(.horizontal, LibrarySpacing.contentInset, for: .scrollContent)
+            .contentMargins(.horizontal, contentInset, for: .scrollContent)
             .contentMargins(.bottom, LibrarySpacing.verticalInset, for: .scrollContent)
     }
 }
 
-/// Browse views share the vertical spacing of Home’s shelves without a reserved toolbar.
+/// Browse content uses the full-height detail surface and a 16-point top inset; callers choose
+/// the section gap or the 16-point title-to-card gap as appropriate.
 struct LibraryBrowseLayout<Content: View>: View {
+    let spacing: CGFloat
     let content: Content
 
-    init(@ViewBuilder content: () -> Content) {
+    init(spacing: CGFloat = LibrarySpacing.sectionGap, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
         self.content = content()
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: LibrarySpacing.sectionGap) { content }
-            .padding(.top, LibrarySpacing.verticalInset)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        // NavigationSplitView asks its detail for both minimum and ideal
+        // sizes. A flexible empty state otherwise advertises the screen's
+        // full available height as its ideal size, growing the native split
+        // even when the hosting window itself is constrained. Bind the
+        // browse page to the actual safe-area proposal instead.
+        GeometryReader { viewport in
+            VStack(alignment: .leading, spacing: spacing) { content }
+                .padding(.top, LibraryV2BrowsePresentation.topInset)
+                .frame(width: viewport.size.width, height: viewport.size.height, alignment: .topLeading)
+        }
     }
 }
 
