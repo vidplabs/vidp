@@ -52,6 +52,14 @@ enum LibraryPortraitStatus: String {
     case new = "New"
     case watched = "Watched"
 
+    static func showStatus(_ status: LibraryFolderStore.ShowPlaybackStatus?) -> Self? {
+        switch status {
+        case .watched: .watched
+        case .new: .new
+        case .mixed, nil: nil
+        }
+    }
+
     static func actionTitle(isWatched: Bool) -> String {
         isWatched ? "Mark as Unwatched" : "Mark as Watched"
     }
@@ -107,7 +115,7 @@ struct LibraryPosterEntry: Identifiable {
             guard seenShows.insert(showID).inserted else { return nil }
             return Self(id: .show(showID), video: video,
                         seriesMetadata: LibraryDisplayMetadata.series(episodesByShow[showID] ?? [video]),
-                        groupedStatus: LibraryPortraitStatus.status(for: episodesByShow[showID] ?? [video]),
+                        groupedStatus: LibraryPortraitStatus.showStatus(video.showPlaybackStatus),
                         groupedEpisodeIDs: (episodesByShow[showID] ?? [video]).map(\.id))
         }
     }
@@ -1390,7 +1398,18 @@ struct LibraryPortraitCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private enum Focus: Hashable { case poster, menu }
     private var nextWatched: Bool { entry.portraitStatus != .watched }
-    private var actionTitle: String { LibraryPortraitStatus.actionTitle(isWatched: !nextWatched) }
+    private var actionTitle: String {
+        if case .show = entry.id { return "Mark All Episodes as \(nextWatched ? "Watched" : "Unwatched")…" }
+        return LibraryPortraitStatus.actionTitle(isWatched: !nextWatched)
+    }
+
+    // Accessibility uses the same grouped confirmation as the native menu.
+    // Keep isolated preview/legacy callers' existing fallback below.
+    static func routeWatched(_ entry: LibraryPosterEntry, through routing: LibraryItemActionRouting?) -> Bool {
+        guard let routing else { return false }
+        routing.perform(LibraryItemSelection(entry), .toggleWatched)
+        return true
+    }
 
     static func probeKey(for entry: LibraryPosterEntry, canPlay: Bool, probedDuration: Double? = nil) -> String? {
         guard case .video = entry.id, entry.video.kind == "movie" || entry.video.kind == "other" else { return nil }
@@ -1441,6 +1460,7 @@ struct LibraryPortraitCard: View {
     }
 
     private func mark() {
+        guard !Self.routeWatched(entry, through: routing) else { return }
         guard !entry.watchedTargetIDs.isEmpty else { return }
         if case .show = entry.id {
             pendingWatched = nextWatched

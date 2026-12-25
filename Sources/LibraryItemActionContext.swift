@@ -119,7 +119,7 @@ struct LibraryItemActionContext {
             videos = episodes
             playbackVideo = LibrarySeriesPage.featuredEpisode(in: episodes, canPlay: canPlay)
             title = first.showTitle ?? first.title
-            watched = episodes.allSatisfy(\.isWatched)
+            watched = first.showPlaybackStatus == .watched
             let knownFolder = folders.first { $0.id == first.folderID }
             folder = episodes.allSatisfy { $0.folderID == first.folderID } ? knownFolder : nil
             commonFolderURL = Self.commonDirectory(videos: episodes, folder: folder)

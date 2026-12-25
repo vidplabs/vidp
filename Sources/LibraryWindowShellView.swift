@@ -1018,13 +1018,25 @@ private struct LibraryShellContent: View {
             }
         case .toggleWatched:
             let next = !context.watched
-            let apply = { markPortraitWatched(context.videos.map(\.id), next) }
-            if context.isShow {
-                let seasons = Set(context.videos.compactMap(\.seasonNumber)).count
-                confirmItem(title: "Mark All Episodes of ‘\(context.title)’ as \(next ? "Watched" : "Unwatched")?",
-                            body: "\(context.videos.count) files in \(seasons) known seasons. This clears active Continue Watching progress.",
-                            button: next ? "Mark as Watched" : "Mark as Unwatched", apply: apply)
-            } else { apply() }
+            if case .show(let showID) = selection {
+                edits.enqueue {
+                    do {
+                        let plan = try await scanner.store.prepareShowWatched(showID, expected: context.videos, nextWatched: next)
+                        let unavailable = plan.unavailableCount > 0
+                            ? " Includes \(plan.unavailableCount) unavailable \(plan.unavailableCount == 1 ? "file" : "files")." : ""
+                        confirmItem(title: "Mark All Episodes of ‘\(plan.title)’ as \(plan.nextWatched ? "Watched" : "Unwatched")?",
+                                    body: "\(plan.fileCount) files in \(plan.seasonCount) known seasons.\(unavailable) This clears active Continue Watching progress.",
+                                    button: plan.nextWatched ? "Mark as Watched" : "Mark as Unwatched") {
+                            edits.enqueue {
+                                do {
+                                    try await scanner.store.setShowWatched(plan)
+                                    await refresh()
+                                } catch { errorMessage = error.localizedDescription }
+                            }
+                        }
+                    } catch { errorMessage = error.localizedDescription }
+                }
+            } else { markPortraitWatched(context.videos.map(\.id), next) }
         case .getInfo: presentItemInfo(context)
         case .copyMetadata: copyItemText(context.snapshot().metadataCopyText, message: "Copied metadata")
         case .showInFinder: revealItem(context.selection)

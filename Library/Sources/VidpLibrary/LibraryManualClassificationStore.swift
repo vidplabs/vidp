@@ -37,7 +37,15 @@ enum LibraryManualClassificationStore {
         }
     }
 
-    private static func eligibleRows(_ target: LibraryFolderStore.ItemActionTarget, in db: Database) throws -> [Row] {
+    // Shared by whole-show metadata and playback consent. Keep the exact
+    // registered membership policy independent of current browse visibility.
+    static let eligibleMembership = """
+        f.enabled = 1 AND m.user_ignored = 0
+          AND coalesce(i.user_hidden, 0) = 0 AND coalesce(s.user_hidden, 0) = 0
+          AND m.state IN ('present','offline','missing')
+        """
+
+    static func eligibleRows(_ target: LibraryFolderStore.ItemActionTarget, in db: Database) throws -> [Row] {
         let predicate: String
         let identifier: Int64
         switch target {
@@ -55,12 +63,12 @@ enum LibraryManualClassificationStore {
             SELECT m.id, m.item_id, m.rel_path, m.folder_id, m.state, m.added_at,
                    m.size, m.mtime, m.fingerprint, m.file_resource_id,
                    f.last_known_path, f.volume_uuid, i.kind, i.show_id,
-                   i.title, s.title AS show_title FROM media_file m
+                   i.title, i.season_number, i.episode_number, s.title AS show_title,
+                   coalesce(p.watched, 0) AS watched FROM media_file m
             JOIN library_folder f ON f.id = m.folder_id
             LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
-            WHERE f.enabled = 1 AND m.user_ignored = 0
-              AND coalesce(i.user_hidden, 0) = 0 AND coalesce(s.user_hidden, 0) = 0
-              AND m.state IN ('present','offline','missing')
+            LEFT JOIN playback_state p ON p.media_file_id = m.id
+            WHERE \(eligibleMembership)
               AND (i.kind IS NULL OR i.kind IN ('movie','episode')) AND \(predicate)
             ORDER BY m.id
             """, arguments: [identifier])

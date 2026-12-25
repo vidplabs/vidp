@@ -235,6 +235,12 @@ public actor LibraryFolderStore {
         }
     }
 
+    /// Playback summary of all eligible registered files belonging to a
+    /// show; ordinary browse still omits missing files and never adds cards.
+    public enum ShowPlaybackStatus: String, Sendable {
+        case new, watched, mixed
+    }
+
     public struct IndexedVideo: Identifiable, Sendable {
         public let id: Int64
         public let folderID: Int64
@@ -266,6 +272,7 @@ public actor LibraryFolderStore {
         public let playbackDuration: Double?
         public let lastPlayedAt: Date?
         public let isWatched: Bool
+        public let showPlaybackStatus: ShowPlaybackStatus?
         public let isContinueWatchingDismissed: Bool
         public let needsReview: Bool
         public let isOnline: Bool
@@ -367,18 +374,31 @@ public actor LibraryFolderStore {
                       AND v.state IN ('present', 'offline', 'missing')
                     GROUP BY v.item_id
                     HAVING count(*) > 1
+                ), show_playback AS (
+                    SELECT i.show_id, CASE
+                        WHEN min(coalesce(p.watched, 0)) = 1 THEN 'watched'
+                        WHEN max(coalesce(p.watched, 0)) = 0
+                          AND max(CASE WHEN p.last_played_at IS NOT NULL OR coalesce(p.position, 0) != 0
+                            OR coalesce(p.continue_watching_dismissed_at >= coalesce(p.last_played_at, 0), 0) THEN 1 ELSE 0 END) = 0
+                          THEN 'new' ELSE 'mixed' END AS status
+                    FROM media_file m JOIN library_folder f ON f.id = m.folder_id
+                    JOIN item i ON i.id = m.item_id JOIN show s ON s.id = i.show_id
+                    LEFT JOIN playback_state p ON p.media_file_id = m.id
+                    WHERE \(LibraryManualClassificationStore.eligibleMembership) AND i.kind = 'episode'
+                    GROUP BY i.show_id
                 )
                 SELECT m.id, m.folder_id, m.rel_path, m.added_at, m.finder_added_at, m.state, i.title, i.kind,
                        coalesce(lv.version_count, 1) AS linked_version_count,
                        i.year, i.genres, i.match_state, i.show_id, i.season_number, i.episode_number, s.title AS show_title,
                        s.year AS show_year, s.genres AS show_genres, m.duration AS media_duration,
                        m.size, m.mtime, m.fingerprint, m.audio_langs, m.sub_langs, m.width, m.height, m.video_codec, m.hdr,
-                       p.position, p.duration, p.last_played_at, p.watched,
+                       p.position, p.duration, p.last_played_at, p.watched, sp.status AS show_playback_status,
                        p.continue_watching_dismissed_at >= coalesce(p.last_played_at, 0) AS continue_watching_dismissed
                 FROM media_file m JOIN library_folder f ON f.id = m.folder_id
                 LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
                 LEFT JOIN playback_state p ON p.media_file_id = m.id
                 LEFT JOIN linked_versions lv ON lv.item_id = m.item_id
+                LEFT JOIN show_playback sp ON sp.show_id = i.show_id
                 WHERE f.enabled = 1 AND m.user_ignored = 0 AND coalesce(i.user_hidden, 0) = 0
                   AND coalesce(s.user_hidden, 0) = 0 AND (m.state IN ('present', 'offline')
                     OR (m.state = 'missing' AND (m.id = ? OR (i.kind = 'episode' AND i.show_id = ?))))
@@ -400,6 +420,7 @@ public actor LibraryFolderStore {
                     resumePosition: row["position"], playbackDuration: row["duration"],
                     lastPlayedAt: (row["last_played_at"] as Double?).map(Date.init(timeIntervalSince1970:)),
                     isWatched: (row["watched"] as Bool?) ?? false,
+                    showPlaybackStatus: (row["show_playback_status"] as String?).flatMap(ShowPlaybackStatus.init(rawValue:)),
                     isContinueWatchingDismissed: (row["continue_watching_dismissed"] as Bool?) ?? false,
                     needsReview: (row["match_state"] as String?) == "needs_review",
                     isOnline: (row["state"] as String) == "present",
@@ -858,21 +879,62 @@ public actor LibraryFolderStore {
         }
     }
 
-    /// Apply a confirmed portrait selection atomically, retaining playback
-    /// history and track preferences just as the existing single-item action does.
+    /// Complete whole-show playback confirmation, including registered
+    /// unavailable files. Only this immutable selection may be applied.
+    public struct ShowWatchedPlan: Sendable {
+        let showID: Int64
+        let members: [LibraryShowWatchedStore.Member]
+        public let title: String
+        public var fileCount: Int { members.count }
+        public var unavailableCount: Int { members.filter { $0.identity.state != "present" }.count }
+        public var seasonCount: Int { Set(members.compactMap(\.season)).count }
+        public var nextWatched: Bool { !members.allSatisfy(\.watched) }
+    }
+
+    public struct ShowWatchedSelectionChanged: LocalizedError, Sendable {
+        public init() {}
+        public var errorDescription: String? { "The show's files or watched state changed. Reopen Mark All Episodes to confirm the updated selection." }
+    }
+
+    public func prepareShowWatched(_ showID: Int64, expected: [IndexedVideo], nextWatched: Bool) async throws -> ShowWatchedPlan {
+        try await pool().read { db in
+            guard let plan = try LibraryShowWatchedStore.prepare(showID, in: db),
+                  plan.nextWatched == nextWatched else { throw ShowWatchedSelectionChanged() }
+            let byID = Dictionary(uniqueKeysWithValues: plan.members.map { ($0.identity.mediaID, $0) })
+            guard !expected.isEmpty, expected.allSatisfy({ video in
+                guard let member = byID[video.id] else { return false }
+                return member.identity.matches(video) && member.watched == video.isWatched
+            }) else { throw ShowWatchedSelectionChanged() }
+            return plan
+        }
+    }
+
+    public func setShowWatched(_ plan: ShowWatchedPlan, now: Date = Date()) async throws {
+        try await pool().write { db in
+            guard let current = try LibraryShowWatchedStore.prepare(plan.showID, in: db),
+                  current.members == plan.members, current.title == plan.title,
+                  current.nextWatched == plan.nextWatched else { throw ShowWatchedSelectionChanged() }
+            try Self.setWatched(Set(plan.members.map { $0.identity.mediaID }), watched: plan.nextWatched, now: now, in: db)
+        }
+    }
+
+    /// Apply an exact-file selection atomically, retaining playback
+    /// history and track preferences.
     public func setWatched(_ ids: [Int64], watched: Bool, now: Date = Date()) async throws {
-        let timestamp = now.timeIntervalSince1970
         let unique = Set(ids)
         guard !unique.isEmpty else { return }
-        try await pool().write { db in
-            for id in unique {
-                try db.execute(sql: """
-                    INSERT INTO playback_state (media_file_id, position, watched, updated_at, position_updated_at)
-                    SELECT id, 0, ?, ?, ? FROM media_file WHERE id = ?
-                    ON CONFLICT(media_file_id) DO UPDATE SET position = 0, watched = excluded.watched,
-                        updated_at = excluded.updated_at, position_updated_at = excluded.position_updated_at
-                    """, arguments: [watched, timestamp, timestamp, id])
-            }
+        try await pool().write { db in try Self.setWatched(unique, watched: watched, now: now, in: db) }
+    }
+
+    private static func setWatched(_ ids: Set<Int64>, watched: Bool, now: Date, in db: Database) throws {
+        let timestamp = now.timeIntervalSince1970
+        for id in ids {
+            try db.execute(sql: """
+                INSERT INTO playback_state (media_file_id, position, watched, updated_at, position_updated_at)
+                SELECT id, 0, ?, ?, ? FROM media_file WHERE id = ?
+                ON CONFLICT(media_file_id) DO UPDATE SET position = 0, watched = excluded.watched,
+                    updated_at = excluded.updated_at, position_updated_at = excluded.position_updated_at
+                """, arguments: [watched, timestamp, timestamp, id])
         }
     }
 
