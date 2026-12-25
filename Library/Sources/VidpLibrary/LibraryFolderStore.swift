@@ -43,8 +43,13 @@ public actor LibraryFolderStore {
 
     private let databaseURL: URL?
     private let volumeUUID: @Sendable (URL) throws -> String?
+    private let diskOperations: LibraryDiskOperations
     private var database: LibraryDatabase?
     private var scanActive = false
+    // Only actual successful unlinks enter this in-memory retry queue. A
+    // later scan retries the exact old identity; it must never purge a newer
+    // occupant just because it uses the same filename.
+    private var pendingPermanentPurges: [(file: LibraryDiskPreparedFile, removedAt: Double)] = []
 
     public init(databaseURL: URL? = nil) {
         self.init(databaseURL: databaseURL, volumeUUID: {
@@ -52,9 +57,11 @@ public actor LibraryFolderStore {
         })
     }
 
-    init(databaseURL: URL?, volumeUUID: @escaping @Sendable (URL) throws -> String?) {
+    init(databaseURL: URL?, volumeUUID: @escaping @Sendable (URL) throws -> String?,
+         diskOperations: LibraryDiskOperations = .native) {
         self.databaseURL = databaseURL
         self.volumeUUID = volumeUUID
+        self.diskOperations = diskOperations
     }
 
     private func pool() throws -> DatabasePool {
@@ -464,6 +471,333 @@ public actor LibraryFolderStore {
 
     /// Remove only the shelf entry, or mark it watched and clear its resume point.
     /// Neither action changes the media file, track preferences or last-played date.
+    // MARK: - Explicit disk removal (separate from reversible Library visibility)
+
+    /// The selected exact file or whole show is frozen before confirmation. A
+    /// missing/offline member (even one omitted from the normal browse grid)
+    /// aborts the entire preflight, without silently narrowing the show scope.
+    public func prepareDiskRemoval(_ target: ItemActionTarget, expected: [IndexedVideo],
+                                   folderPaths: [Int64: String]) throws -> LibraryDiskRemovalPlan {
+        guard !scanActive else { throw FolderError.scanInProgress }
+        let manifest = try diskManifest(target)
+        guard !manifest.isEmpty, manifest.allSatisfy({ $0.state == "present" }) else { throw LibraryDiskActionError.unavailable }
+        guard Set(manifest.map(\.id)) == Set(expected.map(\.id)), manifest.count == expected.count else { throw LibraryDiskActionError.changed }
+        for row in manifest {
+            guard let video = expected.first(where: { $0.id == row.id }), video.isOnline, !video.isMissing,
+                  row.folderID == video.folderID, row.relativePath == video.relativePath,
+                  row.size == video.fileSize, row.mtime == video.fileModifiedAt, row.fingerprint == video.fileFingerprint,
+                  folderPaths[row.folderID] == row.folderPath else { throw LibraryDiskActionError.changed }
+        }
+        return .init(target: target, manifest: manifest, files: try prepareDiskFiles(manifest))
+    }
+
+    /// After confirmation, revalidate the complete immutable membership and
+    /// every physical file before the first mutation. A later runtime failure
+    /// is reported per file; no claim of an atomic batch is made.
+    public func removeDiskFiles(_ plan: LibraryDiskRemovalPlan,
+                                action: LibraryDiskRemovalAction) throws -> LibraryDiskRemovalResult {
+        guard !scanActive else { throw FolderError.scanInProgress }
+        let current = try diskManifest(plan.target)
+        guard current == plan.manifest, try prepareDiskFiles(current) == plan.files else { throw LibraryDiskActionError.changed }
+        var succeeded = 0
+        var receipts: [LibraryTrashReceipt] = []
+        var failures: [String] = []
+        var cleanupFailures: [String] = []
+        var permanentPaths: [String] = []
+        var needsRescan = false
+        for file in plan.files {
+            do {
+                // Multiple registered roots may index the same physical path;
+                // validate every selected record but mutate that path just once.
+                guard let row = file.rows.first else { throw LibraryDiskActionError.unsafePath }
+                let receipt: LibraryTrashReceipt? = try withDiskRoot(row) { root in
+                    try LibraryDiskPath.coordinatedRemoval(file.url, action: action) { item in
+                        let (url, parent) = try LibraryDiskPath.parentAndFile(base: root, relative: row.relativePath)
+                        guard item.standardizedFileURL.path == file.url.path, url.path == file.url.path,
+                              parent == file.parentIdentity,
+                              try LibraryDiskPath.matchesIndex(url, row: row) == file.identity else {
+                            throw LibraryDiskActionError.changed
+                        }
+                        switch action {
+                        case .trash:
+                            let returned = try diskOperations.trash(url)
+                            // A successful Trash may lack a usable receipt on a
+                            // particular volume. Never guess a path from its name.
+                            guard (try? LibraryDiskPath.fileIdentity(url)) != file.identity else { throw LibraryDiskActionError.noResult }
+                            guard let returned else { return nil }
+                            guard returned.path != url.path else { throw LibraryDiskActionError.noResult }
+                            let actual = try LibraryDiskPath.fileIdentity(returned)
+                            guard actual == file.identity else {
+                                // A conflicting writer may have replaced the
+                                // path during the move. Put the unexpected file
+                                // back only if its original slot is still free.
+                                if try LibraryDiskPath.isAbsent(url) { try diskOperations.restore(returned, url) }
+                                throw LibraryDiskActionError.changed
+                            }
+                            let exact = returned.standardizedFileURL.resolvingSymlinksInPath()
+                            return .init(file: file, trashedURL: exact)
+                        case .permanent:
+                            try deleteExactDiskFile(url, identity: file.identity)
+                            return nil
+                        }
+                    }
+                }
+                succeeded += 1
+                if let receipt { receipts.append(receipt) }
+                // Never misreport an already successful filesystem operation
+                // because indexing failed afterward. Trash retains history;
+                // explicit permanent removal purges only the exact file.
+                if action == .permanent {
+                    permanentPaths.append(file.url.path)
+                    let removedAt = Date().timeIntervalSince1970
+                    do { try purgePermanentDiskFile(file, removedAt: removedAt) }
+                    catch {
+                        // Retrying a transient SQLite failure is safe: version
+                        // checks prevent purging any new path occupant.
+                        do { try purgePermanentDiskFile(file, removedAt: removedAt) }
+                        catch {
+                            pendingPermanentPurges.append((file, removedAt))
+                            cleanupFailures.append("\(file.url.lastPathComponent): file deleted, but Library history cleanup failed (\(error.localizedDescription)). Rescan while Vidp is open to retry; do not assume history was removed.")
+                        }
+                    }
+                } else if (try? updateDiskIndex(file, missing: true)) != true { needsRescan = true }
+            } catch {
+                failures.append("\(file.url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        return .init(requestedCount: plan.fileCount, succeededCount: succeeded, trashReceipts: receipts,
+                     failures: failures, cleanupFailures: cleanupFailures, permanentlyDeletedPaths: permanentPaths,
+                     needsRescan: needsRescan)
+    }
+
+    /// Stage the directory entry by an exclusive same-directory rename before
+    /// unlinking. This avoids deleting a different inode if another writer
+    /// substitutes the original name between the final check and unlink.
+    /// Unexpected entries are put back exclusively or explicitly reported;
+    /// never recursively delete, overwrite, or fall back to another path.
+    private func deleteExactDiskFile(_ source: URL, identity: LibraryDiskFileIdentity) throws {
+        let staged = source.deletingLastPathComponent().appendingPathComponent(".vidp-delete-\(UUID().uuidString)")
+        try diskOperations.restore(source, staged)
+        do {
+            guard try LibraryDiskPath.fileIdentity(staged) == identity else { throw LibraryDiskActionError.changed }
+            try diskOperations.delete(staged)
+            guard try LibraryDiskPath.isAbsent(staged) else { throw LibraryDiskActionError.noResult }
+        } catch {
+            // If unlink did not happen, safely restore the precise staged
+            // entry. A newly occupied source slot is never overwritten.
+            if (try? LibraryDiskPath.isAbsent(staged)) == false {
+                guard (try? LibraryDiskPath.isAbsent(source)) == true else {
+                    throw LibraryDiskActionError.recoveryRequired(staged.path)
+                }
+                do { try diskOperations.restore(staged, source) }
+                catch { throw LibraryDiskActionError.recoveryRequired(staged.path) }
+            }
+            throw error
+        }
+    }
+
+    /// Undo only successfully trashed exact-file receipts. A collision, moved
+    /// or replaced Trash entry, unavailable grant or changed parent fails
+    /// visibly; the outstanding receipt remains available to retry.
+    public func restoreTrashedFiles(_ receipts: [LibraryTrashReceipt]) throws -> LibraryTrashRestoreResult {
+        guard !scanActive else { throw FolderError.scanInProgress }
+        var restored = 0
+        var remaining: [LibraryTrashReceipt] = []
+        var failures: [String] = []
+        var needsRescan = false
+        for receipt in receipts {
+            let file = receipt.file
+            do {
+                guard let original = file.rows.first else { throw LibraryDiskActionError.unavailableDestination }
+                let row = try currentRestoreGrant(original)
+                try withDiskRoot(row) { root in
+                    try LibraryDiskPath.coordinatedRestore(receipt.trashedURL, file.url) { from, to in
+                        let (url, parent) = try LibraryDiskPath.parentAndFile(base: root, relative: row.relativePath)
+                        guard to.standardizedFileURL.path == file.url.path, url.path == file.url.path,
+                              parent == file.parentIdentity,
+                              from.standardizedFileURL.resolvingSymlinksInPath().path == receipt.trashedURL.path,
+                              from.standardizedFileURL.path == receipt.trashedURL.path else { throw LibraryDiskActionError.unavailableDestination }
+                        guard try LibraryDiskPath.isAbsent(url) else { throw LibraryDiskActionError.collision }
+                        guard try LibraryDiskPath.fileIdentity(from) == file.identity else { throw LibraryDiskActionError.changed }
+                        if let fingerprint = original.fingerprint {
+                            guard LibraryScanWalk.playbackFingerprint(at: from.path) == fingerprint else { throw LibraryDiskActionError.changed }
+                        }
+                        try diskOperations.restore(from, url)
+                    }
+                }
+                restored += 1
+                if (try? updateDiskIndex(file, missing: false)) != true { needsRescan = true }
+            } catch {
+                remaining.append(receipt)
+                failures.append("\(file.url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        return .init(restoredCount: restored, remaining: remaining, failures: failures, needsRescan: needsRescan)
+    }
+
+    private func diskManifest(_ target: ItemActionTarget) throws -> [LibraryDiskIndexEntry] {
+        let predicate: String
+        let id: Int64
+        switch target {
+        case .video(let videoID): predicate = "m.id = ?"; id = videoID
+        case .show(let showID): predicate = "i.kind = 'episode' AND i.show_id = ?"; id = showID
+        }
+        return try pool().read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT m.id, m.folder_id, m.rel_path, m.state, m.size, m.mtime, m.fingerprint, m.file_resource_id,
+                       f.last_known_path, f.bookmark, f.is_security_scoped, f.volume_uuid
+                FROM media_file m JOIN library_folder f ON f.id = m.folder_id
+                LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
+                WHERE \(predicate) AND f.enabled = 1 AND m.user_ignored = 0
+                  AND coalesce(i.user_hidden, 0) = 0 AND coalesce(s.user_hidden, 0) = 0
+                  AND m.state IN ('present', 'offline', 'missing')
+                ORDER BY m.id
+                """, arguments: [id]).map { row in
+                    .init(id: row["id"], folderID: row["folder_id"], relativePath: row["rel_path"],
+                          folderPath: row["last_known_path"], bookmark: row["bookmark"], scoped: row["is_security_scoped"],
+                          volume: row["volume_uuid"], state: row["state"], size: row["size"], mtime: row["mtime"],
+                          fingerprint: row["fingerprint"], resourceID: row["file_resource_id"])
+                }
+        }
+    }
+
+    private func withDiskRoot<T>(_ row: LibraryDiskIndexEntry, perform: (URL) throws -> T) throws -> T {
+        let grant = Grant(data: row.bookmark, scoped: row.scoped)
+        let (root, _) = try grant.resolve()
+        let accessing = root.startAccessingSecurityScopedResource()
+        defer { if accessing { root.stopAccessingSecurityScopedResource() } }
+        let base = root.standardizedFileURL.resolvingSymlinksInPath()
+        guard base.path == row.folderPath, FileManager.default.isReadableFile(atPath: base.path) else {
+            throw LibraryDiskActionError.unavailable
+        }
+        if let volume = row.volume, try volumeUUID(root) != volume { throw LibraryDiskActionError.unavailable }
+        return try perform(base)
+    }
+
+    private func prepareDiskFiles(_ manifest: [LibraryDiskIndexEntry]) throws -> [LibraryDiskPreparedFile] {
+        var files: [LibraryDiskPreparedFile] = []
+        for row in manifest {
+            guard row.state == "present" else { throw LibraryDiskActionError.unavailable }
+            let prepared = try withDiskRoot(row) { root in
+                let (url, parent) = try LibraryDiskPath.parentAndFile(base: root, relative: row.relativePath)
+                guard FileManager.default.isWritableFile(atPath: url.deletingLastPathComponent().path) else {
+                    throw LibraryDiskActionError.unavailable
+                }
+                return LibraryDiskPreparedFile(rows: [row], url: url, identity: try LibraryDiskPath.matchesIndex(url, row: row), parentIdentity: parent)
+            }
+            if let index = files.firstIndex(where: { $0.url.path == prepared.url.path }) {
+                let previous = files[index]
+                guard previous.identity == prepared.identity, previous.parentIdentity == prepared.parentIdentity else { throw LibraryDiskActionError.changed }
+                files[index] = .init(rows: previous.rows + [row], url: previous.url, identity: previous.identity, parentIdentity: previous.parentIdentity)
+            } else { files.append(prepared) }
+        }
+        return files
+    }
+
+    private func currentRestoreGrant(_ original: LibraryDiskIndexEntry) throws -> LibraryDiskIndexEntry {
+        try pool().read { db in
+            guard let row = try Row.fetchOne(db, sql: """
+                SELECT last_known_path, bookmark, is_security_scoped, volume_uuid FROM library_folder
+                WHERE id = ? AND enabled = 1
+                """, arguments: [original.folderID]), (row["last_known_path"] as String) == original.folderPath,
+                (row["volume_uuid"] as String?) == original.volume else { throw LibraryDiskActionError.unavailableDestination }
+            return .init(id: original.id, folderID: original.folderID, relativePath: original.relativePath,
+                         folderPath: original.folderPath, bookmark: row["bookmark"], scoped: row["is_security_scoped"],
+                         volume: original.volume, state: original.state, size: original.size, mtime: original.mtime,
+                         fingerprint: original.fingerprint, resourceID: original.resourceID)
+        }
+    }
+
+    /// The physical file has already been permanently unlinked. Remove only
+    /// its proven database identities (including aliases of the same path),
+    /// their cascaded playback/binding rows and *safe* orphan logical records.
+    private func purgePermanentDiskFile(_ file: LibraryDiskPreparedFile, removedAt: Double) throws {
+        guard let row = file.rows.first else { throw LibraryDiskActionError.unsafePath }
+        try pool().write { db in
+            // A concurrently rescanned same pathname with a different resource
+            // identity must never be purged. Overlapping roots and a verified
+            // standalone duplicate of this exact path are the only extensions
+            // beyond the selected IDs; independent linked copies stay intact.
+            let matches = try Row.fetchAll(db, sql: """
+                SELECT m.id, m.item_id FROM media_file m LEFT JOIN library_folder f ON f.id = m.folder_id
+                WHERE m.added_at <= ? AND ((m.folder_id IS NOT NULL AND
+                    (CASE WHEN f.last_known_path = '/' THEN '/' ELSE f.last_known_path || '/' END) || m.rel_path = ?
+                    AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ?
+                    AND (m.file_resource_id IS ? OR m.file_resource_id IS NULL OR ? IS NULL))
+                  OR (m.folder_id IS NULL AND m.rel_path = ? AND m.fingerprint = ?))
+                """, arguments: [removedAt, file.url.path, row.size, row.mtime, row.fingerprint, row.resourceID, row.resourceID,
+                                   file.url.path, row.fingerprint])
+            let ids = matches.map { $0["id"] as Int64 }
+            let itemIDs = Set(matches.compactMap { $0["item_id"] as Int64? })
+            let revision = try LibraryPlaybackStore.nextObservationRevision(in: db)
+            try db.execute(sql: """
+                INSERT INTO permanent_removal_path_epoch(path_hash, revision) VALUES (?, ?)
+                ON CONFLICT(path_hash) DO UPDATE SET revision = excluded.revision
+                WHERE excluded.revision > permanent_removal_path_epoch.revision
+                """, arguments: [LibraryPlaybackStore.permanentRemovalPathKey(file.url.path), revision])
+            // Drop the old observed content fingerprint, not a newer one from
+            // another session. A future scan/open can observe a new file here.
+            if let fingerprint = row.fingerprint {
+                try db.execute(sql: "DELETE FROM playback_path_identity WHERE path = ? AND fingerprint = ?", arguments: [file.url.path, fingerprint])
+            }
+            for id in ids {
+                try db.execute(sql: """
+                    INSERT OR IGNORE INTO permanent_removal_revoked_binding(token)
+                    SELECT token FROM media_playback_binding WHERE media_file_id = ?
+                    """, arguments: [id])
+                // Foreign-key cascades remove playback state and active binding
+                // rows; all media cache columns live on this same media_file.
+                try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [id])
+            }
+            var affectedShows: Set<Int64> = []
+            for itemID in itemIDs {
+                if let item = try Row.fetchOne(db, sql: "SELECT show_id, season_number FROM item WHERE id = ?", arguments: [itemID]) {
+                    let showID: Int64? = item["show_id"]
+                    let season: Int? = item["season_number"]
+                    try db.execute(sql: "DELETE FROM item WHERE id = ? AND NOT EXISTS(SELECT 1 FROM media_file WHERE item_id = ?)", arguments: [itemID, itemID])
+                    if db.changesCount > 0, let showID {
+                        affectedShows.insert(showID)
+                        if let season {
+                            try db.execute(sql: """
+                                DELETE FROM season WHERE show_id = ? AND number = ?
+                                  AND EXISTS(SELECT 1 FROM show WHERE id = ? AND provider IS NULL AND local_group_key IS NOT NULL)
+                                  AND NOT EXISTS(SELECT 1 FROM item WHERE show_id = ? AND season_number = ?)
+                                """, arguments: [showID, season, showID, showID, season])
+                        }
+                    }
+                }
+            }
+            for showID in affectedShows {
+                try db.execute(sql: "DELETE FROM show WHERE id = ? AND NOT EXISTS(SELECT 1 FROM item WHERE show_id = ?)", arguments: [showID, showID])
+            }
+            if !ids.isEmpty { try LibrarySchema.rebuildSearchIndex(in: db) }
+        }
+    }
+
+    private func retryPermanentPurges() throws {
+        while let pending = pendingPermanentPurges.first {
+            try purgePermanentDiskFile(pending.file, removedAt: pending.removedAt)
+            pendingPermanentPurges.removeFirst()
+        }
+    }
+
+    private func updateDiskIndex(_ file: LibraryDiskPreparedFile, missing: Bool) throws -> Bool {
+        guard let row = file.rows.first else { return false }
+        return try pool().write { db in
+            // One physical path can be registered under overlapping roots.
+            // Change availability only for the exact matching indexed version.
+            // Leave every playback/metadata/user-decision field untouched.
+            try db.execute(sql: """
+                UPDATE media_file SET state = ?, missing_since = CASE WHEN ? THEN coalesce(missing_since, ?) ELSE NULL END
+                WHERE id IN (SELECT m.id FROM media_file m JOIN library_folder f ON f.id = m.folder_id
+                    WHERE (CASE WHEN f.last_known_path = '/' THEN '/' ELSE f.last_known_path || '/' END) || m.rel_path = ?
+                      AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND f.enabled = 1 AND m.state = ?)
+                """, arguments: [missing ? "missing" : "present", missing, Date().timeIntervalSince1970,
+                                   file.url.path, row.size, row.mtime, row.fingerprint, missing ? "present" : "missing"])
+            return db.changesCount > 0
+        }
+    }
+
     public func updateContinueWatching(_ id: Int64, action: ContinueWatchingAction, now: Date = Date()) async throws {
         let timestamp = now.timeIntervalSince1970
         try await pool().write { db in
@@ -642,6 +976,7 @@ public actor LibraryFolderStore {
 
     public func scan(_ folderID: Int64? = nil, control: LibraryScanControl = LibraryScanControl()) async throws -> ScanReport {
         guard !scanActive else { throw FolderError.scanInProgress }
+        try retryPermanentPurges()
         scanActive = true
         defer { scanActive = false }
         _ = try folders()

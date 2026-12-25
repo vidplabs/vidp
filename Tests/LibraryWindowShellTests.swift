@@ -549,16 +549,16 @@ final class LibraryWindowShellTests: XCTestCase {
         let currentFolders = try await store.folders()
         let episode = try XCTUnwrap(episodes.first { LibraryVideoCard.isInProgress($0) })
         let groupMenu = try XCTUnwrap(LibraryItemActionContext(selection: .show(showID), rows: videos, folders: currentFolders, canPlay: { _ in true }))
-        XCTAssertEqual(groupMenu.commands.compactMap(\.action), [.play, .toggleWatched, .getInfo, .copyMetadata, .showInFinder, .notMovieOrShow, .removeFromLibrary])
+        XCTAssertEqual(groupMenu.commands.compactMap(\.action), [.play, .toggleWatched, .getInfo, .copyMetadata, .showInFinder, .notMovieOrShow, .removeFromLibrary, .moveToTrash, .deletePermanently])
         XCTAssertEqual(groupMenu.videos.count, 3)
         XCTAssertEqual(groupMenu.removalTitle, "Remove Show from Library…")
         XCTAssertTrue(groupMenu.commands.first { $0.action == .toggleWatched }?.title.hasPrefix("Mark All Episodes") == true)
         let singleMenu = try XCTUnwrap(LibraryItemActionContext(selection: .video(episode.id, activityID: episode.id), rows: videos, folders: currentFolders, canPlay: { _ in true }))
-        XCTAssertEqual(singleMenu.commands.compactMap(\.action), [.play, .startOver, .removeContinueWatching, .toggleWatched, .getInfo, .copyMetadata, .showInFinder, .notMovieOrShow, .removeFromLibrary])
+        XCTAssertEqual(singleMenu.commands.compactMap(\.action), [.play, .startOver, .removeContinueWatching, .toggleWatched, .getInfo, .copyMetadata, .showInFinder, .notMovieOrShow, .removeFromLibrary, .moveToTrash, .deletePermanently])
         XCTAssertEqual(singleMenu.selection.target, .video(episode.id))
         XCTAssertEqual(singleMenu.removalTitle, "Remove from Library…")
         let offlineMenu = try XCTUnwrap(LibraryItemActionContext(selection: .video(episode.id), rows: videos, folders: currentFolders, canPlay: { _ in false }))
-        XCTAssertEqual(Set(offlineMenu.commands.filter { $0.action != nil && !$0.enabled }.compactMap(\.action)), [.play, .startOver, .showInFinder])
+        XCTAssertEqual(Set(offlineMenu.commands.filter { $0.action != nil && !$0.enabled }.compactMap(\.action)), [.play, .startOver, .showInFinder, .moveToTrash, .deletePermanently])
         XCTAssertFalse(offlineMenu.snapshot().canReveal)
         XCTAssertTrue(offlineMenu.snapshot().fileRows.contains { $0.label == "File Name" })
         XCTAssertFalse(offlineMenu.snapshot().fileRows.contains { $0.label == "Resolution" })
@@ -1423,6 +1423,10 @@ final class LibraryWindowShellTests: XCTestCase {
         func assertRemove(_ menu: LibraryItemActionContext, title: String, ignore: Bool, file: StaticString = #filePath, line: UInt = #line) {
             XCTAssertEqual(menu.commands.first { $0.action == .removeFromLibrary }?.title, title, file: file, line: line)
             XCTAssertEqual(menu.commands.first { $0.action == .ignoreFile }?.title, ignore ? "Ignore This File…" : nil, file: file, line: line)
+            XCTAssertEqual(menu.commands.suffix(3).map(\.action), [nil, .moveToTrash, .deletePermanently], file: file, line: line)
+            XCTAssertEqual(menu.commands.suffix(2).map(\.title), ["Move to Trash", "Delete Permanently…"], file: file, line: line)
+            let allAvailable = menu.availableCount == menu.videos.count && menu.videos.allSatisfy { !$0.isMissing && $0.isOnline }
+            XCTAssertEqual(menu.commands.suffix(2).map(\.enabled), [allAvailable, allAvailable], file: file, line: line)
         }
         var rows = try await store.indexedVideos()
         for id in [ids[0], ids[1]] {

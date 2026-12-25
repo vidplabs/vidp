@@ -14,6 +14,17 @@ struct HUDQueueProgress {
 
     var fractions: [String: Double] { defaults.dictionary(forKey: key) as? [String: Double] ?? [:] }
 
+    /// Explicit permanent deletion clears only that exact standardized path.
+    /// Moving to Trash or an ordinary missing-on-rescan never calls this.
+    func removePermanentlyDeleted(paths: [String]) {
+        var values = fractions
+        var changed = false
+        for path in paths {
+            if values.removeValue(forKey: HUDQueueSnapshot.pathIdentity(path)) != nil { changed = true }
+        }
+        if changed { defaults.set(values, forKey: key) }
+    }
+
     static func fraction(position: Double?, duration: Double?) -> Double? {
         guard let position, position.isFinite, position >= 0,
               let duration, duration.isFinite, duration > 0 else { return nil }

@@ -64,13 +64,14 @@ extension LibraryDatabaseTests {
             }
         }
         let names = ["library_folder", "media_file", "show", "season", "item", "credit",
-                     "playback_state", "artwork", "search_fts", "settings_kv"]
+                     "playback_state", "artwork", "search_fts", "settings_kv",
+                     "permanent_removal_path_epoch", "permanent_removal_revoked_binding"]
         for _ in 0..<2 {
             let opened = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator)
             try opened.pool.read { db in
                 for name in names { XCTAssertTrue(try db.tableExists(name), name) }
                 XCTAssertEqual(try String.fetchOne(db, sql: "SELECT value FROM fixture"), "keep")
-                XCTAssertEqual(try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations"), ["library-v1", "library-v2-scan-identity", "library-v3-playback-field-clocks", "library-v4-detached-playback", "library-v5-observed-playback-paths", "library-v6-observation-revision", "library-v7-playback-bindings", "library-v8-local-grouping", "library-v9-finder-date-added", "library-v10-continue-watching-dismissal", "library-v11-user-ignored"])
+                XCTAssertEqual(try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations"), ["library-v1", "library-v2-scan-identity", "library-v3-playback-field-clocks", "library-v4-detached-playback", "library-v5-observed-playback-paths", "library-v6-observation-revision", "library-v7-playback-bindings", "library-v8-local-grouping", "library-v9-finder-date-added", "library-v10-continue-watching-dismissal", "library-v11-user-ignored", "library-v12-permanent-removal-barriers"])
             }
         }
     }

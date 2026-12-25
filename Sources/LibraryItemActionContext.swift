@@ -35,6 +35,7 @@ enum LibraryItemSelection: Hashable {
 enum LibraryItemMenuAction: Int, CaseIterable, Hashable {
     case play, startOver, removeContinueWatching, toggleWatched, getInfo, copyMetadata, showInFinder
     case notMovieOrShow, removeFromLibrary, ignoreFile
+    case moveToTrash, deletePermanently
 }
 
 struct LibraryItemMenuCommand: Identifiable, Equatable {
@@ -63,6 +64,7 @@ struct LibraryItemActionContext {
     let commonFolderURL: URL?
     let availableCount: Int
     let watched: Bool
+    let diskActionsEnabled: Bool
 
     var isShow: Bool { if case .show = selection { return true }; return false }
     var exactVideo: Video? { isShow ? nil : videos.first }
@@ -96,8 +98,10 @@ struct LibraryItemActionContext {
         }
     }
 
-    init?(selection: LibraryItemSelection, rows: [Video], folders: [LibraryFolderStore.Folder], canPlay: (Video) -> Bool) {
+    init?(selection: LibraryItemSelection, rows: [Video], folders: [LibraryFolderStore.Folder],
+          diskActionsEnabled: Bool = true, canPlay: (Video) -> Bool) {
         self.selection = selection
+        self.diskActionsEnabled = diskActionsEnabled
         switch selection {
         case .video(let id, _):
             guard let video = rows.first(where: { $0.id == id }) else { return nil }
@@ -155,6 +159,13 @@ struct LibraryItemActionContext {
         if isShow || exactVideo?.kind != "other" { items.append(.init(.notMovieOrShow, isShow ? "Not a Movie or Show…" : "Not a Movie or Show")) }
         items.append(.init(.removeFromLibrary, removalTitle))
         if hasLinkedVersions { items.append(.init(.ignoreFile, "Ignore This File…")) }
+        // Physical deletion is a separate group and only acts on the displayed
+        // file, except for the explicitly grouped series portrait.
+        let diskAvailable = diskActionsEnabled && !videos.isEmpty && availableCount == videos.count
+            && videos.allSatisfy { $0.isOnline && !$0.isMissing }
+        items.append(.init(divider: 3))
+        items.append(.init(.moveToTrash, "Move to Trash", enabled: diskAvailable))
+        items.append(.init(.deletePermanently, "Delete Permanently…", enabled: diskAvailable))
         return items
     }
 
@@ -218,6 +229,31 @@ struct LibraryItemActionContext {
         return LibraryItemInfoSnapshot(title: title, type: type, status: availability, detailRows: details, fileRows: file,
                                        availabilityReason: availabilityReason, canReveal: canReveal,
                                        metadataCopyText: copy(details), fileCopyText: copy(file))
+    }
+}
+
+/// Shared native confirmation for destructive disk actions. Cancel is the
+/// default and the only Return/Escape key equivalent; never preselect Delete.
+@MainActor
+struct LibraryDiskRemovalConfirmation {
+    static func alert(action: LibraryDiskRemovalAction, filename: String?, title: String, count: Int, isShow: Bool) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        let subject = isShow ? (count == 1 ? "the indexed video file in ‘\(title)’" : "all \(count) indexed video files in ‘\(title)’") : "‘\(filename ?? title)’"
+        let selected = count == 1 ? "The selected video file" : "The \(count) selected video files"
+        if action == .trash {
+            alert.messageText = "Move \(subject) to Trash?"
+            alert.informativeText = "\(selected) will be moved to Trash. Folders, other files and watch history are preserved."
+        } else {
+            alert.messageText = "Permanently delete \(subject)?"
+            alert.informativeText = "\(selected) will be deleted from disk, not moved to Trash. Vidp will remove the Library data and watch history for each successfully deleted file. This cannot be undone."
+        }
+        let cancel = alert.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\r"
+        let destructive = alert.addButton(withTitle: action == .trash ? "Move to Trash" : "Delete Permanently")
+        destructive.keyEquivalent = ""
+        destructive.hasDestructiveAction = true
+        return alert
     }
 }
 

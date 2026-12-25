@@ -50,11 +50,19 @@ private final class LibraryHomeNavigationRequest: ObservableObject {
     }
 }
 
+/// Prevent a new file-open from racing a user-confirmed disk mutation.
+@MainActor
+private final class LibraryDiskActionGate: ObservableObject {
+    @Published var isActive = false
+}
+
 @MainActor
 final class LibraryWindowShellView: NSView {
     private let playerContainer: NSView
     private let library: NSHostingView<LibraryShellContent>
     private let homeRequest: LibraryHomeNavigationRequest
+    private let diskActionGate = LibraryDiskActionGate()
+    var isDiskActionActive: Bool { diskActionGate.isActive }
     private let openFiles: ([String]) -> Void
     private let openFromBeginning: (String) -> Void
     private var showingIdlePlayer: Bool
@@ -77,6 +85,8 @@ final class LibraryWindowShellView: NSView {
          initialSearchQuery: String = "",
          browseChromePolicy: LibraryBrowseChromePolicy = .system,
          openFromBeginning: @escaping (String) -> Void = { _ in },
+         flushPlaybackBeforeDiskAction: @escaping () async -> Void = {},
+         clearPermanentQueueHistory: @escaping ([String]) -> Void = { _ in },
          openFiles: @escaping ([String]) -> Void) {
         self.playerContainer = playerContainer
         self.openFiles = openFiles
@@ -87,7 +97,11 @@ final class LibraryWindowShellView: NSView {
         library = NSHostingView(rootView: LibraryShellContent(scanner: scanner, homeRequest: request, openFiles: openFiles,
                                                               initialDestination: initialDestination, initialSearchQuery: initialSearchQuery,
                                                               browseChromePolicy: browseChromePolicy,
-                                                              openFromBeginning: openFromBeginning))
+                                                              openFromBeginning: openFromBeginning,
+                                                              diskActionGate: diskActionGate,
+                                                              diskMutationAllowed: { playerContainer.isHidden },
+                                                              flushPlaybackBeforeDiskAction: flushPlaybackBeforeDiskAction,
+                                                              clearPermanentQueueHistory: clearPermanentQueueHistory))
         // AppKit owns the player window's size (including its explicit Library
         // minimum and the user's resize). SwiftUI's intrinsic-size negotiation
         // must not turn a destination's ideal content height into a window
@@ -186,12 +200,12 @@ final class LibraryWindowShellView: NSView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        library.isHidden || draggedPaths(sender).isEmpty ? [] : .copy
+        library.isHidden || isDiskActionActive || draggedPaths(sender).isEmpty ? [] : .copy
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let paths = draggedPaths(sender)
-        guard !library.isHidden, !paths.isEmpty else { return false }
+        guard !library.isHidden, !isDiskActionActive, !paths.isEmpty else { return false }
         openFiles(paths)
         return true
     }
@@ -241,19 +255,33 @@ private struct LibraryShellContent: View {
     @State private var toastHovered = false
     @State private var toastOffersUndo = false
     @State private var lastUndo: ItemUndo?
+    @ObservedObject private var diskActionGate: LibraryDiskActionGate
+    private var diskActionInFlight: Bool { diskActionGate.isActive }
+    private let diskMutationAllowed: () -> Bool
+    private let flushPlaybackBeforeDiskAction: () async -> Void
+    private let clearPermanentQueueHistory: ([String]) -> Void
 
     private enum ItemUndo {
         case hidden(LibraryFolderStore.ItemActionTarget)
         case ignored(Int64)
         case classified(String)
+        case trashed([LibraryTrashReceipt])
     }
 
 
     init(scanner: LibraryScanActions, homeRequest: LibraryHomeNavigationRequest, openFiles: @escaping ([String]) -> Void,
          initialDestination: LibraryDestination = .home, initialSearchQuery: String = "",
          browseChromePolicy: LibraryBrowseChromePolicy = .system,
-         openFromBeginning: @escaping (String) -> Void = { _ in }) {
+         openFromBeginning: @escaping (String) -> Void = { _ in },
+         diskActionGate: LibraryDiskActionGate,
+         diskMutationAllowed: @escaping () -> Bool = { true },
+         flushPlaybackBeforeDiskAction: @escaping () async -> Void = {},
+         clearPermanentQueueHistory: @escaping ([String]) -> Void = { _ in }) {
         self.scanner = scanner
+        self.diskActionGate = diskActionGate
+        self.diskMutationAllowed = diskMutationAllowed
+        self.flushPlaybackBeforeDiskAction = flushPlaybackBeforeDiskAction
+        self.clearPermanentQueueHistory = clearPermanentQueueHistory
         self.browseChromePolicy = browseChromePolicy
         self.openFromBeginning = openFromBeginning
         self.homeRequest = homeRequest
@@ -426,7 +454,7 @@ private struct LibraryShellContent: View {
                                 allFoldersOffline: !folders.isEmpty && folders.allSatisfy { !$0.isAvailable })
             } else if navigation.destination == .recentlyAdded {
                 LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openPoster: openPoster,
-                                         markPortraitWatched: markPortraitWatched, titleFilter: titleFilter, filterField: AnyView(titleFilterField),
+                                         markPortraitWatched: markPortraitWatched, loadTracks: loadTracks, titleFilter: titleFilter, filterField: AnyView(titleFilterField),
                                          emptyLibraryAction: folders.isEmpty ? AnyView(Button("Add Folder", systemImage: "plus", action: chooseFolder)
                                             .libraryActionCursor().disabled(!canAddFolder)) : nil)
                     .background {
@@ -559,7 +587,7 @@ private struct LibraryShellContent: View {
         LibraryPosterGrid {
             ForEach(entries) { entry in
                 LibraryPortraitCard(entry: entry, showType: navigation.destination.showsCardType,
-                                    canPlay: canPlay(entry.video), markWatched: markPortraitWatched) {
+                                    canPlay: canPlay(entry.video), loadTracks: loadTracks, markWatched: markPortraitWatched) {
                     openPoster(entry)
                 }
             }
@@ -962,7 +990,8 @@ private struct LibraryShellContent: View {
     }
 
     private func actionContext(_ selection: LibraryItemSelection) -> LibraryItemActionContext? {
-        LibraryItemActionContext(selection: selection, rows: detailVideos, folders: folders, canPlay: canPlay)
+        LibraryItemActionContext(selection: selection, rows: detailVideos, folders: folders,
+                                 diskActionsEnabled: !diskActionInFlight && !scanner.isScanning && diskMutationAllowed(), canPlay: canPlay)
     }
 
     private var keyboardSelection: LibraryItemSelection? {
@@ -1039,7 +1068,72 @@ private struct LibraryShellContent: View {
                     } catch { errorMessage = error.localizedDescription }
                 }
             }
+        case .moveToTrash, .deletePermanently:
+            beginDiskRemoval(context, action: action == .moveToTrash ? .trash : .permanent)
         }
+    }
+
+    private func beginDiskRemoval(_ context: LibraryItemActionContext, action: LibraryDiskRemovalAction) {
+        guard !diskActionInFlight, !scanner.isScanning, diskMutationAllowed() else { return }
+        diskActionGate.isActive = true
+        let folderPaths = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.path) })
+        edits.enqueue {
+            do {
+                guard diskMutationAllowed() else { throw LibraryDiskActionError.playing }
+                let plan = try await scanner.store.prepareDiskRemoval(context.selection.target, expected: context.videos,
+                                                                      folderPaths: folderPaths)
+                guard diskMutationAllowed() else { throw LibraryDiskActionError.playing }
+                if action == .permanent || plan.requiresTrashConfirmation {
+                    guard let window = NSApp.keyWindow, window.attachedSheet == nil else { diskActionGate.isActive = false; return }
+                    let alert = LibraryDiskRemovalConfirmation.alert(action: action, filename: plan.filename,
+                        title: context.title, count: plan.fileCount, isShow: context.isShow)
+                    alert.beginSheetModal(for: window) { response in
+                        guard response == .alertSecondButtonReturn else { diskActionGate.isActive = false; return }
+                        edits.enqueue { await executeDiskRemoval(plan, action: action) }
+                    }
+                } else { await executeDiskRemoval(plan, action: action) }
+            } catch {
+                diskActionGate.isActive = false
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func executeDiskRemoval(_ plan: LibraryDiskRemovalPlan, action: LibraryDiskRemovalAction) async {
+        defer { diskActionGate.isActive = false }
+        do {
+            guard diskMutationAllowed() else { throw LibraryDiskActionError.playing }
+            // Close-video checkpoints may still be queued when Library first
+            // becomes visible. The disk gate blocks new opens while we drain
+            // them before unlinking and purging the playback row.
+            if action == .permanent { await flushPlaybackBeforeDiskAction() }
+            guard diskMutationAllowed() else { throw LibraryDiskActionError.playing }
+            let result = try await scanner.store.removeDiskFiles(plan, action: action)
+            clearPermanentQueueHistory(result.permanentlyDeletedPaths)
+            let successes = result.succeededCount
+            if successes > 0 {
+                scanner.publishLibraryItemChange()
+                await refresh()
+                if result.needsRescan { scanner.scan() }
+                let partial = successes != result.requestedCount
+                let count = partial ? "\(successes) of \(result.requestedCount) files" : (successes == 1 ? "File" : "\(successes) files")
+                if action == .trash {
+                    lastUndo = nil
+                    let undo = result.trashReceipts.isEmpty ? nil : ItemUndo.trashed(result.trashReceipts)
+                    let suffix = result.trashReceipts.count < successes && !result.trashReceipts.isEmpty
+                        ? " · Undo for \(result.trashReceipts.count)" : ""
+                    showItemToast("\(count) moved to Trash\(suffix)", undo: undo)
+                } else {
+                    lastUndo = nil // Permanent removal must never suggest an Undo.
+                    let suffix = result.cleanupFailures.isEmpty ? "" : " · History cleanup pending"
+                    showItemToast("\(count) permanently deleted\(suffix)")
+                }
+            }
+            if !result.failures.isEmpty || !result.cleanupFailures.isEmpty {
+                let summary = "\(successes) of \(result.requestedCount) files \(action == .trash ? "moved to Trash" : "permanently deleted"); \(result.failures.count) filesystem actions failed."
+                errorMessage = ([summary] + result.failures + result.cleanupFailures).joined(separator: "\n")
+            }
+        } catch { errorMessage = error.localizedDescription }
     }
 
     private func confirmItem(title: String, body: String, button: String, apply: @escaping () -> Void) {
@@ -1075,6 +1169,32 @@ private struct LibraryShellContent: View {
 
     private func undoItemAction() {
         guard let undo = lastUndo else { return }
+        if case .trashed(let receipts) = undo {
+            guard !diskActionInFlight, !scanner.isScanning, diskMutationAllowed() else {
+                errorMessage = "Wait until playback or the current scan has finished before restoring the files."
+                return
+            }
+            diskActionGate.isActive = true
+            lastUndo = nil
+            edits.enqueue {
+                defer { diskActionGate.isActive = false }
+                do {
+                    guard diskMutationAllowed() else { throw LibraryDiskActionError.playing }
+                    let result = try await scanner.store.restoreTrashedFiles(receipts)
+                    if result.restoredCount > 0 {
+                        scanner.publishLibraryItemChange(); await refresh()
+                        if result.needsRescan { scanner.scan() }
+                    }
+                    if !result.remaining.isEmpty {
+                        lastUndo = .trashed(result.remaining)
+                        let summary = "Restored \(result.restoredCount) of \(receipts.count) files; \(result.remaining.count) could not be restored."
+                        showItemToast(summary, undo: .trashed(result.remaining))
+                        errorMessage = ([summary] + result.failures).joined(separator: "\n")
+                    } else { showItemToast(result.restoredCount == 1 ? "File restored" : "\(result.restoredCount) files restored") }
+                } catch { lastUndo = undo; errorMessage = error.localizedDescription }
+            }
+            return
+        }
         lastUndo = nil
         edits.enqueue {
             do {
@@ -1082,6 +1202,7 @@ private struct LibraryShellContent: View {
                 case .hidden(let target): _ = try await scanner.store.setLibraryHidden(target, hidden: false)
                 case .ignored(let id): _ = try await scanner.store.setUserIgnored(mediaID: id, ignored: false)
                 case .classified(let id): _ = try await scanner.store.resetOtherClassification(id)
+                case .trashed: return // handled above with exact-file receipts
                 }
                 scanner.publishLibraryItemChange(); await refresh()
                 showItemToast("Restored")
@@ -1135,14 +1256,8 @@ private struct LibraryShellContent: View {
     }
 
     private func loadInfoTracks(_ video: LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails? {
-        let store = scanner.store
-        return await LibraryTrackProbeGate.shared.run {
-            let cached = try? await store.cachedTrackMetadata(for: video)
-            if let cached, cached.duration != nil, cached.width != nil, cached.videoCodec != nil { return cached }
-            guard !Task.isCancelled, let tracks = try? await store.inspectVideo(video, inspect: { LibraryTrackProbe.inspect($0) }),
-                  !Task.isCancelled, (try? await store.saveTrackMetadata(tracks, for: video)) == true else { return cached }
-            return tracks
-        }
+        guard canPlay(video) else { return nil }
+        return await LibraryTrackMetadataLoader.load(for: video, store: scanner.store, requiresTechnicalDetails: true)
     }
 
     private func play(_ video: LibraryFolderStore.IndexedVideo) {
@@ -1150,6 +1265,7 @@ private struct LibraryShellContent: View {
     }
 
     private func play(_ video: LibraryFolderStore.IndexedVideo, startOver: Bool) {
+        guard !diskActionInFlight else { return }
         let components = video.relativePath.split(separator: "/", omittingEmptySubsequences: false)
         guard video.isOnline, !components.isEmpty,
               components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return }

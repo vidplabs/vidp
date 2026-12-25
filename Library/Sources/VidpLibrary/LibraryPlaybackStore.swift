@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import CryptoKit
 import Foundation
 import GRDB
 
@@ -164,6 +165,12 @@ struct LibraryPlaybackStore {
         let token: String
     }
 
+    /// Non-content hash of the canonical path, used only to invalidate
+    /// observations begun before a permanent deletion. No removed file data.
+    static func permanentRemovalPathKey(_ path: String) -> Data {
+        Data(SHA256.hash(data: Data(path.utf8)))
+    }
+
     /// Reserve observation order before touching the filesystem, so a slow
     /// scan/open cannot publish an older observation after a newer one.
     static func nextObservationRevision(in db: Database) throws -> Int64 {
@@ -177,6 +184,13 @@ struct LibraryPlaybackStore {
         let revision = try pool.write { try Self.nextObservationRevision(in: $0) }
         let fingerprint = LibraryScanWalk.playbackFingerprint(at: path)
         return try pool.write { db in
+            if let deletedAt = try Int64.fetchOne(db, sql: "SELECT revision FROM permanent_removal_path_epoch WHERE path_hash = ?",
+                                                    arguments: [Self.permanentRemovalPathKey(path)]),
+               deletedAt > revision || fingerprint == nil {
+                // A queued open from before deletion, or an unavailable path
+                // after deletion, may not re-create its former playback row.
+                throw CocoaError(.fileNoSuchFile)
+            }
             let id = try Self.boundMediaFile(path: path, fingerprint: fingerprint,
                                             timestamp: Date().timeIntervalSince1970, in: db)
             if let fingerprint {
@@ -211,6 +225,8 @@ struct LibraryPlaybackStore {
     }
 
     private static func mediaID(for binding: Binding, timestamp: Double, in db: Database) throws -> Int64 {
+        guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM permanent_removal_revoked_binding WHERE token = ?)",
+                                arguments: [binding.token]) != true else { throw CocoaError(.fileNoSuchFile) }
         if let row = try Row.fetchOne(db, sql: """
             SELECT m.id, m.folder_id, m.rel_path, m.fingerprint
             FROM media_playback_binding b JOIN media_file m ON m.id = b.media_file_id

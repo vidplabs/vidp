@@ -131,6 +131,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                                                openFromBeginning: { [weak self] path in
                                                    _ = self?.open(path: path, startOver: true)
                                                },
+                                               flushPlaybackBeforeDiskAction: { [weak self] in
+                                                   guard let self else { return }
+                                                   await withCheckedContinuation { continuation in
+                                                       self.playbackLibrary.flush { continuation.resume() }
+                                                   }
+                                               },
+                                               clearPermanentQueueHistory: { [weak self] paths in
+                                                   self?.queueProgress.removePermanentlyDeleted(paths: paths)
+                                               },
                                                openFiles: { [weak self] paths in self?.open(paths: paths) })
         let playerController = NSViewController()
         playerController.view = homepageView
@@ -1007,6 +1016,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private func open(path suppliedPath: String, advancingPlaylist: Bool = false,
                       replacingPlaylist: [HUDPlaylistSource]? = nil,
                       startOver: Bool = false) -> Bool {
+        // A user-confirmed Library disk action owns the files until completion.
+        guard homepageView?.isDiskActionActive != true else { NSSound.beep(); return false }
         // Use the same absolute path for mpv, position lookup and update relaunch.
         let path = UpdatePlaybackHandoff.absolutePath(for: suppliedPath)
         var isDir: ObjCBool = false
@@ -1456,6 +1467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func open(paths: [String]) {
+        guard homepageView?.isDiskActionActive != true else { NSSound.beep(); return }
         let selection = HUDPlaylistSource.resolveSelection(paths.map { UpdatePlaybackHandoff.absolutePath(for: $0) })
         let files = HUDPlaylistSource.paths(from: selection.sources, extensions: vidExts)
         for path in files where HUDPlaylistSource.isFile(path) {

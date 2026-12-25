@@ -210,6 +210,19 @@ enum LibrarySchema {
                 """)
             try rebuildSearchIndex(in: db)
         }
+        migrator.registerMigration("library-v12-permanent-removal-barriers") { db in
+            // Minimal race barriers only: no file content, media IDs, playback
+            // values or cached metadata. A path hash/revision rejects work
+            // started before an explicit deletion, without blocking new files.
+            try db.execute(sql: """
+                CREATE TABLE permanent_removal_path_epoch (
+                    path_hash BLOB PRIMARY KEY NOT NULL, revision INTEGER NOT NULL
+                ) WITHOUT ROWID;
+                CREATE TABLE permanent_removal_revoked_binding (
+                    token TEXT PRIMARY KEY NOT NULL
+                ) WITHOUT ROWID;
+                """)
+        }
         return migrator
     }
 

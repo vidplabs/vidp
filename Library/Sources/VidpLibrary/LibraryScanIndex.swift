@@ -76,6 +76,7 @@ enum LibraryScanIndex {
         let revision = try observationRevision ?? LibraryPlaybackStore.nextObservationRevision(in: db)
         let timestamp = now.timeIntervalSince1970
         let inferenceYear = LibraryInferenceYear.year(at: now)
+        let removalGuards = Set(try Data.fetchAll(db, sql: "SELECT path_hash FROM permanent_removal_path_epoch WHERE revision > ?", arguments: [revision]))
         var report = Report()
         var available: [Input] = []
         var scanned: Set<Int64> = []
@@ -95,6 +96,10 @@ enum LibraryScanIndex {
                 if result.complete { scanned.insert(id) }
             } else {
                 report.unreachable += 1
+                // A walk started before permanent removal may have older
+                // availability information for a newly re-acquired path.
+                // Defer offline writes until a fresh scan in that rare case.
+                guard removalGuards.isEmpty else { continue }
                 try db.execute(sql: """
                     UPDATE media_file SET state = 'offline'
                     WHERE folder_id = ? AND state = 'present'
@@ -116,7 +121,8 @@ enum LibraryScanIndex {
         let verifiedDiscoveries = listed.filter { entry in
             // An unreadable file is still present in the directory listing,
             // but it cannot replace verified identity or prove a move.
-            guard let fingerprint = entry.file.fingerprint else { return false }
+            guard let fingerprint = entry.file.fingerprint,
+                  !removalGuards.contains(LibraryPlaybackStore.permanentRemovalPathKey(entry.absolutePath)) else { return false }
             guard let later = newerByPath[entry.absolutePath] else { return true }
             return fingerprint == later
         }
@@ -124,7 +130,7 @@ enum LibraryScanIndex {
             guard let root = roots[path.folder] else { return false }
             let absolute = URL(fileURLWithPath: root, isDirectory: true)
                 .appendingPathComponent(path.relative).standardizedFileURL.path
-            return newerByPath[absolute] != nil
+            return newerByPath[absolute] != nil || removalGuards.contains(LibraryPlaybackStore.permanentRemovalPathKey(absolute))
         }
         // Overlapping roots can observe one physical path more than once.
         // If they disagree about its contents mid-walk, defer that path.
