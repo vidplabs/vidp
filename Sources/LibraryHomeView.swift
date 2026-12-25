@@ -771,9 +771,12 @@ struct LibraryDetailFacts: View {
                     ForEach(fields) { field in
                         HStack(alignment: .top, spacing: 8) {
                             factLabel(field.label + ":")
-                            factValue(field.value)
+                            Self.factValue(field.value, scheme: scheme)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(Text(field.label))
+                        .accessibilityValue(Text(field.value))
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -793,9 +796,12 @@ struct LibraryDetailFacts: View {
             .foregroundStyle(LibraryV2Theme.primary(scheme).opacity(0.90)).fixedSize()
     }
 
-    private func factValue(_ text: String) -> some View {
+    static func factValue(_ text: String, scheme: ColorScheme) -> some View {
         Text(text).font(.system(size: 12)).foregroundStyle(LibraryV2Theme.secondary(scheme))
+            .lineLimit(1)
+            .truncationMode(.tail)
             .fixedSize(horizontal: false, vertical: true)
+            .help(text)
     }
 
 }

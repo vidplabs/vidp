@@ -37,10 +37,9 @@ final class LibraryV2RenderingTests: XCTestCase {
     }
 
     @MainActor
-    func testDetailFactsAlignShortColumnsWithWrappedSubtitles() throws {
+    func testDetailFactsAlignShortColumnsWithEllipsizedValues() throws {
         func field(_ text: String, color: Color) -> some View {
-            Text(text).font(.system(size: 12))
-                .fixedSize(horizontal: false, vertical: true)
+            LibraryDetailFacts.factValue(text, scheme: .dark)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(color)
         }
@@ -68,8 +67,8 @@ final class LibraryV2RenderingTests: XCTestCase {
         XCTAssertNotNil(file.first)
         XCTAssertEqual(audio.first, subtitles.first)
         XCTAssertEqual(file.first, subtitles.first)
-        XCTAssertGreaterThan(subtitles.count, audio.count, "The subtitle field really wraps to a taller natural row")
-        XCTAssertGreaterThan(subtitles.count, file.count)
+        XCTAssertEqual(subtitles.count, audio.count, "Overflowing subtitles stay exactly one line")
+        XCTAssertEqual(subtitles.count, file.count)
         XCTAssertEqual(LibraryDetailFacts.columns(windowWidth: 760).count, 1)
         XCTAssertEqual(LibraryDetailFacts.columns(windowWidth: 899).count, 1)
         XCTAssertEqual(LibraryDetailFacts.columns(windowWidth: 900).count, 3)
@@ -105,6 +104,51 @@ final class LibraryV2RenderingTests: XCTestCase {
                                  name: "unified-detail-\(name)-\(Int(windowWidth))")
             }
         }
+    }
+
+    @MainActor
+    func testUnifiedDetailFactsSingleLineAtWideAndNarrowWidths() async throws {
+        let longLanguages = Array(repeating: ["English", "Hindi", "French", "Spanish", "Japanese", "Mandarin Chinese", "Portuguese"], count: 4).flatMap { $0 }
+        let longPath = "/Volumes/QA/" + Array(repeating: "very-long-containing-folder", count: 10).joined(separator: "/")
+        let longFile = ["MKV", "2.4 GB", longPath]
+        let longTracks = LibraryTrackDetails(audio: longLanguages, subtitles: longLanguages.reversed())
+        let shortTracks = LibraryTrackDetails(audio: ["English"], subtitles: ["Hindi"])
+        let fullFields = LibraryDetailFacts.fields(fileInfo: longFile, tracks: longTracks)
+        XCTAssertEqual(fullFields.map(\.value), [longLanguages.joined(separator: ", "),
+                                                 longTracks.subtitles.joined(separator: ", "),
+                                                 longFile.joined(separator: " · ")],
+                       "Presentation never pre-truncates the full tooltip/accessibility value")
+        for windowWidth: CGFloat in [1220, 760] {
+            let width = windowWidth - 220
+            let inset = LibrarySpacing.contentInset(forWindowWidth: windowWidth)
+            let short = LibraryDetailFacts(fileInfo: ["MKV", "2.4 GB", "/QA"], tracks: shortTracks)
+                .environment(\.libraryWindowWidth, windowWidth)
+                .environment(\.libraryContentInset, inset)
+                .frame(width: width)
+            let overflowing = LibraryDetailFacts(fileInfo: longFile, tracks: longTracks)
+                .environment(\.libraryWindowWidth, windowWidth)
+                .environment(\.libraryContentInset, inset)
+                .frame(width: width)
+            let shortImage = try XCTUnwrap(ImageRenderer(content: short).cgImage)
+            let longImage = try XCTUnwrap(ImageRenderer(content: overflowing).cgImage)
+            XCTAssertEqual(longImage.height, shortImage.height, "Long values must not increase row height at \(windowWidth)pt")
+            XCTAssertEqual(longImage.width, shortImage.width)
+            for mode in [ColorScheme.dark, .light] {
+                try await render(overflowing, width: width, height: 160, mode: mode,
+                                 name: "detail-ellipsized-\(Int(windowWidth))-\(mode == .dark ? "dark" : "light")")
+            }
+        }
+
+        // Actual shared value rendering at a width where a short value fits
+        // is identical to ordinary one-line text (no unnecessary ellipsis).
+        let short = "English"
+        let value = LibraryDetailFacts.factValue(short, scheme: .dark).frame(width: 160, alignment: .leading)
+        let reference = Text(short).font(.system(size: 12))
+            .foregroundStyle(LibraryV2Theme.secondary(.dark))
+            .frame(width: 160, alignment: .leading)
+        let actual = NSBitmapImageRep(cgImage: try XCTUnwrap(ImageRenderer(content: value).cgImage))
+        let expected = NSBitmapImageRep(cgImage: try XCTUnwrap(ImageRenderer(content: reference).cgImage))
+        XCTAssertEqual(actual.representation(using: .png, properties: [:]), expected.representation(using: .png, properties: [:]))
     }
 
     @MainActor
