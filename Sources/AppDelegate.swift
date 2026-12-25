@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import AppKit
+import Combine
 import MediaPlayer
 import Sparkle
 import UniformTypeIdentifiers
@@ -28,6 +29,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var isPaused = true
     private var currentFilePath: String?
     private var positionTimer: Timer?
+    private var autoDeleteTimer: Timer?
+    private var autoDeleteCandidate: LibraryAutoDeleteCandidate?
+    private var autoDeleteWitness: LibraryAutoDeleteOpenWitness?
+    private var autoDeleteTogglePending = false
+    private var autoDeleteCandidateRefresh = UUID()
+    private var autoDeleteWorking = false
+    private var autoDeleteRuleObserver: AnyCancellable?
     private let playbackLibrary = LibraryPlaybackSession()
     private var savedQueuePositions: [String: Double] = [:]
     private var playbackLoad = UUID()
@@ -171,6 +179,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
         hudOverlay.onBack = { [weak self] in self?.closeCurrentVideo() }
         hudOverlay.onSupport = { [weak self] in self?.showSupportDialog() }
+        hudOverlay.onAutoDeleteToggle = { [weak self] in self?.toggleAutoDelete() }
+        // No background service. Due requests are considered only while this
+        // app runs, under its shared idle playback/disk mutation gate.
+        autoDeleteTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            self?.runAutoDeleteIfIdle()
+        }
+        autoDeleteRuleObserver = libraryScanner.$revision.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, let path = self.loadedQueuePath, path == self.currentFilePath else { return }
+                self.refreshAutoDeleteCandidate(path: path, load: self.playbackLoad)
+            }
+        }
         playerView.onSeekRequested = { [weak self] in
             guard let self, !self.applyingSavedSeek else { return }
             self.resumeGate.startUserSeek()
@@ -1064,6 +1084,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
         pendingPlaylistFeedback = nil
         currentFilePath = path
+        autoDeleteWitness = LibraryAutoDeleteOpenWitness.capture(path: path)
+        if let witness = autoDeleteWitness {
+            // Withdraw pending deletion immediately on opening this exact
+            // physical version, without requiring the scanner to be idle.
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do { if try await self.libraryScanner.store.autoDeletePlaybackOpened(witness) { self.libraryScanner.publishLibraryItemChange() } }
+                catch { NSLog("vidp: Auto-delete reopen bookkeeping unavailable") }
+            }
+        }
         homepageView.setPlaybackActive(true)
         if advancingPlaylist { playerView.unpause() }
         playerView.load(path: path)
@@ -1202,6 +1232,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     private func resetPlaybackLoad(startOver: Bool = false) {
         playbackLoad = UUID()
+        autoDeleteCandidateRefresh = UUID()
+        autoDeleteCandidate = nil
+        autoDeleteWitness = nil
+        hudOverlay?.autoDeleteEnabled = nil
         resumeGate = PlaybackResumeGate(startOver: startOver)
         applyingSavedSeek = false
         chosenTracks.removeAll()
@@ -1220,6 +1254,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
               position.isFinite, position >= 0 else { return }
         savedQueuePositions[path] = min(position, duration)
         playbackLibrary.savePosition(path: path, position: position, duration: duration)
+        // Use the canonical saved watched flag, not a separate playback
+        // percentage/EOF tracker. Reconcile only after the storage queue has
+        // committed this checkpoint; the store owns all eligibility checks.
+        if autoDeleteCandidate?.enabled == true {
+            playbackLibrary.flush { [weak self] in
+                Task { @MainActor in await self?.libraryScanner.refreshAutoDeleteEligibility() }
+            }
+        }
     }
 
     private func saveTrack(property: String, id: Int) {
@@ -1285,6 +1327,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
     }
 
+    // MARK: - Auto-delete after watching (explicit per-file/series opt-in)
+
+    private func refreshAutoDeleteCandidate(path: String, load: UUID) {
+        guard let witness = autoDeleteWitness else { return }
+        let refresh = UUID()
+        autoDeleteCandidateRefresh = refresh
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let candidate = try? await self.libraryScanner.store.autoDeleteCandidate(path: path)
+            guard self.autoDeleteCandidateRefresh == refresh, self.playbackLoad == load, self.loadedQueuePath == path,
+                  self.playerView.actualPlaybackPath == path else { return }
+            let verified = candidate.flatMap { $0.matches(witness) ? $0 : nil }
+            self.autoDeleteCandidate = verified
+            self.hudOverlay.autoDeleteEnabled = verified?.enabled
+        }
+    }
+
+    private func toggleAutoDelete() {
+        guard !autoDeleteTogglePending, let candidate = autoDeleteCandidate,
+              let path = loadedQueuePath, path == currentFilePath,
+              playerView.actualPlaybackPath == path else { return }
+        let load = playbackLoad
+        autoDeleteTogglePending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.autoDeleteTogglePending = false }
+            do {
+                // The same master-gated, identity-verified store is used by
+                // both playback and detail screens. No per-item modal/pause.
+                if candidate.enabled {
+                    try await self.libraryScanner.store.disableAutoDelete(candidate)
+                } else {
+                    try await self.libraryScanner.store.enableAutoDelete(candidate)
+                }
+                self.libraryScanner.publishLibraryItemChange()
+                guard self.playbackLoad == load, self.loadedQueuePath == path,
+                      self.currentFilePath == path else { return }
+                self.hudOverlay.showStateFeedback(candidate.enabled ? "Auto-delete disabled"
+                    : "Auto-delete enabled for this \(candidate.isSeries ? "series" : "movie")", symbol: "trash")
+                self.refreshAutoDeleteCandidate(path: path, load: load)
+            } catch {
+                NSLog("vidp: Auto-delete operation unavailable: %@", error.localizedDescription)
+                guard self.playbackLoad == load, self.loadedQueuePath == path else { return }
+                self.hudOverlay.showStateFeedback("Auto-delete unavailable", symbol: "exclamationmark.triangle")
+                self.refreshAutoDeleteCandidate(path: path, load: load)
+            }
+        }
+    }
+
+    private func presentAutoDeleteError(_ error: Error) {
+        NSLog("vidp: Auto-delete operation unavailable: %@", error.localizedDescription)
+        // This reports an idle scheduler's actual disk/cleanup warning, not
+        // per-item opt-in. Never interrupt an active playback session.
+        guard currentFilePath == nil, let window, window.isVisible, window.attachedSheet == nil else { return }
+        NSAlert(error: error).beginSheetModal(for: window)
+    }
+
+    private func runAutoDeleteIfIdle() {
+        guard !autoDeleteWorking, !waitingForPlaybackFlush, currentFilePath == nil, !libraryScanner.isScanning else { return }
+        autoDeleteWorking = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.autoDeleteWorking = false }
+            // Also reconcile persisted watched changes after next launch,
+            // including changes made while playback was not in the HUD.
+            await self.libraryScanner.refreshAutoDeleteEligibility()
+            // Default-off or no due work must never gate ordinary playback.
+            guard (try? await self.libraryScanner.store.hasDueAutoDelete(reconcile: false)) == true,
+                  self.currentFilePath == nil, !self.libraryScanner.isScanning,
+                  !self.waitingForPlaybackFlush, self.homepageView.beginAutomaticDiskAction() else { return }
+            self.libraryScanner.setAutoDeleteExecuting(true)
+            defer { self.libraryScanner.setAutoDeleteExecuting(false); self.homepageView.endAutomaticDiskAction() }
+            await withCheckedContinuation { continuation in self.playbackLibrary.flush { continuation.resume() } }
+            guard self.currentFilePath == nil, !self.libraryScanner.isScanning, !self.waitingForPlaybackFlush else { return }
+            do {
+                let result = try await self.libraryScanner.store.processAutoDeleteDue()
+                if result.changed {
+                    self.queueProgress.removePermanentlyDeleted(paths: result.deletedPaths)
+                    self.libraryScanner.setAutoDeleteExecuting(false)
+                    self.libraryScanner.publishLibraryItemChange()
+                }
+                if !result.warnings.isEmpty {
+                    self.presentAutoDeleteError(NSError(domain: "Vidp.AutoDelete", code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: result.warnings.joined(separator: "\n")]))
+                }
+            } catch { NSLog("vidp: Auto-delete scheduler deferred (\(type(of: error)))") }
+        }
+    }
+
     private func saveVolume() {
         guard let playerView else { return }
         if let vol = playerView.doubleProperty("volume") {
@@ -1307,6 +1438,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         if waitingForPlaybackFlush { return .terminateLater }
         savePosition()
         positionTimer?.invalidate()
+        autoDeleteTimer?.invalidate()
         waitingForPlaybackFlush = true
         let finish: () -> Void = { [weak self, weak sender] in
             guard let self, self.waitingForPlaybackFlush else { return }
@@ -1327,6 +1459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     func applicationWillTerminate(_ notification: Notification) {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         spaceChangeTimer?.invalidate()
+        autoDeleteTimer?.invalidate()
         if let playbackShortcutMonitor {
             NSEvent.removeMonitor(playbackShortcutMonitor)
             self.playbackShortcutMonitor = nil
@@ -1498,6 +1631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         lastPlaybackDuration = playerView.doubleProperty("duration")
         restorePlayback(for: path)
         hudOverlay.setFileLoaded(true)
+        refreshAutoDeleteCandidate(path: path, load: playbackLoad)
         hudOverlay.refreshTrackButtons()
         if reopenQueueAfterLoad {
             reopenQueueAfterLoad = false

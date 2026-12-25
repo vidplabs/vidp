@@ -240,10 +240,25 @@ final class LibraryV2SettingsTests: XCTestCase {
             XCTAssertEqual(view.bounds.width, min(LibrarySettingsLayout.width, available.width), accuracy: 1)
             XCTAssertGreaterThanOrEqual(height, min(LibrarySettingsLayout.minimumHeight, cap) - 1)
             XCTAssertLessThanOrEqual(height, cap + 1)
-            if count == 16 {
+            // The master Auto-delete row adds real content. A short folder
+            // list plus suggested places may now genuinely reach the screen
+            // cap; verify the native document still fits or scrolls based on
+            // its measured geometry, rather than assuming a folder count.
+            func scrollView(in view: NSView) -> NSScrollView? {
+                if let native = view as? NSScrollView { return native }
+                return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+            }
+            let scroll = try XCTUnwrap(scrollView(in: view))
+            let document = try XCTUnwrap(scroll.documentView)
+            XCTAssertEqual(document.bounds.height, max(measured, scroll.contentView.bounds.height), accuracy: 1)
+            if count == 16 { XCTAssertGreaterThan(measured, cap) }
+            if measured > cap + 1 {
                 XCTAssertEqual(height, cap, accuracy: 1)
-            } else if cap > 590 {
-                XCTAssertLessThan(height, cap)
+                XCTAssertGreaterThan(document.bounds.height, scroll.contentView.bounds.height,
+                                     "Every real row must remain reachable when the panel is capped")
+            } else {
+                XCTAssertLessThanOrEqual(document.bounds.height, scroll.contentView.bounds.height + 1,
+                                         "Uncapped content should not introduce a needless scroll region")
             }
 
             if count == 1 { inspectNativeFolderActions(in: view, window: window) }

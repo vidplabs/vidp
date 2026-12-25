@@ -99,7 +99,14 @@ final class LibrarySettingsWindow: NSWindowController, NSWindowDelegate {
         let measurement = NSHostingController(rootView: LibrarySettingsView(
             scanner: scanner, data: data, edits: edits, measurementOnly: true))
         measurement.view.appearance = window.effectiveAppearance
-        let size = measurement.sizeThatFits(in: CGSize(width: width, height: 10_000))
+        let proposal = CGSize(width: width, height: 10_000)
+        let initial = measurement.sizeThatFits(in: proposal)
+        // Materialize native controls before preflight fitting: SwiftUI's
+        // first proposal may still use their regular intrinsic size, prior
+        // to applying the requested controlSize environment.
+        measurement.view.frame = CGRect(origin: .zero, size: CGSize(width: width, height: initial.height))
+        measurement.view.layoutSubtreeIfNeeded()
+        let size = measurement.sizeThatFits(in: proposal)
         fitContent(height: size.height, animate: false)
         window.contentView?.layoutSubtreeIfNeeded()
     }
@@ -187,6 +194,8 @@ final class LibraryScanActions: ObservableObject {
     init(store: LibraryFolderStore = LibraryFolderStore()) {
         self.store = store
     }
+    @Published private(set) var isAutoDeleteExecuting = false
+    func setAutoDeleteExecuting(_ executing: Bool) { isAutoDeleteExecuting = executing }
     @Published private(set) var isScanning = false
     /// nil denotes a complete Library scan while isScanning is true.
     @Published private(set) var scanningFolderID: Int64?
@@ -262,6 +271,28 @@ final class LibraryScanActions: ObservableObject {
         return changed
     }
 
+    /// The caller must obtain explicit consent before enabling. Disabling
+    /// cancels every stored rule/pending action inside the same store write.
+    func setAutoDeleteMasterEnabled(_ enabled: Bool) async throws {
+        try await store.setAutoDeleteMasterEnabled(enabled)
+        publishLibraryItemChange()
+    }
+
+    /// Update both defaults atomically; the store preserves eligible
+    /// existing deadlines and re-evaluates watched eligibility.
+    func setAutoDeleteDefaults(delayHours: Int, retainedEpisodes: Int) async throws {
+        try await store.setAutoDeleteDefaults(delayHours: delayHours, retainedEpisodes: retainedEpisodes)
+        publishLibraryItemChange()
+    }
+
+    /// Cancel a movie's rule and pending deletion together, cancel one
+    /// series episode, or disable the whole selected rule. The store owns
+    /// scope/identity validation; this action never moves or deletes files.
+    func cancelAutoDelete(_ id: String) async throws {
+        try await store.cancelAutoDelete(id)
+        publishLibraryItemChange()
+    }
+
     /// Re-read folder availability immediately; a full scan may be queued or
     /// take time to settle the indexed media state on a disconnected volume.
     func volumeChanged() {
@@ -269,10 +300,20 @@ final class LibraryScanActions: ObservableObject {
         scan()
     }
 
+    func refreshAutoDeleteEligibility() async {
+        do {
+            if try await store.recomputeAutoDelete() { publishLibraryItemChange() }
+        } catch { NSLog("vidp: Auto-delete watched reconciliation deferred (\(type(of: error)))") }
+    }
+
     /// Refresh shelves after the final checkpoint, without rescanning any folders.
     func reloadAfterPlayback(using session: LibraryPlaybackSession) {
         session.flush { [weak self] in
-            DispatchQueue.main.async { self?.playbackRevision += 1 }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.playbackRevision += 1
+                Task { @MainActor in await self.refreshAutoDeleteEligibility() }
+            }
         }
     }
 
@@ -292,6 +333,9 @@ private final class LibrarySettingsData: ObservableObject {
     @Published private(set) var folders: [LibraryFolderStore.Folder] = []
     @Published private(set) var visibilityEntries: [LibraryFolderStore.VisibilityEntry] = []
     @Published private(set) var classificationOverrides: [LibraryFolderStore.ClassificationOverride] = []
+    @Published private(set) var autoDeleteConfiguration: LibraryAutoDeleteConfiguration?
+    @Published private(set) var autoDeleteEntries: [LibraryAutoDeleteEntry] = []
+    @Published private(set) var autoDeleteLoadFailed = false
     @Published private(set) var visibilityLoaded = false
     @Published private(set) var visibilityLoadFailed = false
     @Published private(set) var suggestions: [URL] = []
@@ -355,6 +399,19 @@ private final class LibrarySettingsData: ObservableObject {
             visibilityLoadFailed = true
             errorMessage = error.localizedDescription
         }
+        do {
+            let configuration = try await store.autoDeleteConfiguration()
+            let latestAutoDelete = try await store.autoDeleteEntries()
+            guard generation == token else { return false }
+            autoDeleteConfiguration = configuration
+            autoDeleteEntries = latestAutoDelete
+            autoDeleteLoadFailed = false
+        } catch {
+            guard generation == token else { return false }
+            autoDeleteLoadFailed = true
+            errorMessage = error.localizedDescription
+        }
+
         initialLoaded = true
         isRefreshing = false
         return true
@@ -389,7 +446,7 @@ private struct LibrarySettingsView: View {
     @State private var pendingRemoval: LibraryFolderStore.Folder?
     @State private var dropTarget = false
     @AppStorage(LibraryStartLocation.defaultsKey) private var startLocation = LibraryStartLocation.library
-    private var busy: Bool { edits.isBusy }
+    private var busy: Bool { edits.isBusy || scanner.isAutoDeleteExecuting }
 
     private struct FitRequest: Equatable {
         let generation: UUID
@@ -559,6 +616,29 @@ private struct LibrarySettingsView: View {
 
             hiddenAndIgnoredSection
 
+            GroupBox("Auto-delete after watching") {
+                VStack(alignment: .leading, spacing: LibrarySettingsLayout.folderRowGap) {
+                    LibraryAutoDeleteMasterControls(configuration: data.autoDeleteConfiguration,
+                                                    isBusy: busy || data.isRefreshing,
+                                                    loadFailed: data.autoDeleteLoadFailed,
+                                                    requestMasterChange: requestAutoDeleteMasterChange,
+                                                    saveDefaults: { delay, gap in
+                        update { try await scanner.setAutoDeleteDefaults(delayHours: delay, retainedEpisodes: gap) }
+                    })
+
+                    if !data.autoDeleteEntries.isEmpty {
+                        Divider()
+                        LibraryAutoDeleteSettingsSection(entries: data.autoDeleteEntries,
+                                                         isBusy: busy,
+                                                         loadFailed: data.autoDeleteLoadFailed) { id in
+                            update { try await scanner.cancelAutoDelete(id) }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 4)
+
             let paths = Set(folders.filter(\.isAvailable).map(\.path))
             let remaining = suggestions.filter { !paths.contains($0.path) }
             if !remaining.isEmpty {
@@ -716,6 +796,28 @@ private struct LibrarySettingsView: View {
         return nil
     }
 
+    @MainActor private func requestAutoDeleteMasterChange(_ enabled: Bool) {
+        guard !busy, !data.isRefreshing, !data.autoDeleteLoadFailed,
+              let current = data.autoDeleteConfiguration, current.enabled != enabled else { return }
+
+        // OFF is the protective stop: do not delay cancellation by asking for
+        // another destructive-action confirmation. The inline Settings copy
+        // explicitly explains the cancellation of all rules and pending work.
+        if !enabled {
+            update { try await scanner.setAutoDeleteMasterEnabled(false) }
+            return
+        }
+
+        guard let window = NSApp.keyWindow,
+              window.contentViewController is NSHostingController<LibrarySettingsView>,
+              window.attachedSheet == nil else { return }
+        let alert = LibraryAutoDeleteMasterConsent.enableAlert()
+        alert.beginSheetModal(for: window) { response in
+            guard LibraryAutoDeleteMasterConsent.isExplicitEnable(response) else { return }
+            update { try await scanner.setAutoDeleteMasterEnabled(true) }
+        }
+    }
+
     @MainActor private func chooseFolders() {
         guard !busy, let window = NSApp.keyWindow else { return }
         let panel = NSOpenPanel()
@@ -750,4 +852,254 @@ private struct LibrarySettingsView: View {
         }
     }
 
+}
+
+
+/// Native consent for the single master OFF -> ON transition. A Cancel,
+/// Escape/close, or default Return is never accepted as authorization.
+@MainActor
+enum LibraryAutoDeleteMasterConsent {
+    static func enableAlert() -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Enable automatic permanent deletion?"
+        alert.informativeText = "This allows you to opt in to auto-delete for individual movies or TV shows. Opted-in files qualify when marked watched, automatically or manually, subject to the configured delay and series buffer. Vidp permanently deletes the file and its watch history. Files are not moved to Trash and there is no Undo. Enabling this setting alone does not create any deletion rules."
+        let cancel = alert.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\r"
+        let enable = alert.addButton(withTitle: "Enable")
+        enable.keyEquivalent = ""
+        enable.hasDestructiveAction = true
+        return alert
+    }
+
+    static func isExplicitEnable(_ response: NSApplication.ModalResponse) -> Bool {
+        response == .alertSecondButtonReturn
+    }
+}
+
+struct LibraryAutoDeleteMasterControls: View {
+    let configuration: LibraryAutoDeleteConfiguration?
+    let isBusy: Bool
+    let loadFailed: Bool
+    let requestMasterChange: (Bool) -> Void
+    let saveDefaults: (Int, Int) -> Void
+
+    static let delayChoices = [1, 6, 12, 24, 48, 72, 168]
+    static let retainedChoices = Array(1...5)
+
+    @State private var delayHours = 24
+    @State private var retainedEpisodes = 1
+
+    private var enabled: Bool { configuration?.enabled == true }
+    private var controlsDisabled: Bool { isBusy || loadFailed || configuration == nil }
+    private var defaultsDisabled: Bool { controlsDisabled || !enabled }
+    private var changedDefaults: Bool {
+        guard let configuration else { return false }
+        return configuration.delayHours != delayHours || configuration.retainedEpisodes != retainedEpisodes
+    }
+
+    static func canApplyDefaults(delayHours: Int, retainedEpisodes: Int) -> Bool {
+        delayChoices.contains(delayHours) && retainedChoices.contains(retainedEpisodes)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: LibrarySettingsLayout.folderRowGap) {
+            Toggle("Enable Auto-delete after watching", isOn: Binding(
+                get: { enabled },
+                set: { value in
+                    guard !controlsDisabled, enabled != value else { return }
+                    requestMasterChange(value)
+                }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(controlsDisabled)
+            .accessibilityLabel("Enable Auto-delete after watching")
+
+            Text("Permanently deletes opted-in watched files. No Trash or Undo. Turning off cancels all rules and pending deletions.")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if loadFailed {
+                Text("Could not refresh auto-delete settings.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+
+            // The default-off state stays compact. Timing controls become
+            // relevant only after the explicit master consent; no disabled
+            // configuration rows inflate the ordinary Library Settings panel.
+            if enabled {
+                Picker("Deletion delay", selection: $delayHours) {
+                    if !Self.delayChoices.contains(delayHours) {
+                        Text("\(delayHours) hours (current)").tag(delayHours).disabled(true)
+                    }
+                    ForEach(Self.delayChoices, id: \.self) { hours in
+                        Text("\(hours) \(hours == 1 ? "hour" : "hours")").tag(hours)
+                    }
+                }
+                .pickerStyle(.menu)
+                .disabled(defaultsDisabled)
+
+                Picker("Retain completed episodes", selection: $retainedEpisodes) {
+                    if !Self.retainedChoices.contains(retainedEpisodes) {
+                        Text("\(retainedEpisodes) (current)").tag(retainedEpisodes).disabled(true)
+                    }
+                    ForEach(Self.retainedChoices, id: \.self) { episodes in
+                        Text("\(episodes)").tag(episodes)
+                    }
+                }
+                .pickerStyle(.menu)
+                .disabled(defaultsDisabled)
+
+                Text("Defaults apply to future eligibility. Existing eligible pending due dates do not move earlier.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack {
+                    Spacer(minLength: 0)
+                    Button("Apply defaults") {
+                        guard !defaultsDisabled, changedDefaults,
+                              Self.canApplyDefaults(delayHours: delayHours, retainedEpisodes: retainedEpisodes) else { return }
+                        saveDefaults(delayHours, retainedEpisodes)
+                    }
+                    .disabled(defaultsDisabled || !changedDefaults
+                              || !Self.canApplyDefaults(delayHours: delayHours, retainedEpisodes: retainedEpisodes))
+                }
+            }
+        }
+        .onAppear(perform: syncDrafts)
+        .onChange(of: configuration?.delayHours) { _, _ in syncDrafts() }
+        .onChange(of: configuration?.retainedEpisodes) { _, _ in syncDrafts() }
+        .onChange(of: configuration?.enabled) { _, _ in syncDrafts() }
+    }
+
+    private func syncDrafts() {
+        guard let configuration else { return }
+        delayHours = configuration.delayHours
+        retainedEpisodes = configuration.retainedEpisodes
+    }
+}
+
+/// Management only: the user can disable a rule or cancel one pending deletion.
+/// Rows are real persisted entries, and due/held reasons come from the store.
+struct LibraryAutoDeleteSettingsSection: View {
+    let entries: [LibraryAutoDeleteEntry]
+    let isBusy: Bool
+    let loadFailed: Bool
+    let cancel: (String) -> Void
+
+    struct RuleGroup: Identifiable {
+        let id: String
+        let rule: LibraryAutoDeleteEntry?
+        let pending: [LibraryAutoDeleteEntry]
+
+        var showsRuleAction: Bool {
+            guard let rule else { return false }
+            return rule.isSeries || pending.isEmpty
+        }
+
+        var actionEntries: [LibraryAutoDeleteEntry] {
+            (showsRuleAction ? rule.map { [$0] } ?? [] : []) + pending
+        }
+
+        func pendingTitle(for entry: LibraryAutoDeleteEntry) -> String? {
+            // A movie title appears once, on its rule. A series shows the
+            // actual episode number under its rule; orphaned entries retain
+            // their full title so they can still be individually canceled.
+            rule == nil ? entry.title : entry.episodeLabel
+        }
+    }
+
+    static func groupedEntries(_ entries: [LibraryAutoDeleteEntry]) -> [RuleGroup] {
+        let byRule = Dictionary(grouping: entries, by: \.ruleID)
+        var seen = Set<String>()
+        return entries.compactMap { entry in
+            guard seen.insert(entry.ruleID).inserted, let members = byRule[entry.ruleID] else { return nil }
+            return RuleGroup(id: entry.ruleID, rule: members.first(where: \.isRule),
+                             pending: members.filter { !$0.isRule })
+        }
+    }
+
+    static func actionTitle(for entry: LibraryAutoDeleteEntry) -> String {
+        entry.isRule ? "Disable rule" : "Cancel pending"
+    }
+
+    static func actionAccessibilityLabel(for entry: LibraryAutoDeleteEntry) -> String {
+        if !entry.isRule && !entry.isSeries {
+            return "Cancel pending and disable auto-delete for \(entry.title)"
+        }
+        return "\(actionTitle(for: entry)) for \(entry.title)"
+    }
+
+    @MainActor
+    func cancelEntry(_ entry: LibraryAutoDeleteEntry) {
+        guard !isBusy, !loadFailed, Self.groupedEntries(entries).flatMap(\.actionEntries).contains(where: { $0.id == entry.id }) else { return }
+        cancel(entry.id)
+    }
+
+    var body: some View {
+        if !entries.isEmpty {
+            VStack(alignment: .leading, spacing: LibrarySettingsLayout.folderRowGap) {
+                Text("Rules and pending deletions")
+                    .font(.system(size: 13, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text("Pending deletions show their due time or hold status. Canceling a movie also disables its rule. Canceling an individual episode leaves the series rule enabled; Disable rule cancels all its pending episodes.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if loadFailed {
+                    Text("Could not refresh auto-delete entries.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+
+                ForEach(Self.groupedEntries(entries)) { group in
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let rule = group.rule {
+                            entryRow(rule, title: rule.title, showAction: group.showsRuleAction)
+                        }
+                        ForEach(group.pending) { pending in
+                            entryRow(pending, title: group.pendingTitle(for: pending))
+                                .padding(.leading, group.rule != nil && pending.episodeLabel != nil ? 12 : 0)
+                        }
+                    }
+                    .padding(.horizontal, LibrarySettingsLayout.folderRowHorizontalInset)
+                    .padding(.vertical, LibrarySettingsLayout.folderRowVerticalInset)
+                    .frame(minHeight: LibrarySettingsLayout.folderRowMinimumHeight)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func entryRow(_ entry: LibraryAutoDeleteEntry, title: String?, showAction: Bool = true) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                if let title {
+                    Text(title)
+                        .font(.system(size: entry.isRule ? 13 : 12, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(entry.title)
+                }
+                if !entry.detail.isEmpty {
+                    Text(entry.detail)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(entry.detail)
+                }
+            }
+            Spacer(minLength: 8)
+            if showAction {
+                Button(Self.actionTitle(for: entry)) { cancelEntry(entry) }
+                    .disabled(isBusy || loadFailed)
+                    .accessibilityLabel(Self.actionAccessibilityLabel(for: entry))
+            }
+        }
+    }
 }

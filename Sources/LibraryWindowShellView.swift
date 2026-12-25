@@ -63,6 +63,13 @@ final class LibraryWindowShellView: NSView {
     private let homeRequest: LibraryHomeNavigationRequest
     private let diskActionGate = LibraryDiskActionGate()
     var isDiskActionActive: Bool { diskActionGate.isActive }
+    /// Share the exact manual-removal gate with the idle auto-delete worker.
+    func beginAutomaticDiskAction() -> Bool {
+        guard !isPlaybackActive, !diskActionGate.isActive else { return false }
+        diskActionGate.isActive = true
+        return true
+    }
+    func endAutomaticDiskAction() { diskActionGate.isActive = false }
     private let openFiles: ([String]) -> Void
     private let openFromBeginning: (String) -> Void
     private var showingIdlePlayer: Bool
@@ -368,7 +375,7 @@ private struct LibraryShellContent: View {
         .environment(\.libraryItemActionRouting, LibraryItemActionRouting(context: actionContext, perform: performItemAction, focus: { selection, focused in
             if focused { focusedItem = selection }
             else if focusedItem == selection { focusedItem = nil }
-        }))
+        }, detailAutoDeleteCandidate: detailAutoDeleteCandidate, toggleDetailAutoDelete: toggleDetailAutoDelete))
         .background(LibraryItemShortcut { key in
             switch key {
             case "i":
@@ -998,6 +1005,48 @@ private struct LibraryShellContent: View {
                                  diskActionsEnabled: !diskActionInFlight && !scanner.isScanning && diskMutationAllowed(), canPlay: canPlay)
     }
 
+    /// Scope is proven by the currently displayed detail hero; card, Home,
+    /// and keyboard contexts never acquire an auto-delete action.
+    private func detailAutoDeleteVideo(_ selection: LibraryItemSelection) -> LibraryFolderStore.IndexedVideo? {
+        guard case .video(let id, nil) = selection,
+              let video = detailVideos.first(where: { $0.id == id }), canPlay(video), !scanner.isScanning else { return nil }
+        switch navigation.detail {
+        case .video(let mediaID) where mediaID == id && video.kind == "movie": return video
+        case .series(let showID) where video.showID == showID && video.kind == "episode":
+            let episodes = LibraryPosterEntry.episodes(detailVideos, showID: showID)
+            return LibrarySeriesPage.featuredEpisode(in: episodes, canPlay: canPlay)?.id == id ? video : nil
+        default: return nil
+        }
+    }
+
+    private func detailAutoDeleteCandidate(_ selection: LibraryItemSelection) async -> LibraryAutoDeleteCandidate? {
+        guard let video = detailAutoDeleteVideo(selection), let folder = folders.first(where: { $0.id == video.folderID && $0.isAvailable }) else { return nil }
+        do {
+            let candidate = try await scanner.store.autoDeleteCandidate(for: video, folderPath: folder.path)
+            guard detailAutoDeleteVideo(selection)?.fileFingerprint == video.fileFingerprint else { return nil }
+            return candidate
+        } catch { return nil }
+    }
+
+    private func toggleDetailAutoDelete(_ selection: LibraryItemSelection, _ candidate: LibraryAutoDeleteCandidate) {
+        guard let window = NSApp.keyWindow, window.attachedSheet == nil else { return }
+        edits.enqueue {
+            do {
+                guard let current = await detailAutoDeleteCandidate(selection), current == candidate,
+                      NSApp.keyWindow === window, window.attachedSheet == nil else { throw LibraryDiskActionError.changed }
+                if candidate.enabled {
+                    try await scanner.store.disableAutoDelete(candidate)
+                } else {
+                    try await scanner.store.enableAutoDelete(candidate)
+                }
+                scanner.publishLibraryItemChange()
+                await refresh()
+                showItemToast(candidate.enabled ? "Auto-delete disabled"
+                    : "Auto-delete enabled for this \(candidate.isSeries ? "series" : "movie")")
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
     private var keyboardSelection: LibraryItemSelection? {
         if let focusedItem, actionContext(focusedItem) != nil { return focusedItem }
         switch navigation.detail {
@@ -1097,6 +1146,9 @@ private struct LibraryShellContent: View {
             }
         case .moveToTrash, .deletePermanently:
             beginDiskRemoval(context, action: action == .moveToTrash ? .trash : .permanent)
+        case .autoDelete:
+            // Detail hero uses the captured, physically verified candidate.
+            return
         }
     }
 
@@ -1364,6 +1416,7 @@ private struct LibraryShellContent: View {
         edits.enqueue {
             do {
                 try await scanner.store.updateContinueWatching(video.id, action: action)
+                if action == .markWatched { scanner.publishLibraryItemChange() }
                 await refresh()
             } catch { errorMessage = error.localizedDescription }
         }
@@ -1373,6 +1426,7 @@ private struct LibraryShellContent: View {
         edits.enqueue {
             do {
                 try await scanner.store.setWatched(ids, watched: watched)
+                scanner.publishLibraryItemChange()
                 await refresh()
             } catch { errorMessage = error.localizedDescription }
         }

@@ -15,10 +15,28 @@ final class HUDSettingsPopover: NSView {
     static let speeds = [0.5, 1.0, 1.25, 1.5, 2.0]
 
     private let autoPiPSwitch = HUDPointingSwitch()
+    private let autoDeleteSwitch = HUDPointingSwitch()
+    private let autoDeleteRow = NSStackView()
+    private let stack = NSStackView()
+    private var autoDeleteRowWidth: NSLayoutConstraint?
+    private let scroll = NSScrollView()
+    private var documentHeight: NSLayoutConstraint!
+    private var autoDeleteEnabled: Bool?
+    private var autoDeleteRowHeight: CGFloat = 0
+    private var baseContentHeight: CGFloat = HUDSettingsPopover.height
+    private var resetScrollOnLayout = true
+    private var lastViewportSize: NSSize = .zero
+    private final class FlippedDocument: NSView {
+        override var isFlipped: Bool { true }
+    }
+    var fittedHeight: CGFloat {
+        baseContentHeight + (autoDeleteEnabled == nil ? 0 : autoDeleteRowHeight + Self.spacing)
+    }
     private let speedControl = HUDPointingSegments(frame: .zero)
     private let subtitleSettings = HUDSubtitleSettingsView()
     private let surface: NSView
     var onAutoPiPChange: ((Bool) -> Void)?
+    var onAutoDeleteToggle: (() -> Void)?
     var onSpeedChange: ((Double) -> Void)?
     override var acceptsFirstResponder: Bool { true }
 
@@ -72,6 +90,24 @@ final class HUDSettingsPopover: NSView {
         pipRow.alignment = .centerY
         pipRow.spacing = Self.spacing
 
+        autoDeleteSwitch.controlSize = .small
+        autoDeleteSwitch.target = self
+        autoDeleteSwitch.action = #selector(autoDeleteChanged)
+        autoDeleteSwitch.setAccessibilityLabel("Auto-delete after watching")
+        autoDeleteSwitch.setAccessibilityHelp("Applies to the current Library movie or entire series using the global Library Settings preferences.")
+        autoDeleteSwitch.setContentHuggingPriority(.required, for: .horizontal)
+        let deleteLabel = NSTextField(labelWithString: "Auto-delete after watching")
+        deleteLabel.setAccessibilityHidden(true)
+        // Measure comparable native controls once, independent of the
+        // stack's current frame (its fittingSize changes after layout).
+        autoDeleteRowHeight = ceil(max(deleteLabel.intrinsicContentSize.height,
+                                      autoDeleteSwitch.intrinsicContentSize.height))
+        autoDeleteRow.addArrangedSubview(deleteLabel)
+        autoDeleteRow.addArrangedSubview(NSView())
+        autoDeleteRow.addArrangedSubview(autoDeleteSwitch)
+        autoDeleteRow.alignment = .centerY
+        autoDeleteRow.spacing = Self.spacing
+
         let speedLabels = ["0.5x", "1x", "1.25x", "1.5x", "2x"]
         speedControl.segmentCount = speedLabels.count
         speedControl.trackingMode = .selectOne
@@ -85,38 +121,118 @@ final class HUDSettingsPopover: NSView {
         speedControl.setAccessibilityLabel("Playback speed")
         let speedLabel = NSTextField(labelWithString: "Playback speed")
         speedLabel.setAccessibilityHidden(true)
-        let stack = NSStackView(views: [pipRow, speedLabel, speedControl, subtitleSettings])
+        let pipHeight = max(pipLabel.intrinsicContentSize.height, autoPiPSwitch.intrinsicContentSize.height)
+        baseContentHeight = max(Self.height, ceil(2 * Self.padding + 3 * Self.spacing + pipHeight
+            + speedLabel.intrinsicContentSize.height + speedControl.intrinsicContentSize.height
+            + HUDSubtitleSettingsView.visibleHeight - Self.spacing))
+        [pipRow, speedLabel, speedControl, subtitleSettings].forEach { stack.addArrangedSubview($0) }
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = Self.spacing
         stack.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(stack)
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(scroll)
+        let document = FlippedDocument()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = document
+        document.addSubview(stack)
+        documentHeight = document.heightAnchor.constraint(equalToConstant: fittedHeight)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: Self.padding),
-            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: Self.padding),
-            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -Self.padding),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -Self.padding),
+            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: content.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            documentHeight,
+            stack.topAnchor.constraint(equalTo: document.topAnchor, constant: Self.padding),
+            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: Self.padding),
+            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -Self.padding),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: document.bottomAnchor, constant: -Self.padding),
             pipRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             speedControl.widthAnchor.constraint(equalTo: stack.widthAnchor),
             subtitleSettings.widthAnchor.constraint(equalTo: stack.widthAnchor),
             subtitleSettings.heightAnchor.constraint(equalToConstant: HUDSubtitleSettingsView.visibleHeight - Self.spacing),
         ])
+        updateAutoDelete(nil)
+    }
+
+    private func updateKeyboardOrder() {
         nextKeyView = autoPiPSwitch
-        autoPiPSwitch.nextKeyView = speedControl
-        let controls = [autoPiPSwitch, speedControl, subtitleSettings.resetButton] as [NSView] + subtitleSettings.keyboardControls
+        var controls = [autoPiPSwitch] as [NSView]
+        if autoDeleteEnabled != nil { controls.append(autoDeleteSwitch) }
+        controls += [speedControl, subtitleSettings.resetButton] + subtitleSettings.keyboardControls
         for (control, next) in zip(controls, controls.dropFirst() + [autoPiPSwitch]) {
             control.nextKeyView = next
         }
     }
 
+    override func layout() {
+        super.layout()
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let needsScroll = fittedHeight > bounds.height + 0.5
+        if scroll.hasVerticalScroller != needsScroll {
+            scroll.hasVerticalScroller = needsScroll
+            resetScrollOnLayout = true
+        }
+        scroll.layoutSubtreeIfNeeded()
+        let viewportSize = scroll.contentView.bounds.size
+        if lastViewportSize != viewportSize {
+            lastViewportSize = viewportSize
+            resetScrollOnLayout = true
+        }
+        // AppKit can preserve the previous bottom edge when an initially
+        // zero-height clip is resized or the document gains/removes a row.
+        // A newly shown or resized panel always starts at its actual top.
+        if resetScrollOnLayout || !needsScroll {
+            scroll.contentView.scroll(to: .zero)
+            scroll.reflectScrolledClipView(scroll.contentView)
+            resetScrollOnLayout = false
+        }
+    }
+
+    func updateAutoDelete(_ enabled: Bool?) {
+        if (autoDeleteEnabled == nil) != (enabled == nil) { resetScrollOnLayout = true }
+        autoDeleteEnabled = enabled
+        if enabled != nil, autoDeleteRow.superview == nil {
+            stack.insertArrangedSubview(autoDeleteRow, at: 1)
+            autoDeleteRowWidth = autoDeleteRow.widthAnchor.constraint(equalTo: stack.widthAnchor)
+            autoDeleteRowWidth?.isActive = true
+        } else if enabled == nil, autoDeleteRow.superview != nil {
+            // Do not keep a hidden arranged subview with a required width.
+            // AppKit can retain its stack geometry and compress other rows.
+            autoDeleteRowWidth?.isActive = false
+            autoDeleteRowWidth = nil
+            stack.removeArrangedSubview(autoDeleteRow)
+            autoDeleteRow.removeFromSuperview()
+        }
+        autoDeleteSwitch.state = enabled == true ? .on : .off
+        autoDeleteSwitch.isEnabled = enabled != nil
+        autoDeleteSwitch.setAccessibilityHidden(enabled == nil)
+        documentHeight.constant = fittedHeight
+        updateKeyboardOrder()
+        needsLayout = true
+    }
+
+    @objc private func autoDeleteChanged() {
+        guard let enabled = autoDeleteEnabled else { return }
+        // The persisted state, not a speculative switch click, is authoritative.
+        autoDeleteSwitch.state = enabled ? .on : .off
+        onAutoDeleteToggle?()
+    }
+
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    static func frame(above anchor: NSRect, in bounds: NSRect) -> NSRect {
+    static func frame(above anchor: NSRect, in bounds: NSRect, contentHeight: CGFloat = height) -> NSRect {
         let panelWidth = min(width, max(0, bounds.width - 2 * HUDMetrics.smallGap))
         let x = max(bounds.minX + HUDMetrics.smallGap,
                     min(anchor.maxX - panelWidth, bounds.maxX - HUDMetrics.smallGap - panelWidth))
-        return NSRect(x: x, y: anchor.maxY + gap, width: panelWidth, height: height)
+        let y = anchor.maxY + gap
+        return NSRect(x: x, y: y, width: panelWidth, height: min(contentHeight, max(0, bounds.maxY - HUDMetrics.smallGap - y)))
     }
 
     func updateAutoPiP(_ enabled: Bool) {
