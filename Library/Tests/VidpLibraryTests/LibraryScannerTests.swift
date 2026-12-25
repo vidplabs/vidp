@@ -222,6 +222,59 @@ final class LibraryScannerTests: XCTestCase {
         }
     }
 
+    func testCaptureTimestampUpgradeReclassifiesUnchangedFileAndPreservesHistory() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        let capture = "Screen Recording 2024-04-30 at 9.12.34 PM.mov"
+        let lockedCapture = "Screen Recording 2024-04-30 at 10.12.34 PM.mov"
+        let episode = "Screen Recording S01E01.mkv"
+        let dated = "Example Broadcast.2024.04.30.mkv"
+        let expected = [capture: "other", lockedCapture: "other", episode: "episode", dated: "episode", "Example Film (2024).mov": "movie"]
+        for (index, path) in expected.keys.sorted().enumerated() {
+            try video(folder.appendingPathComponent(path), size: 1_100_000 + UInt64(index))
+        }
+        _ = try await store.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let identifiers = try await pool.write { db -> (Int64, Int64) in
+            let rows = try Row.fetchAll(db, sql: "SELECT m.rel_path, i.kind FROM media_file m JOIN item i ON i.id = m.item_id")
+            XCTAssertEqual(Dictionary(uniqueKeysWithValues: rows.map { ($0["rel_path"] as String, $0["kind"] as String) }), expected)
+            let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT id, item_id, local_grouping_context FROM media_file WHERE rel_path = ?", arguments: [capture]))
+            let id: Int64 = row["id"]
+            let item: Int64 = row["item_id"]
+            let context: String = row["local_grouping_context"]
+            XCTAssertTrue(context.hasPrefix("4"))
+            // Reproduce the previous parser's persisted episode inference.
+            try db.execute(sql: "INSERT INTO show (title, local_group_key) VALUES ('Old capture show', 'old-capture')")
+            let obsoleteShow = db.lastInsertedRowID
+            try db.execute(sql: "UPDATE item SET kind = 'episode', show_id = ?, release_date = '2024-04-30', match_state = 'unmatched' WHERE id = ?", arguments: [obsoleteShow, item])
+            try db.execute(sql: "UPDATE media_file SET local_grouping_context = ? WHERE id = ?", arguments: ["3" + context.dropFirst(), id])
+            try db.execute(sql: "INSERT INTO playback_state (media_file_id, position, updated_at) VALUES (?, 42, 0)", arguments: [id])
+            try db.execute(sql: "UPDATE item SET title = 'Manual capture choice', locked = 1, match_state = 'manual' WHERE id = (SELECT item_id FROM media_file WHERE rel_path = ?)", arguments: [lockedCapture])
+            return (id, item)
+        }
+        _ = try await store.scan()
+        try await pool.read { db in
+            let row = try XCTUnwrap(Row.fetchOne(db, sql: """
+                SELECT m.id, m.item_id, m.local_grouping_context, i.kind, i.title, i.show_id, i.release_date, i.match_state, p.position
+                FROM media_file m JOIN item i ON i.id = m.item_id
+                LEFT JOIN playback_state p ON p.media_file_id = m.id WHERE m.rel_path = ?
+                """, arguments: [capture]))
+            XCTAssertEqual(row["id"] as Int64, identifiers.0)
+            XCTAssertEqual(row["item_id"] as Int64, identifiers.1)
+            XCTAssertEqual(row["kind"] as String, "other")
+            XCTAssertEqual(row["title"] as String, "Screen Recording")
+            XCTAssertNil(row["show_id"] as Int64?)
+            XCTAssertNil(row["release_date"] as String?)
+            XCTAssertEqual(row["match_state"] as String, "other")
+            XCTAssertEqual(row["position"] as Double?, 42)
+            XCTAssertTrue((row["local_grouping_context"] as String).hasPrefix("4"))
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM show WHERE local_group_key = 'old-capture'"), 0)
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT title FROM item WHERE locked = 1"), "Manual capture choice")
+        }
+    }
+
     func testParserUpgradeReparsesIndexedSeriesWithoutLosingProgress() async throws {
         let (root, _) = try fixture()
         let folder = root.appendingPathComponent("TV Shows")
