@@ -30,40 +30,132 @@ final class LibraryV2SettingsTests: XCTestCase {
     @MainActor
     func testScanScopeUsesActualFolderAndClearsAfterQueuedFullScan() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let folder = root.appendingPathComponent("QA Folder")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let first = root.appendingPathComponent("QA Folder A")
+        let second = root.appendingPathComponent("QA Folder B")
+        try FileManager.default.createDirectory(at: first, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: second, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        for (index, file) in [first.appendingPathComponent("Alpha (2024).mkv"),
+                               second.appendingPathComponent("Beta (2024).mkv"),
+                               second.appendingPathComponent("Gamma (2024).mkv")].enumerated() {
+            try Data(repeating: UInt8(index + 1), count: 1_100_000 + index).write(to: file)
+        }
         let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite"))
-        try await store.add(folder)
+        try await store.add(first)
+        try await store.add(second)
+        _ = try await store.scan()
         let folders = try await store.folders()
-        let id = try XCTUnwrap(folders.first?.id)
+        let a = try XCTUnwrap(folders.first { $0.name == "QA Folder A" }?.id)
+        let b = try XCTUnwrap(folders.first { $0.name == "QA Folder B" }?.id)
         let scanner = LibraryScanActions(store: store)
-
-        scanner.scan(id)
-        XCTAssertTrue(scanner.isScanning)
-        XCTAssertEqual(scanner.scanningFolderID, id)
-
-        // A complete-library request queues behind the active scoped scan.
-        scanner.scan()
-        XCTAssertEqual(scanner.scanningFolderID, id)
-        for _ in 0..<100 {
-            if scanner.revision >= 2 && !scanner.isScanning { break }
-            try await Task.sleep(for: .milliseconds(20))
+        var visit = LibraryFolderScanVisit()
+        func feedback(_ id: Int64) -> LibraryScopedScanFeedback? {
+            visit.feedback(for: id, current: scanner.scopedFeedback)
         }
-        XCTAssertEqual(scanner.revision, 2)
-        XCTAssertFalse(scanner.isScanning)
-        XCTAssertNil(scanner.scanningFolderID)
-
-        scanner.scan()
-        XCTAssertTrue(scanner.isScanning)
-        XCTAssertNil(scanner.scanningFolderID)
-        for _ in 0..<100 {
-            if !scanner.isScanning { break }
-            try await Task.sleep(for: .milliseconds(20))
+        func click(_ id: Int64) {
+            let previous = scanner.scopedFeedback?.id
+            scanner.scan(id)
+            visit.select(id)
+            visit.begin(scanner.scopedFeedback, previousID: previous)
         }
-        XCTAssertFalse(scanner.isScanning)
-        XCTAssertNil(scanner.scanningFolderID)
-        XCTAssertEqual(scanner.revision, 3)
+        func assertCounts() async throws {
+            let rows = try await store.indexedVideos()
+            XCTAssertEqual(LibraryV2BrowsePresentation.folderSummary(itemCount: rows.filter { $0.folderID == a }.count, hint: .mixed), "1 item · Mixed")
+            XCTAssertEqual(LibraryV2BrowsePresentation.folderSummary(itemCount: rows.filter { $0.folderID == b }.count, hint: .mixed), "2 items · Mixed")
+        }
+        func settle(revision: Int) async throws {
+            for _ in 0..<100 {
+                if scanner.revision >= revision && !scanner.isScanning { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(scanner.revision, revision)
+            XCTAssertFalse(scanner.isScanning)
+            XCTAssertNil(scanner.scanningFolderID)
+            XCTAssertNotNil(scanner.summary, "Completed and error summaries remain available in Settings")
+        }
+
+        visit.select(a)
+        XCTAssertNil(feedback(a)); XCTAssertNil(feedback(b))
+        // The user's exact click creates the visit token synchronously.
+        // A near-instant scan retains completion even without rendering active.
+        click(a)
+        let firstRequest = try XCTUnwrap(feedback(a)?.id)
+        XCTAssertEqual(feedback(a)?.phase, .scanning)
+        XCTAssertNil(feedback(b))
+        try await settle(revision: 1)
+        XCTAssertEqual(feedback(a)?.id, firstRequest)
+        XCTAssertEqual(feedback(a)?.phase, .completed("1 videos checked"))
+        XCTAssertNil(feedback(b))
+        try await assertCounts()
+        visit.select(nil)
+        visit.select(a)
+        XCTAssertNil(feedback(a), "Leaving for any non-folder destination clears completed feedback")
+
+        // A scoped scan launched somewhere else is not this visit's click.
+        scanner.scan(a)
+        XCTAssertNil(feedback(a))
+        try await settle(revision: 2)
+        XCTAssertNil(feedback(a))
+
+        // Leaving and reentering while the same scan is still paused also
+        // clears the request; returning never resumes the previous banner.
+        click(a)
+        scanner.togglePause()
+        XCTAssertTrue(scanner.isPaused)
+        XCTAssertEqual(feedback(a)?.phase, .scanning)
+        visit.select(nil)
+        visit.select(a)
+        XCTAssertNil(feedback(a))
+        scanner.togglePause()
+        try await settle(revision: 3)
+        XCTAssertNil(feedback(a))
+
+        // A different folder visit owns only its own clicked scan.
+        visit.select(b)
+        click(b)
+        XCTAssertNil(feedback(a))
+        XCTAssertEqual(feedback(b)?.phase, .scanning)
+        try await settle(revision: 4)
+        XCTAssertEqual(feedback(b)?.phase, .completed("2 videos checked"))
+        visit.select(a)
+        visit.select(b)
+        XCTAssertNil(feedback(b))
+
+        // New/global work clears the old scoped request; global status and
+        // actual result are still available through Library Settings.
+        click(b)
+        scanner.scan()
+        XCTAssertEqual(scanner.scanningFolderID, b)
+        XCTAssertEqual(feedback(b)?.phase, .scanning)
+        try await settle(revision: 6)
+        XCTAssertNil(feedback(a)); XCTAssertNil(feedback(b))
+        scanner.scan()
+        XCTAssertNil(feedback(a)); XCTAssertNil(feedback(b))
+        try await settle(revision: 7)
+        XCTAssertNil(feedback(a)); XCTAssertNil(feedback(b))
+        try await assertCounts()
+
+        // A conflicting in-flight store scan makes the scoped scan fail.
+        // Only its originating visit sees the genuine error, not success.
+        let held = LibraryScanControl()
+        held.setPaused(true)
+        let blocked = Task { try await store.scan(a, control: held) }
+        defer { held.setPaused(false); blocked.cancel() }
+        try await Task.sleep(for: .milliseconds(80))
+        visit.select(a)
+        click(a)
+        XCTAssertEqual(feedback(a)?.phase, .scanning)
+        try await settle(revision: 8)
+        XCTAssertEqual(scanner.summary, "A Library scan is already running.")
+        XCTAssertEqual(feedback(a)?.phase, .failed("A Library scan is already running."))
+        XCTAssertNil(feedback(b))
+        blocked.cancel()
+        held.setPaused(false)
+        _ = try? await blocked.value
+        visit.select(b)
+        visit.select(a)
+        XCTAssertNil(feedback(a)); XCTAssertNil(feedback(b))
+        try await assertCounts()
     }
 
     @MainActor

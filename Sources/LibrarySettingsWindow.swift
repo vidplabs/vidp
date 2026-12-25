@@ -159,6 +159,19 @@ final class LibrarySettingsEdits: ObservableObject {
     }
 }
 
+/// One actual scoped scan request. A global scan has no folder feedback.
+struct LibraryScopedScanFeedback: Equatable {
+    enum Phase: Equatable {
+        case scanning
+        case completed(String)
+        case failed(String)
+    }
+
+    let id: UUID
+    let folderID: Int64
+    let phase: Phase
+}
+
 @MainActor
 final class LibraryScanActions: ObservableObject {
     let store: LibraryFolderStore
@@ -173,6 +186,7 @@ final class LibraryScanActions: ObservableObject {
     @Published private(set) var revision = 0
     @Published private(set) var playbackRevision = 0
     @Published private(set) var summary: String?
+    @Published private(set) var scopedFeedback: LibraryScopedScanFeedback?
     private var control: LibraryScanControl?
     private var queuedAll = false
 
@@ -186,16 +200,22 @@ final class LibraryScanActions: ObservableObject {
         scanningFolderID = id
         isScanning = true
         summary = nil
+        let request = UUID()
+        scopedFeedback = id.map { .init(id: request, folderID: $0, phase: .scanning) }
         Task {
+            let phase: LibraryScopedScanFeedback.Phase
             do {
                 let result = try await store.scan(id, control: handle)
-                summary = "\(result.indexedFiles) videos checked"
-                if result.unavailableFolders > 0 {
-                    summary = "\(result.indexedFiles) videos checked · \(result.unavailableFolders) offline"
-                }
+                let message = result.unavailableFolders > 0
+                    ? "\(result.indexedFiles) videos checked · \(result.unavailableFolders) offline"
+                    : "\(result.indexedFiles) videos checked"
+                summary = message
+                phase = result.unavailableFolders > 0 ? .failed(message) : .completed(message)
             } catch {
                 summary = error.localizedDescription
+                phase = .failed(error.localizedDescription)
             }
+            scopedFeedback = id.map { .init(id: request, folderID: $0, phase: phase) }
             control = nil
             isScanning = false
             scanningFolderID = nil

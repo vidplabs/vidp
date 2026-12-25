@@ -230,6 +230,7 @@ private struct LibraryShellContent: View {
     @State private var seriesOffset: CGFloat = 0
     @State private var sort = Sort.recent
     @State private var pendingRemoval: LibraryFolderStore.Folder?
+    @State private var folderScanVisit = LibraryFolderScanVisit()
     @State private var errorMessage: String?
     @StateObject private var edits = LibrarySettingsEdits()
     @State private var itemInfoWindow: LibraryItemInfoWindow?
@@ -275,6 +276,7 @@ private struct LibraryShellContent: View {
         guard case .folder(let id) = navigation.destination else { return nil }
         return folders.first { $0.id == id }
     }
+    private var selectedFolderVisitID: Int64? { navigation.detail == nil ? folder?.id : nil }
     private var canAddFolder: Bool { !edits.isBusy && !scanner.isScanning }
     private var contentInset: CGFloat { LibrarySpacing.contentInset(forWindowWidth: windowWidth) }
     private var genreNames: [String] { Set(videos.flatMap(\.genres)).sorted() }
@@ -365,6 +367,7 @@ private struct LibraryShellContent: View {
             }
         }
         .onChange(of: navigation.detail) { _, _ in focusedItem = nil }
+        .onChange(of: selectedFolderVisitID, initial: true) { _, id in folderScanVisit.select(id) }
 
         // The native split view extends into the title bar; clipping this stack
         // would cut off that region, including the first sidebar rows.
@@ -501,8 +504,8 @@ private struct LibraryShellContent: View {
                 folderHeader(folder, itemCount: displayed.count)
                     .padding(.horizontal, contentInset)
                     .zIndex(1)
-                if scanner.isScanning || scanner.summary != nil {
-                    scanBanner
+                if let feedback = folderScanVisit.feedback(for: folder.id, current: scanner.scopedFeedback) {
+                    scanBanner(for: folder, feedback: feedback)
                         .padding(.horizontal, contentInset)
                 }
                 if !folder.isAvailable {
@@ -635,7 +638,16 @@ private struct LibraryShellContent: View {
                 titleFilterField
                 sortMenu
             }
-            Button { scanner.scan(folder.id) } label: {
+            Button {
+                guard !scanner.isScanning else { return }
+                let previous = scanner.scopedFeedback?.id
+                scanner.scan(folder.id)
+                // Capture the request synchronously from this very click.
+                // Even an almost-instant scan may finish before SwiftUI
+                // renders the active phase.
+                folderScanVisit.select(folder.id)
+                folderScanVisit.begin(scanner.scopedFeedback, previousID: previous)
+            } label: {
                 Image(systemName: "arrow.clockwise")
                     .frame(height: LibrarySpacing.compactControlLabelHeight)
             }
@@ -654,32 +666,37 @@ private struct LibraryShellContent: View {
         }
     }
 
-    private var scanningFolderName: String? {
-        guard let id = scanner.scanningFolderID else { return nil }
-        return folders.first { $0.id == id }?.name
-    }
-
-    private var scanBanner: some View {
+    private func scanBanner(for folder: LibraryFolderStore.Folder, feedback: LibraryScopedScanFeedback) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: LibrarySpacing.controlGap) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(LibraryV2BrowsePresentation.scanTitle(isScanning: scanner.isScanning,
-                                                               isPaused: scanner.isPaused,
-                                                               folderName: scanningFolderName))
-                        .font(.system(size: 14, weight: .semibold))
-                    if let summary = scanner.summary {
+                    switch feedback.phase {
+                    case .scanning:
+                        Text(LibraryV2BrowsePresentation.scanTitle(isScanning: true,
+                                                                   isPaused: scanner.isPaused,
+                                                                   folderName: folder.name))
+                            .font(.system(size: 14, weight: .semibold))
+                    case .completed(let summary):
+                        Text("Scan complete")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text(summary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(LibraryV2Theme.secondary(colorScheme))
+                    case .failed(let summary):
+                        Text("Scan incomplete")
+                            .font(.system(size: 14, weight: .semibold))
                         Text(summary)
                             .font(.system(size: 12))
                             .foregroundStyle(LibraryV2Theme.secondary(colorScheme))
                     }
                 }
                 Spacer()
-                if scanner.isScanning {
+                if feedback.phase == .scanning {
                     Button(scanner.isPaused ? "Resume" : "Pause", action: scanner.togglePause)
                         .libraryActionCursor()
                 }
             }
-            if scanner.isScanning {
+            if feedback.phase == .scanning {
                 if scanner.isPaused {
                     Capsule()
                         .fill(LibraryV2Theme.hairline(colorScheme))
@@ -691,7 +708,7 @@ private struct LibraryShellContent: View {
                         .controlSize(.mini)
                         .frame(height: 4)
                         .clipped()
-                        .accessibilityLabel("Scanning Library")
+                        .accessibilityLabel("Scanning \(folder.name)")
                 }
             }
         }
@@ -1228,6 +1245,31 @@ private struct LibraryShellContent: View {
 
 /// The browse contract works from known index fields only; it never invents
 /// match counts, metadata or availability actions.
+/// Local navigation lifetime, not global scanner state. Only the actual
+/// Rescan click in this folder visit grants a request permission to appear.
+struct LibraryFolderScanVisit {
+    private(set) var folderID: Int64?
+    private var requestID: UUID?
+
+    mutating func select(_ id: Int64?) {
+        guard folderID != id else { return }
+        folderID = id
+        requestID = nil
+    }
+
+    mutating func begin(_ feedback: LibraryScopedScanFeedback?, previousID: UUID?) {
+        guard let feedback, feedback.folderID == folderID, feedback.id != previousID,
+              feedback.phase == .scanning else { return }
+        requestID = feedback.id
+    }
+
+    func feedback(for folderID: Int64, current: LibraryScopedScanFeedback?) -> LibraryScopedScanFeedback? {
+        guard let current, self.folderID == folderID, current.folderID == folderID,
+              requestID == current.id else { return nil }
+        return current
+    }
+}
+
 enum LibraryV2BrowsePresentation {
     static let topInset: CGFloat = 16
     static let searchGuidance = "Try searching by title, folder name, or local filename."
