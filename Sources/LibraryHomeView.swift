@@ -1139,59 +1139,6 @@ struct LibrarySeriesPage: View {
     }
 }
 
-/// Hover-only details fit between the unchanged centered episode label and
-/// the playback controls. Use only the two requested preview rows.
-struct LibraryEpisodeHoverDetails: View {
-    let rows: [String]
-    let cardSize: CGSize
-    let centerTitleHeight: CGFloat
-    @Environment(\.colorScheme) private var scheme
-
-    static let rowHeight: CGFloat = 14
-    static let rowGap: CGFloat = 2
-    // The control strip starts at 40pt, but the play pill lies 12pt above
-    // the bottom; position text in the strip's clear upper area.
-    static let bottomInset: CGFloat = 42
-
-    static func visibleRows(_ rows: [String], cardSize: CGSize, centerTitleHeight: CGFloat) -> [String] {
-        guard centerTitleHeight > 0, cardSize.width > 26 else { return [] }
-        // The existing title has 22pt bottom padding; its center is 11pt
-        // above card center. Reserve 6pt above the details to prevent overlap.
-        let titleBottom = (cardSize.height - 24) / 2 + centerTitleHeight / 2
-        let available = max(0, cardSize.height - bottomInset - titleBottom - 6)
-        let count = Int(floor((available + rowGap) / (rowHeight + rowGap)))
-        return Array(rows.prefix(min(2, count)))
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Self.rowGap) {
-            ForEach(Array(Self.visibleRows(rows, cardSize: cardSize, centerTitleHeight: centerTitleHeight).enumerated()), id: \.offset) { _, row in
-                rowText(row)
-                    .font(.system(size: 12))
-                    .foregroundStyle(LibraryV2Theme.secondary(scheme))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(height: Self.rowHeight, alignment: .leading)
-                    .clipped()
-                    .help(row)
-                    .accessibilityLabel(row)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.bottom, Self.bottomInset)
-    }
-
-    private func rowText(_ row: String) -> Text {
-        let prefix = "Audio: "
-        if row.hasPrefix(prefix) {
-            return Text(prefix).fontWeight(.semibold).foregroundColor(LibraryV2Theme.primary(scheme))
-            + Text(String(row.dropFirst(prefix.count))).foregroundColor(LibraryV2Theme.secondary(scheme))
-        }
-        return Text(row)
-    }
-}
-
 /// The lazy Home shelf hydrates only a displayed card lacking valid timing.
 /// Its local result is keyed to the exact indexed file version.
 struct LibraryContinueWatchingCard: View {
@@ -1248,13 +1195,7 @@ struct LibraryEpisodeCard: View {
     let markWatched: ([Int64], Bool) -> Void
     var loadTracks: ((LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?)? = nil
     let play: () -> Void
-    @State private var loadedTracks: (key: String, details: LibraryTrackDetails)?
-    @State private var loadingKey: String?
-    @State private var hovered = false
-
-    private var versionKey: String {
-        "\(episode.id):\(episode.folderID):\(episode.relativePath):\(episode.fileSize ?? -1):\(episode.fileModifiedAt ?? -1):\(episode.fileFingerprint?.base64EncodedString() ?? "-"):\(episode.isOnline):\(canPlay)"
-    }
+    @State private var loadedTracks: LibraryMediaTrackSnapshot?
 
     static func totalRuntime(for episode: LibraryFolderStore.IndexedVideo, probed: Double? = nil) -> String? {
         guard !episode.isWatched, episode.lastPlayedAt == nil, (episode.resumePosition ?? 0) == 0 else { return nil }
@@ -1262,31 +1203,15 @@ struct LibraryEpisodeCard: View {
     }
 
     private var tracks: LibraryTrackDetails? {
-        if let loadedTracks, loadedTracks.key == versionKey { return loadedTracks.details }
-        return episode.trackMetadata
+        LibraryMediaTrackSnapshot.value(loadedTracks, video: episode, canPlay: canPlay)
     }
 
     private var totalRuntime: String? {
         Self.totalRuntime(for: episode, probed: tracks?.duration)
     }
 
-    static func hoverRows(for episode: LibraryFolderStore.IndexedVideo, tracks: LibraryTrackDetails?, hovered: Bool) -> [String] {
-        guard hovered else { return [] }
-        let audio = tracks?.audio ?? []
-        return [LibraryHeroPlaybackControls.episodeSubtitle(for: episode),
-                audio.isEmpty ? nil : "Audio: " + audio.joined(separator: ", ")].compactMap { $0 }
-    }
-
-    @MainActor
-    private func loadMetadata() async {
-        guard canPlay, episode.isOnline, let loadTracks else { return }
-        let key = versionKey
-        guard loadingKey != key else { return }
-        loadingKey = key
-        defer { if loadingKey == key { loadingKey = nil } }
-        if let details = await loadTracks(episode), !Task.isCancelled {
-            loadedTracks = (key, details)
-        }
+    private var probeKey: String? {
+        LibraryContinueWatchingCard.probeKey(for: episode, canPlay: canPlay, probedDuration: tracks?.duration)
     }
 
     var actionTitle: String { LibraryPortraitStatus.actionTitle(isWatched: episode.isWatched) }
@@ -1297,7 +1222,7 @@ struct LibraryEpisodeCard: View {
         LibraryVideoCard.continueWatching(video: episode, title: LibrarySeriesPage.episodeCardLabel(episode),
                                           hasMenu: true, showType: false, canPlay: canPlay,
                                           totalRuntime: totalRuntime, probedDuration: tracks?.duration,
-                                          episodeHoverRows: Self.hoverRows(for: episode, tracks: tracks, hovered: hovered),
+                                          seasonEpisode: true,
                                           itemSelection: .video(episode.id), action: play)
             .overlay(alignment: .bottomTrailing) {
                 LibraryContinueWatchingMenu(title: LibrarySeriesPage.episodeCardLabel(episode),
@@ -1306,15 +1231,10 @@ struct LibraryEpisodeCard: View {
                     .padding(.bottom, 8)
             }
             .modifier(LibraryItemSecondaryMenu(selection: .video(episode.id)))
-            .onHover { hovered = $0 }
-            .task(id: versionKey) {
-                guard !episode.isWatched, episode.lastPlayedAt == nil,
-                      (episode.resumePosition ?? 0) == 0, totalRuntime == nil else { return }
-                await loadMetadata()
-            }
-            .task(id: hovered ? versionKey : nil) {
-                guard hovered, tracks == nil else { return }
-                await loadMetadata()
+            .task(id: probeKey) {
+                guard let key = probeKey, let loadTracks, let details = await loadTracks(episode),
+                      !Task.isCancelled else { return }
+                loadedTracks = .init(key: key, details: details)
             }
     }
 }
@@ -1506,14 +1426,13 @@ struct LibraryVideoCard: View {
     var canPlay = true
     var totalRuntime: String? = nil
     var probedDuration: Double? = nil
-    // nil for all non-episode cards; empty means episode card not hovered.
-    var episodeHoverRows: [String]? = nil
+    // Season rows show only the centered episode label, not a second year/episode line.
+    var seasonEpisode = false
     var posterArtwork: Image? = nil
     var portraitFocused = false
     var portraitHovered = false
     var itemSelection: LibraryItemSelection? = nil
     let action: () -> Void
-    @State private var centerTitleHeight: CGFloat = 0
     @State private var hovered = false
     @FocusState private var focused: Bool
     @Environment(\.libraryItemActionRouting) private var routing
@@ -1527,11 +1446,11 @@ struct LibraryVideoCard: View {
     static func continueWatching(video: LibraryFolderStore.IndexedVideo, title: String? = nil,
                                  episodeLabel: String? = nil, hasMenu: Bool = false,
                                  showType: Bool = true, canPlay: Bool = true, totalRuntime: String? = nil, probedDuration: Double? = nil,
-                                 episodeHoverRows: [String]? = nil, itemSelection: LibraryItemSelection? = nil,
+                                 seasonEpisode: Bool = false, itemSelection: LibraryItemSelection? = nil,
                                  action: @escaping () -> Void) -> Self {
         Self(video: video, wide: true, showProgress: true, titleOverride: title,
              episodeLabel: episodeLabel, hasMenu: hasMenu, showType: showType, canPlay: canPlay, totalRuntime: totalRuntime, probedDuration: probedDuration,
-             episodeHoverRows: episodeHoverRows, itemSelection: itemSelection, action: action)
+             seasonEpisode: seasonEpisode, itemSelection: itemSelection, action: action)
     }
 
     static func typeLabel(for kind: String?) -> String {
@@ -1573,7 +1492,7 @@ struct LibraryVideoCard: View {
 
     private var metadata: String? { Self.portraitMetadata(video: video, seriesMetadata: seriesMetadata) }
 
-    @ViewBuilder private var artwork: some View {
+    @ViewBuilder func artwork(hovered: Bool) -> some View {
         ZStack(alignment: .bottomLeading) {
             LibraryArtworkViewport(size: size, hovered: wide ? hovered : (hovered || portraitHovered),
                                    reduceMotion: reduceMotion) {
@@ -1583,12 +1502,8 @@ struct LibraryVideoCard: View {
                     } else {
                         posterStyle.background.opacity(canPlay ? 1 : 0.55)
                         VStack(spacing: 4) {
-                            if episodeHoverRows != nil {
-                                titleText.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { centerTitleHeight = $0 }
-                            } else {
-                                titleText
-                            }
-                            if wide, episodeHoverRows == nil, let information = episodeLabel ?? video.year.map(String.init) {
+                            titleText
+                            if wide, !seasonEpisode, let information = episodeLabel ?? video.year.map(String.init) {
                                 Text(information).font(.system(size: 12)).foregroundStyle(scheme == .dark ? .white.opacity(0.70) : LibraryV2Theme.secondary(scheme))
                                     .lineLimit(1)
                             }
@@ -1604,9 +1519,6 @@ struct LibraryVideoCard: View {
             if showProgress {
                 LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom)
                     .frame(height: 40).allowsHitTesting(false)
-                if let episodeHoverRows, !episodeHoverRows.isEmpty {
-                    LibraryEpisodeHoverDetails(rows: episodeHoverRows, cardSize: size, centerTitleHeight: centerTitleHeight)
-                }
                 progressPill(video).padding(.leading, 12).padding(.trailing, hasMenu ? 44 : 12).padding(.bottom, 9)
             }
         }
@@ -1656,7 +1568,7 @@ struct LibraryVideoCard: View {
     private var cardButton: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: wide ? 0 : LibraryHomeLayout.posterLabelGap) {
-                artwork
+                artwork(hovered: hovered)
                 if !wide {
                     VStack(alignment: .leading, spacing: 3) {
                         if posterArtwork != nil {
@@ -1678,8 +1590,7 @@ struct LibraryVideoCard: View {
         .onHover { hovered = $0 }
         .libraryActionCursor()
         .disabled(!opensDetails && (!canPlay || !video.isOnline))
-        .accessibilityLabel(([title, episodeLabel, showType ? typeLabel : nil, wide ? nil : portraitStatus?.rawValue].compactMap { $0 } +
-                             LibraryEpisodeHoverDetails.visibleRows(episodeHoverRows ?? [], cardSize: size, centerTitleHeight: centerTitleHeight)).joined(separator: ", "))
+        .accessibilityLabel([title, episodeLabel, showType ? typeLabel : nil, wide ? nil : portraitStatus?.rawValue].compactMap { $0 }.joined(separator: ", "))
         .accessibilityHint(opensDetails ? (showTitle != nil ? "Opens episodes" : "Opens details") : "Plays video")
     }
 

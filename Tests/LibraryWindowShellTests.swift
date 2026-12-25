@@ -583,7 +583,7 @@ final class LibraryWindowShellTests: XCTestCase {
 
         XCTAssertEqual(LibraryVideoCard.timeLeft(pilot), "20m left")
         XCTAssertEqual(LibrarySeriesPage.episodeCardLabel(pilot), "Episode 3")
-        let seriesCard = LibraryVideoCard.continueWatching(video: pilot, title: LibrarySeriesPage.episodeCardLabel(pilot), showType: false) {}
+        let seriesCard = LibraryVideoCard.continueWatching(video: pilot, title: LibrarySeriesPage.episodeCardLabel(pilot), showType: false, seasonEpisode: true) {}
         let homeCard = LibraryVideoCard.continueWatching(video: pilot) {}
         let seriesImage = try XCTUnwrap(ImageRenderer(content: seriesCard).cgImage)
         let homeImage = try XCTUnwrap(ImageRenderer(content: homeCard).cgImage)
@@ -600,44 +600,41 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertEqual(episodeCard.actionTitle, "Mark as Watched")
         XCTAssertNil(LibraryEpisodeCard.totalRuntime(for: pilot, probed: 3750.94), "Partial playback retains existing remaining-time presentation")
         XCTAssertEqual(LibraryHeroPlaybackControls.episodeSubtitle(for: pilot), "Pilot")
-        let hoverTracks = LibraryTrackDetails(audio: ["English", "Hindi"], subtitles: ["English", "French", "German"])
-        let hoverRows = LibraryEpisodeCard.hoverRows(for: pilot, tracks: hoverTracks, hovered: true)
-        XCTAssertEqual(hoverRows, ["Pilot", "Audio: English, Hindi"])
-        XCTAssertEqual(LibraryEpisodeCard.hoverRows(for: pilot, tracks: LibraryTrackDetails(audio: [], subtitles: ["English"]), hovered: true), ["Pilot"])
-        XCTAssertTrue(LibraryEpisodeCard.hoverRows(for: pilot, tracks: hoverTracks, hovered: false).isEmpty)
-        XCTAssertEqual(LibraryEpisodeCard.hoverRows(for: pilot, tracks: nil, hovered: true), ["Pilot"])
-        XCTAssertEqual(LibraryEpisodeCard.hoverRows(for: untitled, tracks: hoverTracks, hovered: true), Array(hoverRows.dropFirst()))
-        XCTAssertTrue(LibraryEpisodeCard.hoverRows(for: untitled, tracks: nil, hovered: true).isEmpty)
-        let card = LibraryHomeLayout.continueCard
-        XCTAssertEqual(LibraryEpisodeHoverDetails.visibleRows(hoverRows, cardSize: card, centerTitleHeight: 24), hoverRows)
-        XCTAssertEqual(LibraryEpisodeHoverDetails.visibleRows(hoverRows, cardSize: card, centerTitleHeight: 40), Array(hoverRows.prefix(2)))
-        XCTAssertEqual(LibraryEpisodeHoverDetails.visibleRows(hoverRows, cardSize: card, centerTitleHeight: 86), Array(hoverRows.prefix(1)))
-        XCTAssertTrue(LibraryEpisodeHoverDetails.visibleRows(hoverRows, cardSize: card, centerTitleHeight: 0).isEmpty)
-        // Render only synthetic metadata with the same bounded layout, at the
-        // actual card size and a narrower width to exercise native truncation.
-        let longTracks = LibraryTrackDetails(audio: ["English", "Hindi", "Spanish", "Portuguese", "Mandarin Chinese", "Japanese"], subtitles: ["English"])
-        let longRows = LibraryEpisodeCard.hoverRows(for: pilot, tracks: longTracks, hovered: true)
-        for width in [card.width, 200] {
-            let size = CGSize(width: width, height: card.height)
-            let rendered = try XCTUnwrap(ImageRenderer(content:
-                LibraryEpisodeHoverDetails(rows: longRows, cardSize: size, centerTitleHeight: 24)
-                    .frame(width: size.width, height: size.height, alignment: .bottomLeading).background(.black)
-                    .environment(\.colorScheme, .dark)).cgImage)
-            XCTAssertEqual(rendered.width, Int(width))
-            XCTAssertEqual(rendered.height, Int(card.height))
-            let bitmap = NSBitmapImageRep(cgImage: rendered)
-            let visibleRows = (0..<bitmap.pixelsHigh).filter { y in
-                (0..<bitmap.pixelsWide).contains { x in
+        // Render the production artwork in both actual hover states. The
+        // former below-title preview band stays clear; the existing fixed
+        // playback strip must not move or change, even while the title zooms.
+        let seasonCard = LibraryVideoCard.continueWatching(video: pilot,
+            title: LibrarySeriesPage.episodeCardLabel(pilot), hasMenu: true, showType: false, seasonEpisode: true) {}
+        let resting = try XCTUnwrap(ImageRenderer(content: seasonCard.artwork(hovered: false)
+            .environment(\.colorScheme, .dark)).cgImage)
+        let hovered = try XCTUnwrap(ImageRenderer(content: seasonCard.artwork(hovered: true)
+            .environment(\.colorScheme, .dark)).cgImage)
+        XCTAssertEqual(resting.width, 294)
+        XCTAssertEqual(resting.height, 196)
+        XCTAssertEqual(hovered.width, resting.width)
+        XCTAssertEqual(hovered.height, resting.height)
+        for image in [resting, hovered] {
+            let bitmap = NSBitmapImageRep(cgImage: image)
+            let brightPreviewPixels = (119..<146).reduce(0) { total, y in
+                total + (12..<282).filter { x in
                     guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
-                    return max(color.redComponent, color.greenComponent, color.blueComponent) > 0.08
-                }
+                    return max(color.redComponent, color.greenComponent, color.blueComponent) > 0.45
+                }.count
             }
-            // Exactly bottom42 above the controls; verify actual drawn glyphs,
-            // not PNG byte encoding.
-            XCTAssertGreaterThanOrEqual(try XCTUnwrap(visibleRows.first), 120)
-            XCTAssertLessThan(try XCTUnwrap(visibleRows.last), 154)
-
+            XCTAssertEqual(brightPreviewPixels, 0, "The former title/audio hover preview band is empty")
         }
+        // The bottom controls remain stationary. Crop individual foreground
+        // glyph geometry instead of comparing artwork pixels, which subtly zoom.
+        func brightControlPixels(_ image: CGImage) -> Set<Int> {
+            let bitmap = NSBitmapImageRep(cgImage: image)
+            return Set((158..<196).flatMap { y in (12..<250).compactMap { x in
+                guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                      min(c.redComponent, c.greenComponent, c.blueComponent) > 0.75 else { return nil as Int? }
+                return y * 294 + x
+            } })
+        }
+        XCTAssertFalse(brightControlPixels(resting).isEmpty)
+        XCTAssertEqual(brightControlPixels(resting), brightControlPixels(hovered))
         XCTAssertEqual(LibraryHeroPlaybackControls.metadataRows(for: pilot).first, ["Season 2 · Episode 3"])
         XCTAssertEqual(LibraryHeroPlaybackControls.metadataRows(for: pilot).last, ["30m", "20m left"])
         episodeCard.toggleWatched()

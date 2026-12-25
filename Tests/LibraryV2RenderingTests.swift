@@ -397,8 +397,8 @@ final class LibraryV2RenderingTests: XCTestCase {
             try await render(seriesPage, width: 1000, height: 720, mode: mode, name: "v2-series-" + suffix)
             let landscape = HStack(spacing: 20) {
                 LibraryVideoCard.continueWatching(video: episode, title: "Episode 1", hasMenu: true, showType: false,
-                    episodeHoverRows: ["Episode Name 1", "Audio: English, Hindi"]) {}
-                LibraryVideoCard.continueWatching(video: episode, title: "Episode 1", hasMenu: true, showType: false, canPlay: false) {}
+                    seasonEpisode: true) {}
+                LibraryVideoCard.continueWatching(video: episode, title: "Episode 1", hasMenu: true, showType: false, canPlay: false, seasonEpisode: true) {}
             }.background(LibraryV2Theme.canvas(mode))
             try await render(landscape, width: 608, height: 196, mode: mode, name: "v2-hover-unavailable-" + suffix)
         }
