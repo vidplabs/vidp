@@ -7,23 +7,24 @@ import GRDB
 import XCTest
 
 final class LibraryPlaybackStoreTests: XCTestCase {
-    func testImportReceiptSurvivesReopenAndDoesNotOverwriteNewerProgress() throws {
+    func testLegacyReconciliationSurvivesReopenAndDoesNotOverwriteNewerProgress() throws {
         let url = try fixtureURL()
-        let path = "/media/A: Part 1.mkv"
+        let path = url.deletingLastPathComponent().appendingPathComponent("A: Part 1.mkv").path
+        try Data(repeating: 61, count: 1000).write(to: URL(fileURLWithPath: path))
         let plan = LegacyPlaybackSnapshot(defaults: ["pos:" + path: 27.5, "aid:" + path: 2, "sid:" + path: 0,
                                                       "sid:last": 4], fileExists: { _ in true })
         let expected = ["aid:" + path, "pos:" + path, "sid:" + path]
         do {
             let database = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator)
             let store = LibraryPlaybackStore(pool: database.pool)
-            XCTAssertEqual(try store.importLegacy(plan), expected)
+            XCTAssertEqual(try store.importLegacy(plan).cleanupKeys, expected)
             XCTAssertEqual(try store.position(for: path),
                            .init(position: 27.5, duration: nil, watched: false, audioTrackID: 2, subtitleTrackID: 0))
             try store.savePosition(for: path, position: 100, duration: 1_800)
         }
         let database = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator)
         let store = LibraryPlaybackStore(pool: database.pool)
-        XCTAssertEqual(try store.importLegacy(plan), expected)
+        XCTAssertEqual(try store.importLegacy(plan).cleanupKeys, expected)
         XCTAssertEqual(try store.position(for: path),
                        .init(position: 100, duration: 1_800, watched: false, audioTrackID: 2, subtitleTrackID: 0))
         try database.pool.read { db in
@@ -130,20 +131,94 @@ final class LibraryPlaybackStoreTests: XCTestCase {
         }
     }
 
-    func testFailedImportRollsBackRowsAndCleanupReceipt() throws {
+    func testFailedImportRollsBackRowsAndLeavesObsoleteReceipt() throws {
         let database = try LibraryDatabase(url: fixtureURL(), migrator: LibrarySchema.migrator)
         try database.pool.write { db in
             try db.execute(sql: """
-                CREATE TRIGGER test_reject_receipt BEFORE INSERT ON settings_kv
-                BEGIN SELECT RAISE(ABORT, 'test receipt failure'); END
+                INSERT INTO settings_kv VALUES ('legacy-playback-import-v1', '[]');
+                CREATE TRIGGER test_reject_import BEFORE INSERT ON playback_state
+                BEGIN SELECT RAISE(ABORT, 'test import failure'); END
                 """)
         }
         let store = LibraryPlaybackStore(pool: database.pool)
-        let plan = LegacyPlaybackSnapshot(defaults: ["pos:/media/test.mkv": 42], fileExists: { _ in true })
+        let path = database.pool.path.replacingOccurrences(of: "Library.sqlite", with: "test.mkv")
+        try Data(repeating: 61, count: 1000).write(to: URL(fileURLWithPath: path))
+        let plan = LegacyPlaybackSnapshot(defaults: ["pos:" + path: 42], fileExists: { _ in true })
         XCTAssertThrowsError(try store.importLegacy(plan))
-        XCTAssertNil(try store.position(for: "/media/test.mkv"))
+        XCTAssertNil(try store.position(for: path))
         try database.pool.read { db in
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file"), 0)
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT value FROM settings_kv WHERE key = 'legacy-playback-import-v1'"), "[]")
+        }
+    }
+
+    func testActualFieldsBeatLegacyInBothMergeDirectionsAndAbsentFieldsFill() throws {
+        for legacyIsSource in [true, false] {
+            let url = try fixtureURL()
+            let path = url.deletingLastPathComponent().appendingPathComponent("legacy.mkv").path
+            let actualPath = url.deletingLastPathComponent().appendingPathComponent("actual.mkv").path
+            try Data(repeating: 61, count: 1000).write(to: URL(fileURLWithPath: path))
+            let database = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator)
+            let store = LibraryPlaybackStore(pool: database.pool)
+            let plan = LegacyPlaybackSnapshot(defaults: ["pos:" + path: 112, "aid:" + path: 4, "sid:" + path: 0], fileExists: { $0 == path })
+            XCTAssertEqual(try store.importLegacy(plan, now: Date(timeIntervalSince1970: 1000)).imported.count, 3)
+            let targetID = try database.pool.write { db -> Int64 in
+                let legacy = try XCTUnwrap(Int64.fetchOne(db, sql: "SELECT id FROM media_file WHERE rel_path = ?", arguments: [path]))
+                // Exact-ID rows from older history may lack field clocks but
+                // meaningful actual zero-resume/group fields are still real.
+                try db.execute(sql: "INSERT INTO media_file (id,rel_path,added_at) VALUES (99,?,1)", arguments: [actualPath])
+                try db.execute(sql: """
+                    INSERT INTO playback_state(media_file_id,position,duration,watched,play_count,last_played_at,aid,updated_at)
+                    VALUES (99,0,1000,0,4,10,2,12)
+                    """)
+                let source = legacyIsSource ? legacy : 99, target = legacyIsSource ? 99 : legacy
+                try LibraryPlaybackStore.mergePlayback(from: source, into: target, in: db)
+                let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT * FROM playback_state WHERE media_file_id = ?", arguments: [target]))
+                XCTAssertEqual(row["position"] as Double, 0); XCTAssertEqual(row["duration"] as Double, 1000)
+                XCTAssertFalse(row["watched"] as Bool); XCTAssertEqual(row["play_count"] as Int, 4)
+                XCTAssertEqual(row["last_played_at"] as Double, 10); XCTAssertEqual(row["aid"] as Int, 2); XCTAssertEqual(row["sid"] as Int, 0)
+                XCTAssertEqual(row["position_updated_at"] as Double, 10); XCTAssertEqual(row["aid_updated_at"] as Double, 12)
+                XCTAssertEqual(row["sid_updated_at"] as Double, LibraryPlaybackStore.legacyFieldClock)
+                return target
+            }
+            let targetPath = legacyIsSource ? actualPath : path
+            // Real subsequent playback and track choices promote received
+            // fallback values. A later legacy import may not beat these.
+            try store.savePosition(for: targetPath, position: 25, duration: 1000, now: Date(timeIntervalSince1970: 20))
+            try store.saveTrack(for: targetPath, track: .subtitle, id: 0, now: Date(timeIntervalSince1970: 21))
+            try database.pool.read { db in
+                let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT position,position_updated_at,sid,sid_updated_at FROM playback_state WHERE media_file_id = ?", arguments: [targetID]))
+                XCTAssertEqual(row["position"] as Double, 25); XCTAssertEqual(row["position_updated_at"] as Double, 20)
+                XCTAssertEqual(row["sid"] as Int, 0); XCTAssertEqual(row["sid_updated_at"] as Double, 21)
+            }
+        }
+    }
+
+    func testImportingMissingTrackCannotPromoteOldUnclockedPosition() throws {
+        let url = try fixtureURL(), path = url.deletingLastPathComponent().appendingPathComponent("history.mkv").path
+        try Data(repeating: 61, count: 1000).write(to: URL(fileURLWithPath: path))
+        let database = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator)
+        let store = LibraryPlaybackStore(pool: database.pool)
+        try store.savePosition(for: path, position: 100, duration: 1000, now: Date(timeIntervalSince1970: 5))
+        let id = try database.pool.write { db -> Int64 in
+            let id = try XCTUnwrap(Int64.fetchOne(db, sql: "SELECT id FROM media_file WHERE rel_path = ?", arguments: [path]))
+            try db.execute(sql: "UPDATE playback_state SET position_updated_at = NULL,last_played_at = NULL,aid = 2,aid_updated_at = NULL WHERE media_file_id = ?", arguments: [id])
+            return id
+        }
+        let plan = LegacyPlaybackSnapshot(defaults: ["pos:" + path: 99, "sid:" + path: 0], fileExists: { $0 == path })
+        let imported = try store.importLegacy(plan, now: Date(timeIntervalSince1970: 1000))
+        XCTAssertEqual(imported.imported, ["sid:" + path]); XCTAssertEqual(imported.superseded, ["pos:" + path])
+        try database.pool.write { db in
+            let clocks = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT position_updated_at,aid_updated_at,sid_updated_at,updated_at FROM playback_state WHERE media_file_id = ?", arguments: [id]))
+            XCTAssertEqual(clocks["position_updated_at"] as Double, 5); XCTAssertEqual(clocks["aid_updated_at"] as Double, 5)
+            XCTAssertEqual(clocks["sid_updated_at"] as Double, LibraryPlaybackStore.legacyFieldClock); XCTAssertEqual(clocks["updated_at"] as Double, 1000)
+            try db.execute(sql: "INSERT INTO media_file(id,rel_path,added_at) VALUES (99,'/verified-move.mkv',1)")
+            try db.execute(sql: "INSERT INTO playback_state(media_file_id,position,duration,aid,updated_at,position_updated_at,aid_updated_at) VALUES (99,200,1200,3,10,10,10)")
+            try LibraryPlaybackStore.mergePlayback(from: 99, into: id, in: db)
+            let merged = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT position,duration,aid,sid,position_updated_at FROM playback_state WHERE media_file_id = ?", arguments: [id]))
+            XCTAssertEqual(merged["position"] as Double, 200); XCTAssertEqual(merged["duration"] as Double, 1200)
+            XCTAssertEqual(merged["aid"] as Int, 3); XCTAssertEqual(merged["sid"] as Int, 0)
+            XCTAssertEqual(merged["position_updated_at"] as Double, 10)
         }
     }
 

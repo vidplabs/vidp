@@ -43,8 +43,13 @@ public actor LibraryFolderStore {
 
     private let databaseURL: URL?
     private let volumeUUID: @Sendable (URL) throws -> String?
+    private let diskOperations: LibraryDiskOperations
     private var database: LibraryDatabase?
     private var scanActive = false
+    // Only actual successful unlinks enter this in-memory retry queue. A
+    // later scan retries the exact old identity; it must never purge a newer
+    // occupant just because it uses the same filename.
+    private var pendingPermanentPurges: [(file: LibraryDiskPreparedFile, removedAt: Double)] = []
 
     public init(databaseURL: URL? = nil) {
         self.init(databaseURL: databaseURL, volumeUUID: {
@@ -52,9 +57,11 @@ public actor LibraryFolderStore {
         })
     }
 
-    init(databaseURL: URL?, volumeUUID: @escaping @Sendable (URL) throws -> String?) {
+    init(databaseURL: URL?, volumeUUID: @escaping @Sendable (URL) throws -> String?,
+         diskOperations: LibraryDiskOperations = .native) {
         self.databaseURL = databaseURL
         self.volumeUUID = volumeUUID
+        self.diskOperations = diskOperations
     }
 
     private func pool() throws -> DatabasePool {
@@ -212,11 +219,39 @@ public actor LibraryFolderStore {
         public let audio: [String]
         public let subtitles: [String]
         public let duration: Double?
-        public init(audio: [String], subtitles: [String], duration: Double? = nil) {
+        public let width: Int?
+        public let height: Int?
+        public let videoCodec: String?
+        public let hdr: String?
+        public init(audio: [String], subtitles: [String], duration: Double? = nil,
+                    width: Int? = nil, height: Int? = nil, videoCodec: String? = nil, hdr: String? = nil) {
             self.audio = audio
             self.subtitles = subtitles
             self.duration = duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+            self.width = width.flatMap { $0 > 0 ? $0 : nil }
+            self.height = height.flatMap { $0 > 0 ? $0 : nil }
+            self.videoCodec = videoCodec.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+            self.hdr = hdr.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         }
+    }
+
+    /// Playback summary of all eligible registered files belonging to a
+    /// show; ordinary browse still omits missing files and never adds cards.
+    public enum ShowPlaybackStatus: String, Sendable {
+        case new, watched, mixed
+    }
+
+    /// Identity of one indexed file version, unchanged by playback or
+    /// metadata updates and by temporary unavailability.
+    public struct IndexedFileVersion: Hashable, Sendable {
+        public let id: Int64
+        public let folderID: Int64
+        public let relativePath: String
+        public let addedAt: Date
+        public let size: Int64?
+        public let modifiedAt: Double?
+        public let fingerprint: Data?
+        public let resourceID: Data?
     }
 
     public struct IndexedVideo: Identifiable, Sendable {
@@ -225,6 +260,10 @@ public actor LibraryFolderStore {
         public let relativePath: String
         public let title: String
         public let kind: String?
+        /// Registered, non-excluded media identities sharing the exact item.
+        /// Includes retained offline/missing versions, never filename guesses.
+        public let linkedVersionCount: Int
+        public let itemID: Int64?
         public let showTitle: String?
         public let showID: Int64?
         public let seasonNumber: Int?
@@ -242,11 +281,17 @@ public actor LibraryFolderStore {
         public let fileSize: Int64?
         public let fileModifiedAt: Double?
         public let fileFingerprint: Data?
+        public let fileResourceID: Data?
+        public var fileVersion: IndexedFileVersion {
+            .init(id: id, folderID: folderID, relativePath: relativePath, addedAt: addedAt,
+                  size: fileSize, modifiedAt: fileModifiedAt, fingerprint: fileFingerprint, resourceID: fileResourceID)
+        }
         public let trackMetadata: TrackMetadata?
         public let resumePosition: Double?
         public let playbackDuration: Double?
         public let lastPlayedAt: Date?
         public let isWatched: Bool
+        public let showPlaybackStatus: ShowPlaybackStatus?
         public let isContinueWatchingDismissed: Bool
         public let needsReview: Bool
         public let isOnline: Bool
@@ -258,9 +303,84 @@ public actor LibraryFolderStore {
         case show(Int64)
     }
 
-    /// Ordinary browse excludes missing and removed files. Only a currently
-    /// selected known detail may retain its missing rows during scanner grace.
-    public func indexedVideos(includingMissingFor scope: DetailScope? = nil) async throws -> [IndexedVideo] {
+    /// Group actions require an explicit show target. Episode and hero
+    /// actions instead identify the exact media file being displayed.
+    public enum ItemActionTarget: Sendable, Equatable {
+        case video(Int64)
+        case show(Int64)
+    }
+
+    /// Persist an explicit local Other Videos classification, protecting it
+    /// from automatic inference and any future provider matching.
+    public struct ClassificationOverride: Identifiable, Sendable, Equatable {
+        public let id: String
+        public let title: String
+        public let fileCount: Int
+    }
+
+    /// The complete eligible registered selection, captured before consent.
+    /// A later write must match this exact manifest, not merely its count.
+    public struct ClassificationPlan: Sendable {
+        let target: ItemActionTarget
+        let selection: [LibraryManualClassificationStore.Selection]
+        public let title: String
+        public var fileCount: Int { selection.count }
+        public var unavailableCount: Int { selection.filter { $0.state != "present" }.count }
+    }
+
+    public struct ClassificationSelectionChanged: LocalizedError, Sendable {
+        public init() {}
+        public var errorDescription: String? { "The selected files changed. Reopen Not a Movie or Show to confirm the updated selection." }
+    }
+
+    public func prepareClassification(_ target: ItemActionTarget, expected: [IndexedVideo] = []) async throws -> ClassificationPlan? {
+        try await pool().read { db in
+            let plan = try LibraryManualClassificationStore.prepare(target, in: db)
+            // Verify the visible card identities are still represented before
+            // an alert is shown; additional known unavailable members can be
+            // counted explicitly in the complete show manifest.
+            if !expected.isEmpty {
+                let byID = Dictionary(uniqueKeysWithValues: (plan?.selection ?? []).map { ($0.mediaID, $0) })
+                guard expected.allSatisfy({ byID[$0.id]?.matches($0) == true }) else {
+                    throw ClassificationSelectionChanged()
+                }
+            }
+            return plan
+        }
+    }
+
+    @discardableResult
+    public func markNotMovieOrShow(_ plan: ClassificationPlan) async throws -> ClassificationOverride? {
+        try await pool().write { try LibraryManualClassificationStore.markOther(plan, in: $0) }
+    }
+
+    /// Immediate exact-file classification for noninteractive callers only.
+    /// A grouped action must carry a previously prepared confirmation plan.
+    @discardableResult
+    public func markNotMovieOrShow(_ target: ItemActionTarget) async throws -> ClassificationOverride? {
+        guard case .video = target else { throw ClassificationSelectionChanged() }
+        return try await pool().write { db in
+            guard let plan = try LibraryManualClassificationStore.prepare(target, in: db) else { return nil }
+            return try LibraryManualClassificationStore.markOther(plan, in: db)
+        }
+    }
+
+    public func classificationOverrides() async throws -> [ClassificationOverride] {
+        try await pool().read { try LibraryManualClassificationStore.overrides(in: $0) }
+    }
+
+    @discardableResult
+    public func resetOtherClassification(_ id: String) async throws -> Int {
+        try await pool().write { try LibraryManualClassificationStore.resetOther(group: id, in: $0) }
+    }
+
+    /// Ordinary browse excludes missing and removed files. A known detail
+    /// may retain its missing rows during scanner grace. The Library shell
+    /// also requests complete show members in this same index snapshot for
+    /// whole-show metadata and consent, never for additional browse cards.
+    public func indexedVideos(includingMissingFor scope: DetailScope? = nil,
+                              includingMissingShowMembers: Bool = false,
+                              retainingInfoVideoID: Int64? = nil) async throws -> [IndexedVideo] {
         let videoID: Int64?
         let showID: Int64?
         switch scope {
@@ -270,35 +390,60 @@ public actor LibraryFolderStore {
         }
         return try await pool().read { db in
             let rows = try Row.fetchAll(db, sql: """
-                SELECT m.id, m.folder_id, m.rel_path, m.added_at, m.finder_added_at, m.state, i.title, i.kind,
+                WITH linked_versions AS (
+                    SELECT v.item_id, count(*) AS version_count
+                    FROM media_file v JOIN library_folder vf ON vf.id = v.folder_id
+                    WHERE v.item_id IS NOT NULL AND vf.enabled = 1 AND v.user_ignored = 0
+                      AND v.state IN ('present', 'offline', 'missing')
+                    GROUP BY v.item_id
+                    HAVING count(*) > 1
+                ), show_playback AS (
+                    SELECT i.show_id, CASE
+                        WHEN min(coalesce(p.watched, 0)) = 1 THEN 'watched'
+                        WHEN max(coalesce(p.watched, 0)) = 0
+                          AND max(CASE WHEN p.last_played_at IS NOT NULL OR coalesce(p.position, 0) != 0
+                            OR coalesce(p.continue_watching_dismissed_at >= coalesce(p.last_played_at, 0), 0) THEN 1 ELSE 0 END) = 0
+                          THEN 'new' ELSE 'mixed' END AS status
+                    FROM media_file m JOIN library_folder f ON f.id = m.folder_id
+                    JOIN item i ON i.id = m.item_id JOIN show s ON s.id = i.show_id
+                    LEFT JOIN playback_state p ON p.media_file_id = m.id
+                    WHERE \(LibraryManualClassificationStore.eligibleMembership) AND i.kind = 'episode'
+                    GROUP BY i.show_id
+                )
+                SELECT m.id, m.item_id, m.folder_id, m.rel_path, m.added_at, m.finder_added_at, m.state, i.title, i.kind,
+                       coalesce(lv.version_count, 1) AS linked_version_count,
                        i.year, i.genres, i.match_state, i.show_id, i.season_number, i.episode_number, s.title AS show_title,
                        s.year AS show_year, s.genres AS show_genres, m.duration AS media_duration,
-                       m.size, m.mtime, m.fingerprint, m.audio_langs, m.sub_langs,
-                       p.position, p.duration, p.last_played_at, p.watched,
+                       m.size, m.mtime, m.fingerprint, m.file_resource_id, m.audio_langs, m.sub_langs, m.width, m.height, m.video_codec, m.hdr,
+                       p.position, p.duration, p.last_played_at, p.watched, sp.status AS show_playback_status,
                        p.continue_watching_dismissed_at >= coalesce(p.last_played_at, 0) AS continue_watching_dismissed
                 FROM media_file m JOIN library_folder f ON f.id = m.folder_id
                 LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
                 LEFT JOIN playback_state p ON p.media_file_id = m.id
-                WHERE f.enabled = 1 AND (m.state IN ('present', 'offline')
-                    OR (m.state = 'missing' AND (m.id = ? OR (i.kind = 'episode' AND i.show_id = ?))))
+                LEFT JOIN linked_versions lv ON lv.item_id = m.item_id
+                LEFT JOIN show_playback sp ON sp.show_id = i.show_id
+                WHERE \(LibraryManualClassificationStore.eligibleMembership)
+                  AND (m.state IN ('present', 'offline') OR (m.state = 'missing'
+                    AND (m.id = ? OR m.id = ? OR (i.kind = 'episode' AND (i.show_id = ? OR (? AND i.show_id IS NOT NULL))))))
                 ORDER BY m.added_at DESC, m.id DESC
-                """, arguments: [videoID, showID])
+                """, arguments: [videoID, retainingInfoVideoID, showID, includingMissingShowMembers])
             return rows.map { row in
                 let path: String = row["rel_path"]
                 let genres: String? = row["genres"]
                 return IndexedVideo(id: row["id"], folderID: row["folder_id"], relativePath: path,
                     title: (row["title"] as String?) ?? ((path as NSString).lastPathComponent as NSString).deletingPathExtension,
-                    kind: row["kind"], showTitle: row["show_title"], showID: row["show_id"],
+                    kind: row["kind"], linkedVersionCount: row["linked_version_count"], itemID: row["item_id"], showTitle: row["show_title"], showID: row["show_id"],
                     seasonNumber: row["season_number"], episodeNumber: row["episode_number"], year: row["year"], showYear: row["show_year"],
                     addedAt: Date(timeIntervalSince1970: row["added_at"]),
                     finderAddedAt: (row["finder_added_at"] as Double?).map(Date.init(timeIntervalSince1970:)),
                     genres: genres.flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
                     showGenres: (row["show_genres"] as String?).flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? [],
                     mediaDuration: row["media_duration"], fileSize: row["size"], fileModifiedAt: row["mtime"],
-                    fileFingerprint: row["fingerprint"], trackMetadata: Self.decodeTracks(row),
+                    fileFingerprint: row["fingerprint"], fileResourceID: row["file_resource_id"], trackMetadata: Self.decodeTracks(row),
                     resumePosition: row["position"], playbackDuration: row["duration"],
                     lastPlayedAt: (row["last_played_at"] as Double?).map(Date.init(timeIntervalSince1970:)),
                     isWatched: (row["watched"] as Bool?) ?? false,
+                    showPlaybackStatus: (row["show_playback_status"] as String?).flatMap(ShowPlaybackStatus.init(rawValue:)),
                     isContinueWatchingDismissed: (row["continue_watching_dismissed"] as Bool?) ?? false,
                     needsReview: (row["match_state"] as String?) == "needs_review",
                     isOnline: (row["state"] as String) == "present",
@@ -311,16 +456,19 @@ public actor LibraryFolderStore {
         guard let audio: String = row["audio_langs"], let subtitles: String = row["sub_langs"],
               let audioNames = try? JSONDecoder().decode([String].self, from: Data(audio.utf8)),
               let subtitleNames = try? JSONDecoder().decode([String].self, from: Data(subtitles.utf8)) else { return nil }
-        return TrackMetadata(audio: audioNames, subtitles: subtitleNames, duration: row["media_duration"])
+        return TrackMetadata(audio: audioNames, subtitles: subtitleNames, duration: row["media_duration"],
+                             width: row["width"], height: row["height"], videoCodec: row["video_codec"], hdr: row["hdr"])
     }
 
     public func cachedTrackMetadata(for video: IndexedVideo) async throws -> TrackMetadata? {
         try await pool().read { db in
             guard let row = try Row.fetchOne(db, sql: """
-                SELECT m.audio_langs, m.sub_langs, m.duration AS media_duration FROM media_file m JOIN library_folder f ON f.id = m.folder_id
-                WHERE m.id = ? AND m.folder_id = ? AND m.rel_path = ? AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND f.enabled = 1
+                SELECT m.audio_langs, m.sub_langs, m.duration AS media_duration, m.width, m.height, m.video_codec, m.hdr FROM media_file m JOIN library_folder f ON f.id = m.folder_id
+                LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
+                WHERE m.id = ? AND m.folder_id = ? AND m.rel_path = ? AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND m.file_resource_id IS ? AND m.added_at = ? AND f.enabled = 1
+                AND m.user_ignored = 0 AND coalesce(i.user_hidden, 0) = 0 AND coalesce(s.user_hidden, 0) = 0
                 AND m.state IN ('present','offline')
-                """, arguments: [video.id, video.folderID, video.relativePath, video.fileSize, video.fileModifiedAt, video.fileFingerprint]) else { return nil }
+                """, arguments: [video.id, video.folderID, video.relativePath, video.fileSize, video.fileModifiedAt, video.fileFingerprint, video.fileResourceID, video.addedAt.timeIntervalSince1970]) else { return nil }
             return Self.decodeTracks(row)
         }
     }
@@ -331,11 +479,18 @@ public actor LibraryFolderStore {
         let subtitles = String(decoding: try JSONEncoder().encode(tracks.subtitles), as: UTF8.self)
         return try await pool().write { db in
             try db.execute(sql: """
-                UPDATE media_file SET audio_langs = ?, sub_langs = ?, duration = coalesce(?, duration), probed_at = ?
+                UPDATE media_file SET audio_langs = ?, sub_langs = ?, duration = coalesce(?, duration),
+                    width = coalesce(?, width), height = coalesce(?, height), video_codec = coalesce(?, video_codec),
+                    hdr = coalesce(?, hdr), probed_at = ?
                 WHERE id = ? AND folder_id = ? AND rel_path = ? AND size IS ? AND mtime IS ? AND fingerprint IS ?
-                  AND state = 'present' AND EXISTS(SELECT 1 FROM library_folder WHERE id = media_file.folder_id AND enabled = 1)
-                """, arguments: [audio, subtitles, tracks.duration, Date().timeIntervalSince1970, video.id, video.folderID,
-                                    video.relativePath, video.fileSize, video.fileModifiedAt, video.fileFingerprint])
+                  AND file_resource_id IS ? AND added_at = ? AND user_ignored = 0 AND state = 'present'
+                  AND NOT EXISTS (SELECT 1 FROM item i LEFT JOIN show s ON s.id = i.show_id
+                    WHERE i.id = media_file.item_id AND (i.user_hidden = 1 OR s.user_hidden = 1))
+                  AND EXISTS(SELECT 1 FROM library_folder WHERE id = media_file.folder_id AND enabled = 1)
+                """, arguments: [audio, subtitles, tracks.duration, tracks.width, tracks.height, tracks.videoCodec, tracks.hdr,
+                                    Date().timeIntervalSince1970, video.id, video.folderID,
+                                    video.relativePath, video.fileSize, video.fileModifiedAt, video.fileFingerprint,
+                                    video.fileResourceID, video.addedAt.timeIntervalSince1970])
             return db.changesCount == 1
         }
     }
@@ -347,8 +502,12 @@ public actor LibraryFolderStore {
             guard let row = try Row.fetchOne(db, sql: """
                 SELECT f.bookmark, f.is_security_scoped, f.volume_uuid, m.rel_path
                 FROM media_file m JOIN library_folder f ON f.id = m.folder_id
-                WHERE m.id = ? AND m.folder_id = ? AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND f.enabled = 1 AND m.state = 'present'
-                """, arguments: [video.id, video.folderID, video.fileSize, video.fileModifiedAt, video.fileFingerprint]),
+                LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
+                WHERE m.id = ? AND m.folder_id = ? AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND m.file_resource_id IS ? AND m.added_at = ?
+                  AND f.enabled = 1 AND m.user_ignored = 0 AND m.state = 'present'
+                  AND coalesce(i.user_hidden, 0) = 0 AND coalesce(s.user_hidden, 0) = 0
+                """, arguments: [video.id, video.folderID, video.fileSize, video.fileModifiedAt, video.fileFingerprint,
+                                video.fileResourceID, video.addedAt.timeIntervalSince1970]),
                 (row["rel_path"] as String) == video.relativePath else { return nil }
             return (Grant(data: row["bookmark"], scoped: row["is_security_scoped"]), row["volume_uuid"], row["rel_path"])
         }
@@ -365,10 +524,16 @@ public actor LibraryFolderStore {
             let base = root.resolvingSymlinksInPath().standardizedFileURL
             let file = base.appendingPathComponent(relative).resolvingSymlinksInPath().standardizedFileURL
             func matchesVersion() -> Bool {
-                guard let values = try? URL(fileURLWithPath: file.path).resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                guard let values = try? URL(fileURLWithPath: file.path).resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey, .fileResourceIdentifierKey]),
                       values.isRegularFile == true else { return false }
                 guard values.fileSize.map(Int64.init) == video.fileSize,
                       (values.contentModificationDate?.timeIntervalSince1970 ?? 0) == video.fileModifiedAt else { return false }
+                if let resourceID = video.fileResourceID {
+                    let observed: Data?
+                    if let number = values.fileResourceIdentifier as? NSNumber { observed = Data(number.stringValue.utf8) }
+                    else { observed = values.fileResourceIdentifier as? Data }
+                    guard observed == resourceID else { return false }
+                }
                 if let fingerprint = video.fileFingerprint {
                     return LibraryScanWalk.playbackFingerprint(at: file.path) == fingerprint
                 }
@@ -378,13 +543,356 @@ public actor LibraryFolderStore {
             guard let result = inspect(file), !Task.isCancelled, matchesVersion() else { return nil }
             return result
         }
-        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        guard let result = try await withTaskCancellationHandler(operation: {
+            try await task.value
+        }, onCancel: { task.cancel() }) else { return nil }
+        // A visibility change while an already-running read was completing
+        // must not publish its old result after the item is ignored.
+        let stillVisible = try await pool().read { db in
+            try Bool.fetchOne(db, sql: """
+                SELECT EXISTS(SELECT 1 FROM media_file m JOIN library_folder f ON f.id = m.folder_id
+                LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
+                WHERE m.id = ? AND m.folder_id = ? AND m.rel_path = ? AND m.size IS ? AND m.mtime IS ?
+                  AND m.fingerprint IS ? AND m.file_resource_id IS ? AND m.added_at = ?
+                  AND f.enabled = 1 AND m.user_ignored = 0 AND m.state = 'present'
+                  AND coalesce(i.user_hidden, 0) = 0 AND coalesce(s.user_hidden, 0) = 0)
+                """, arguments: [video.id, video.folderID, video.relativePath, video.fileSize, video.fileModifiedAt, video.fileFingerprint,
+                                video.fileResourceID, video.addedAt.timeIntervalSince1970]) == true
+        }
+        return stillVisible ? result : nil
     }
 
     public enum ContinueWatchingAction: Sendable { case remove, markWatched }
 
     /// Remove only the shelf entry, or mark it watched and clear its resume point.
     /// Neither action changes the media file, track preferences or last-played date.
+    // MARK: - Explicit disk removal (separate from reversible Library visibility)
+
+    /// The selected exact file or whole show is frozen before confirmation. A
+    /// missing/offline member (even one omitted from the normal browse grid)
+    /// aborts the entire preflight, without silently narrowing the show scope.
+    public func prepareDiskRemoval(_ target: ItemActionTarget, expected: [IndexedVideo],
+                                   folderPaths: [Int64: String]) throws -> LibraryDiskRemovalPlan {
+        guard !scanActive else { throw FolderError.scanInProgress }
+        let manifest = try diskManifest(target)
+        guard !manifest.isEmpty, manifest.allSatisfy({ $0.state == "present" }) else { throw LibraryDiskActionError.unavailable }
+        guard Set(manifest.map(\.id)) == Set(expected.map(\.id)), manifest.count == expected.count else { throw LibraryDiskActionError.changed }
+        for row in manifest {
+            guard let video = expected.first(where: { $0.id == row.id }), video.isOnline, !video.isMissing,
+                  row.folderID == video.folderID, row.relativePath == video.relativePath,
+                  row.size == video.fileSize, row.mtime == video.fileModifiedAt, row.fingerprint == video.fileFingerprint,
+                  folderPaths[row.folderID] == row.folderPath else { throw LibraryDiskActionError.changed }
+        }
+        return .init(target: target, manifest: manifest, files: try prepareDiskFiles(manifest))
+    }
+
+    /// After confirmation, revalidate the complete immutable membership and
+    /// every physical file before the first mutation. A later runtime failure
+    /// is reported per file; no claim of an atomic batch is made.
+    public func removeDiskFiles(_ plan: LibraryDiskRemovalPlan,
+                                action: LibraryDiskRemovalAction) throws -> LibraryDiskRemovalResult {
+        guard !scanActive else { throw FolderError.scanInProgress }
+        let current = try diskManifest(plan.target)
+        guard current == plan.manifest, try prepareDiskFiles(current) == plan.files else { throw LibraryDiskActionError.changed }
+        var succeeded = 0
+        var receipts: [LibraryTrashReceipt] = []
+        var failures: [String] = []
+        var cleanupFailures: [String] = []
+        var permanentPaths: [String] = []
+        var needsRescan = false
+        for file in plan.files {
+            do {
+                // Multiple registered roots may index the same physical path;
+                // validate every selected record but mutate that path just once.
+                guard let row = file.rows.first else { throw LibraryDiskActionError.unsafePath }
+                let receipt: LibraryTrashReceipt? = try withDiskRoot(row) { root in
+                    try LibraryDiskPath.coordinatedRemoval(file.url, action: action) { item in
+                        let (url, parent) = try LibraryDiskPath.parentAndFile(base: root, relative: row.relativePath)
+                        guard item.standardizedFileURL.path == file.url.path, url.path == file.url.path,
+                              parent == file.parentIdentity,
+                              try LibraryDiskPath.matchesIndex(url, row: row) == file.identity else {
+                            throw LibraryDiskActionError.changed
+                        }
+                        switch action {
+                        case .trash:
+                            let returned = try diskOperations.trash(url)
+                            // A successful Trash may lack a usable receipt on a
+                            // particular volume. Never guess a path from its name.
+                            guard (try? LibraryDiskPath.fileIdentity(url)) != file.identity else { throw LibraryDiskActionError.noResult }
+                            guard let returned else { return nil }
+                            guard returned.path != url.path else { throw LibraryDiskActionError.noResult }
+                            let actual = try LibraryDiskPath.fileIdentity(returned)
+                            guard actual == file.identity else {
+                                // A conflicting writer may have replaced the
+                                // path during the move. Put the unexpected file
+                                // back only if its original slot is still free.
+                                if try LibraryDiskPath.isAbsent(url) { try diskOperations.restore(returned, url) }
+                                throw LibraryDiskActionError.changed
+                            }
+                            let exact = returned.standardizedFileURL.resolvingSymlinksInPath()
+                            return .init(file: file, trashedURL: exact)
+                        case .permanent:
+                            try deleteExactDiskFile(url, identity: file.identity)
+                            return nil
+                        }
+                    }
+                }
+                succeeded += 1
+                if let receipt { receipts.append(receipt) }
+                // Never misreport an already successful filesystem operation
+                // because indexing failed afterward. Trash retains history;
+                // explicit permanent removal purges only the exact file.
+                if action == .permanent {
+                    permanentPaths.append(file.url.path)
+                    let removedAt = Date().timeIntervalSince1970
+                    do { try purgePermanentDiskFile(file, removedAt: removedAt) }
+                    catch {
+                        // Retrying a transient SQLite failure is safe: version
+                        // checks prevent purging any new path occupant.
+                        do { try purgePermanentDiskFile(file, removedAt: removedAt) }
+                        catch {
+                            pendingPermanentPurges.append((file, removedAt))
+                            cleanupFailures.append("\(file.url.lastPathComponent): file deleted, but Library history cleanup failed (\(error.localizedDescription)). Rescan while Vidp is open to retry; do not assume history was removed.")
+                        }
+                    }
+                } else if (try? updateDiskIndex(file, missing: true)) != true { needsRescan = true }
+            } catch {
+                failures.append("\(file.url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        return .init(requestedCount: plan.fileCount, succeededCount: succeeded, trashReceipts: receipts,
+                     failures: failures, cleanupFailures: cleanupFailures, permanentlyDeletedPaths: permanentPaths,
+                     needsRescan: needsRescan)
+    }
+
+    /// Stage the directory entry by an exclusive same-directory rename before
+    /// unlinking. This avoids deleting a different inode if another writer
+    /// substitutes the original name between the final check and unlink.
+    /// Unexpected entries are put back exclusively or explicitly reported;
+    /// never recursively delete, overwrite, or fall back to another path.
+    private func deleteExactDiskFile(_ source: URL, identity: LibraryDiskFileIdentity) throws {
+        let staged = source.deletingLastPathComponent().appendingPathComponent(".vidp-delete-\(UUID().uuidString)")
+        try diskOperations.restore(source, staged)
+        do {
+            guard try LibraryDiskPath.fileIdentity(staged) == identity else { throw LibraryDiskActionError.changed }
+            try diskOperations.delete(staged)
+            guard try LibraryDiskPath.isAbsent(staged) else { throw LibraryDiskActionError.noResult }
+        } catch {
+            // If unlink did not happen, safely restore the precise staged
+            // entry. A newly occupied source slot is never overwritten.
+            if (try? LibraryDiskPath.isAbsent(staged)) == false {
+                guard (try? LibraryDiskPath.isAbsent(source)) == true else {
+                    throw LibraryDiskActionError.recoveryRequired(staged.path)
+                }
+                do { try diskOperations.restore(staged, source) }
+                catch { throw LibraryDiskActionError.recoveryRequired(staged.path) }
+            }
+            throw error
+        }
+    }
+
+    /// Undo only successfully trashed exact-file receipts. A collision, moved
+    /// or replaced Trash entry, unavailable grant or changed parent fails
+    /// visibly; the outstanding receipt remains available to retry.
+    public func restoreTrashedFiles(_ receipts: [LibraryTrashReceipt]) throws -> LibraryTrashRestoreResult {
+        guard !scanActive else { throw FolderError.scanInProgress }
+        var restored = 0
+        var remaining: [LibraryTrashReceipt] = []
+        var failures: [String] = []
+        var needsRescan = false
+        for receipt in receipts {
+            let file = receipt.file
+            do {
+                guard let original = file.rows.first else { throw LibraryDiskActionError.unavailableDestination }
+                let row = try currentRestoreGrant(original)
+                try withDiskRoot(row) { root in
+                    try LibraryDiskPath.coordinatedRestore(receipt.trashedURL, file.url) { from, to in
+                        let (url, parent) = try LibraryDiskPath.parentAndFile(base: root, relative: row.relativePath)
+                        guard to.standardizedFileURL.path == file.url.path, url.path == file.url.path,
+                              parent == file.parentIdentity,
+                              from.standardizedFileURL.resolvingSymlinksInPath().path == receipt.trashedURL.path,
+                              from.standardizedFileURL.path == receipt.trashedURL.path else { throw LibraryDiskActionError.unavailableDestination }
+                        guard try LibraryDiskPath.isAbsent(url) else { throw LibraryDiskActionError.collision }
+                        guard try LibraryDiskPath.fileIdentity(from) == file.identity else { throw LibraryDiskActionError.changed }
+                        if let fingerprint = original.fingerprint {
+                            guard LibraryScanWalk.playbackFingerprint(at: from.path) == fingerprint else { throw LibraryDiskActionError.changed }
+                        }
+                        try diskOperations.restore(from, url)
+                    }
+                }
+                restored += 1
+                if (try? updateDiskIndex(file, missing: false)) != true { needsRescan = true }
+            } catch {
+                remaining.append(receipt)
+                failures.append("\(file.url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        return .init(restoredCount: restored, remaining: remaining, failures: failures, needsRescan: needsRescan)
+    }
+
+    private func diskManifest(_ target: ItemActionTarget) throws -> [LibraryDiskIndexEntry] {
+        let predicate: String
+        let id: Int64
+        switch target {
+        case .video(let videoID): predicate = "m.id = ?"; id = videoID
+        case .show(let showID): predicate = "i.kind = 'episode' AND i.show_id = ?"; id = showID
+        }
+        return try pool().read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT m.id, m.folder_id, m.rel_path, m.state, m.size, m.mtime, m.fingerprint, m.file_resource_id,
+                       f.last_known_path, f.bookmark, f.is_security_scoped, f.volume_uuid
+                FROM media_file m JOIN library_folder f ON f.id = m.folder_id
+                LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
+                WHERE \(predicate) AND f.enabled = 1 AND m.user_ignored = 0
+                  AND coalesce(i.user_hidden, 0) = 0 AND coalesce(s.user_hidden, 0) = 0
+                  AND m.state IN ('present', 'offline', 'missing')
+                ORDER BY m.id
+                """, arguments: [id]).map { row in
+                    .init(id: row["id"], folderID: row["folder_id"], relativePath: row["rel_path"],
+                          folderPath: row["last_known_path"], bookmark: row["bookmark"], scoped: row["is_security_scoped"],
+                          volume: row["volume_uuid"], state: row["state"], size: row["size"], mtime: row["mtime"],
+                          fingerprint: row["fingerprint"], resourceID: row["file_resource_id"])
+                }
+        }
+    }
+
+    private func withDiskRoot<T>(_ row: LibraryDiskIndexEntry, perform: (URL) throws -> T) throws -> T {
+        let grant = Grant(data: row.bookmark, scoped: row.scoped)
+        let (root, _) = try grant.resolve()
+        let accessing = root.startAccessingSecurityScopedResource()
+        defer { if accessing { root.stopAccessingSecurityScopedResource() } }
+        let base = root.standardizedFileURL.resolvingSymlinksInPath()
+        guard base.path == row.folderPath, FileManager.default.isReadableFile(atPath: base.path) else {
+            throw LibraryDiskActionError.unavailable
+        }
+        if let volume = row.volume, try volumeUUID(root) != volume { throw LibraryDiskActionError.unavailable }
+        return try perform(base)
+    }
+
+    private func prepareDiskFiles(_ manifest: [LibraryDiskIndexEntry]) throws -> [LibraryDiskPreparedFile] {
+        var files: [LibraryDiskPreparedFile] = []
+        for row in manifest {
+            guard row.state == "present" else { throw LibraryDiskActionError.unavailable }
+            let prepared = try withDiskRoot(row) { root in
+                let (url, parent) = try LibraryDiskPath.parentAndFile(base: root, relative: row.relativePath)
+                guard FileManager.default.isWritableFile(atPath: url.deletingLastPathComponent().path) else {
+                    throw LibraryDiskActionError.unavailable
+                }
+                return LibraryDiskPreparedFile(rows: [row], url: url, identity: try LibraryDiskPath.matchesIndex(url, row: row), parentIdentity: parent)
+            }
+            if let index = files.firstIndex(where: { $0.url.path == prepared.url.path }) {
+                let previous = files[index]
+                guard previous.identity == prepared.identity, previous.parentIdentity == prepared.parentIdentity else { throw LibraryDiskActionError.changed }
+                files[index] = .init(rows: previous.rows + [row], url: previous.url, identity: previous.identity, parentIdentity: previous.parentIdentity)
+            } else { files.append(prepared) }
+        }
+        return files
+    }
+
+    private func currentRestoreGrant(_ original: LibraryDiskIndexEntry) throws -> LibraryDiskIndexEntry {
+        try pool().read { db in
+            guard let row = try Row.fetchOne(db, sql: """
+                SELECT last_known_path, bookmark, is_security_scoped, volume_uuid FROM library_folder
+                WHERE id = ? AND enabled = 1
+                """, arguments: [original.folderID]), (row["last_known_path"] as String) == original.folderPath,
+                (row["volume_uuid"] as String?) == original.volume else { throw LibraryDiskActionError.unavailableDestination }
+            return .init(id: original.id, folderID: original.folderID, relativePath: original.relativePath,
+                         folderPath: original.folderPath, bookmark: row["bookmark"], scoped: row["is_security_scoped"],
+                         volume: original.volume, state: original.state, size: original.size, mtime: original.mtime,
+                         fingerprint: original.fingerprint, resourceID: original.resourceID)
+        }
+    }
+
+    /// The physical file has already been permanently unlinked. Remove only
+    /// its proven database identities (including aliases of the same path),
+    /// their cascaded playback/binding rows and *safe* orphan logical records.
+    private func purgePermanentDiskFile(_ file: LibraryDiskPreparedFile, removedAt: Double) throws {
+        guard let row = file.rows.first else { throw LibraryDiskActionError.unsafePath }
+        try pool().write { db in
+            // A concurrently rescanned same pathname with a different resource
+            // identity must never be purged. Overlapping roots and a verified
+            // standalone duplicate of this exact path are the only extensions
+            // beyond the selected IDs; independent linked copies stay intact.
+            let matches = try Row.fetchAll(db, sql: """
+                SELECT m.id, m.item_id FROM media_file m LEFT JOIN library_folder f ON f.id = m.folder_id
+                WHERE m.added_at <= ? AND ((m.folder_id IS NOT NULL AND
+                    (CASE WHEN f.last_known_path = '/' THEN '/' ELSE f.last_known_path || '/' END) || m.rel_path = ?
+                    AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ?
+                    AND (m.file_resource_id IS ? OR m.file_resource_id IS NULL OR ? IS NULL))
+                  OR (m.folder_id IS NULL AND m.rel_path = ? AND m.fingerprint = ?))
+                """, arguments: [removedAt, file.url.path, row.size, row.mtime, row.fingerprint, row.resourceID, row.resourceID,
+                                   file.url.path, row.fingerprint])
+            let ids = matches.map { $0["id"] as Int64 }
+            let itemIDs = Set(matches.compactMap { $0["item_id"] as Int64? })
+            let revision = try LibraryPlaybackStore.nextObservationRevision(in: db)
+            try db.execute(sql: """
+                INSERT INTO permanent_removal_path_epoch(path_hash, revision) VALUES (?, ?)
+                ON CONFLICT(path_hash) DO UPDATE SET revision = excluded.revision
+                WHERE excluded.revision > permanent_removal_path_epoch.revision
+                """, arguments: [LibraryPlaybackStore.permanentRemovalPathKey(file.url.path), revision])
+            // Drop the old observed content fingerprint, not a newer one from
+            // another session. A future scan/open can observe a new file here.
+            if let fingerprint = row.fingerprint {
+                try db.execute(sql: "DELETE FROM playback_path_identity WHERE path = ? AND fingerprint = ?", arguments: [file.url.path, fingerprint])
+            }
+            for id in ids {
+                try db.execute(sql: """
+                    INSERT OR IGNORE INTO permanent_removal_revoked_binding(token)
+                    SELECT token FROM media_playback_binding WHERE media_file_id = ?
+                    """, arguments: [id])
+                // Foreign-key cascades remove playback state and active binding
+                // rows; all media cache columns live on this same media_file.
+                try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [id])
+            }
+            var affectedShows: Set<Int64> = []
+            for itemID in itemIDs {
+                if let item = try Row.fetchOne(db, sql: "SELECT show_id, season_number FROM item WHERE id = ?", arguments: [itemID]) {
+                    let showID: Int64? = item["show_id"]
+                    let season: Int? = item["season_number"]
+                    try db.execute(sql: "DELETE FROM item WHERE id = ? AND NOT EXISTS(SELECT 1 FROM media_file WHERE item_id = ?)", arguments: [itemID, itemID])
+                    if db.changesCount > 0, let showID {
+                        affectedShows.insert(showID)
+                        if let season {
+                            try db.execute(sql: """
+                                DELETE FROM season WHERE show_id = ? AND number = ?
+                                  AND EXISTS(SELECT 1 FROM show WHERE id = ? AND provider IS NULL AND local_group_key IS NOT NULL)
+                                  AND NOT EXISTS(SELECT 1 FROM item WHERE show_id = ? AND season_number = ?)
+                                """, arguments: [showID, season, showID, showID, season])
+                        }
+                    }
+                }
+            }
+            for showID in affectedShows {
+                try db.execute(sql: "DELETE FROM show WHERE id = ? AND NOT EXISTS(SELECT 1 FROM item WHERE show_id = ?)", arguments: [showID, showID])
+            }
+            if !ids.isEmpty { try LibrarySchema.rebuildSearchIndex(in: db) }
+        }
+    }
+
+    private func retryPermanentPurges() throws {
+        while let pending = pendingPermanentPurges.first {
+            try purgePermanentDiskFile(pending.file, removedAt: pending.removedAt)
+            pendingPermanentPurges.removeFirst()
+        }
+    }
+
+    private func updateDiskIndex(_ file: LibraryDiskPreparedFile, missing: Bool) throws -> Bool {
+        guard let row = file.rows.first else { return false }
+        return try pool().write { db in
+            // One physical path can be registered under overlapping roots.
+            // Change availability only for the exact matching indexed version.
+            // Leave every playback/metadata/user-decision field untouched.
+            try db.execute(sql: """
+                UPDATE media_file SET state = ?, missing_since = CASE WHEN ? THEN coalesce(missing_since, ?) ELSE NULL END
+                WHERE id IN (SELECT m.id FROM media_file m JOIN library_folder f ON f.id = m.folder_id
+                    WHERE (CASE WHEN f.last_known_path = '/' THEN '/' ELSE f.last_known_path || '/' END) || m.rel_path = ?
+                      AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND f.enabled = 1 AND m.state = ?)
+                """, arguments: [missing ? "missing" : "present", missing, Date().timeIntervalSince1970,
+                                   file.url.path, row.size, row.mtime, row.fingerprint, missing ? "present" : "missing"])
+            return db.changesCount > 0
+        }
+    }
+
     public func updateContinueWatching(_ id: Int64, action: ContinueWatchingAction, now: Date = Date()) async throws {
         let timestamp = now.timeIntervalSince1970
         try await pool().write { db in
@@ -405,41 +913,159 @@ public actor LibraryFolderStore {
         }
     }
 
-    /// Apply a confirmed portrait selection atomically, retaining playback
-    /// history and track preferences just as the existing single-item action does.
+    /// Complete whole-show playback confirmation, including registered
+    /// unavailable files. Only this immutable selection may be applied.
+    public struct ShowWatchedPlan: Sendable {
+        let showID: Int64
+        let members: [LibraryShowWatchedStore.Member]
+        public let title: String
+        public var fileCount: Int { members.count }
+        public var unavailableCount: Int { members.filter { $0.identity.state != "present" }.count }
+        public var seasonCount: Int { Set(members.compactMap(\.season)).count }
+        public var nextWatched: Bool { !members.allSatisfy(\.watched) }
+    }
+
+    public struct ShowWatchedSelectionChanged: LocalizedError, Sendable {
+        public init() {}
+        public var errorDescription: String? { "The show's files or watched state changed. Reopen Mark All Episodes to confirm the updated selection." }
+    }
+
+    public func prepareShowWatched(_ showID: Int64, expected: [IndexedVideo], nextWatched: Bool) async throws -> ShowWatchedPlan {
+        try await pool().read { db in
+            guard let plan = try LibraryShowWatchedStore.prepare(showID, in: db),
+                  plan.nextWatched == nextWatched else { throw ShowWatchedSelectionChanged() }
+            let byID = Dictionary(uniqueKeysWithValues: plan.members.map { ($0.identity.mediaID, $0) })
+            guard !expected.isEmpty, expected.allSatisfy({ video in
+                guard let member = byID[video.id] else { return false }
+                return member.identity.matches(video) && member.watched == video.isWatched
+            }) else { throw ShowWatchedSelectionChanged() }
+            return plan
+        }
+    }
+
+    public func setShowWatched(_ plan: ShowWatchedPlan, now: Date = Date()) async throws {
+        try await pool().write { db in
+            guard let current = try LibraryShowWatchedStore.prepare(plan.showID, in: db),
+                  current.members == plan.members, current.title == plan.title,
+                  current.nextWatched == plan.nextWatched else { throw ShowWatchedSelectionChanged() }
+            try Self.setWatched(Set(plan.members.map { $0.identity.mediaID }), watched: plan.nextWatched, now: now, in: db)
+        }
+    }
+
+    /// Apply an exact-file selection atomically, retaining playback
+    /// history and track preferences.
     public func setWatched(_ ids: [Int64], watched: Bool, now: Date = Date()) async throws {
-        let timestamp = now.timeIntervalSince1970
         let unique = Set(ids)
         guard !unique.isEmpty else { return }
-        try await pool().write { db in
-            for id in unique {
-                try db.execute(sql: """
-                    INSERT INTO playback_state (media_file_id, position, watched, updated_at, position_updated_at)
-                    SELECT id, 0, ?, ?, ? FROM media_file WHERE id = ?
-                    ON CONFLICT(media_file_id) DO UPDATE SET position = 0, watched = excluded.watched,
-                        updated_at = excluded.updated_at, position_updated_at = excluded.position_updated_at
-                    """, arguments: [watched, timestamp, timestamp, id])
-            }
+        try await pool().write { db in try Self.setWatched(unique, watched: watched, now: now, in: db) }
+    }
+
+    private static func setWatched(_ ids: Set<Int64>, watched: Bool, now: Date, in db: Database) throws {
+        let timestamp = now.timeIntervalSince1970
+        for id in ids {
+            try db.execute(sql: """
+                INSERT INTO playback_state (media_file_id, position, watched, updated_at, position_updated_at)
+                SELECT id, 0, ?, ?, ? FROM media_file WHERE id = ?
+                ON CONFLICT(media_file_id) DO UPDATE SET position = 0, watched = excluded.watched,
+                    updated_at = excluded.updated_at, position_updated_at = excluded.position_updated_at
+                """, arguments: [watched, timestamp, timestamp, id])
+        }
+    }
+
+    /// Set or clear the explicit ignore decision for one registered media
+    /// row, not the current occupant at a path. False means no change
+    /// (unknown/unregistered ID, or already in this state).
+    @discardableResult
+    public func setUserIgnored(mediaID: Int64, ignored: Bool) throws -> Bool {
+        try pool().write { db in
+            try LibraryItemVisibilityStore.setIgnored(mediaID: mediaID, ignored: ignored, in: db)
+        }
+    }
+
+    /// Independent visibility decisions for exact files, logical items, and
+    /// complete show groups. A restore affects only the selected marker.
+    public struct VisibilityEntry: Identifiable, Sendable, Equatable {
+        public enum ID: Hashable, Sendable {
+            case file(Int64)
+            case item(Int64)
+            case show(Int64)
+        }
+
+        public enum Availability: String, Sendable, Equatable {
+            case online, offline, missing, unregistered
+        }
+
+        public let id: ID
+        public let title: String
+        public let availability: Availability
+        public let filename: String?
+        public let type: String?
+        public let folderName: String?
+
+        public init(id: ID, title: String, availability: Availability, filename: String? = nil,
+                    type: String? = nil, folderName: String? = nil) {
+            self.id = id
+            self.title = title
+            self.availability = availability
+            self.filename = filename
+            self.type = type
+            self.folderName = folderName
+        }
+    }
+
+    /// Hide or restore the logical item behind a registered media ID, or a
+    /// complete show group. Shared items are actual metadata relationships;
+    /// similar filenames are never used as proof of a shared item.
+    @discardableResult
+    public func setLibraryHidden(_ target: ItemActionTarget, hidden: Bool) throws -> Bool {
+        try pool().write { db in
+            try LibraryItemVisibilityStore.setHidden(target, hidden: hidden, in: db)
+        }
+    }
+
+    /// Lists independently restorable markers, including identities
+    /// temporarily off disk or detached from their registered folders.
+    public func libraryVisibilityEntries() throws -> [VisibilityEntry] {
+        let availableFolders = Set(try folders().filter(\.isAvailable).map(\.id))
+        return try pool().read { db in
+            try LibraryItemVisibilityStore.entries(availableFolders: availableFolders, in: db)
+        }
+    }
+
+    @discardableResult
+    public func restoreLibraryVisibility(_ entry: VisibilityEntry.ID) throws -> Bool {
+        try pool().write { db in
+            try LibraryItemVisibilityStore.restore(entry, in: db)
         }
     }
 
     public func videoCount(for id: Int64) async throws -> Int {
-        let saved = try await pool().read { db -> (Grant, String?)? in
+        let saved = try await pool().read { db -> (Grant, String?, [String: Data])? in
             guard let row = try Row.fetchOne(db, sql: """
                 SELECT bookmark, is_security_scoped, volume_uuid FROM library_folder WHERE id = ? AND enabled = 1
                 """, arguments: [id]) else { return nil }
-            return (Grant(data: row["bookmark"], scoped: row["is_security_scoped"]), row["volume_uuid"])
+            let hidden = try Row.fetchAll(db, sql: """
+                SELECT m.rel_path, m.fingerprint FROM media_file m
+                LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
+                WHERE m.folder_id = ? AND m.fingerprint IS NOT NULL
+                  AND (m.user_ignored = 1 OR i.user_hidden = 1 OR s.user_hidden = 1)
+                """, arguments: [id])
+            let fingerprints: [String: Data] = Dictionary(uniqueKeysWithValues: hidden.map {
+                ($0["rel_path"], $0["fingerprint"])
+            })
+            return (Grant(data: row["bookmark"], scoped: row["is_security_scoped"]), row["volume_uuid"], fingerprints)
         }
-        guard let (grant, expectedVolume) = saved else { return 0 }
+        guard let (grant, expectedVolume, ignoredFingerprints) = saved else { return 0 }
         let (url, _) = try grant.resolve()
         let identify = volumeUUID
         let count = Task.detached(priority: .utility) {
-            try Self.countVideos(at: url, expectedVolume: expectedVolume, identify: identify)
+            try Self.countVideos(at: url, expectedVolume: expectedVolume, ignoredFingerprints: ignoredFingerprints, identify: identify)
         }
         return try await withTaskCancellationHandler { try await count.value } onCancel: { count.cancel() }
     }
 
-    private static func countVideos(at url: URL, expectedVolume: String?, identify: (URL) throws -> String?) throws -> Int {
+    private static func countVideos(at url: URL, expectedVolume: String?, ignoredFingerprints: [String: Data],
+                                    identify: (URL) throws -> String?) throws -> Int {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         if let expectedVolume, try identify(url) != expectedVolume { throw FolderError.volumePathConflict }
@@ -449,12 +1075,31 @@ public actor LibraryFolderStore {
                                                            options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
             throw FolderError.notFolder
         }
+        // Match the scanner's original and realpath prefixes. URL's
+        // standardizedFileURL can collapse /private/var to /var while the
+        // enumerator returns the original real filesystem spelling.
+        let original = url.path
+        let canonical = url.withUnsafeFileSystemRepresentation { path -> String in
+            guard let path, let resolved = realpath(path, nil) else { return original }
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+        let roots = [original, canonical].map { $0.hasSuffix("/") ? $0 : $0 + "/" }
         var count = 0
         for case let file as URL in entries {
             try Task.checkCancellation()
             guard extensions.contains(file.pathExtension.lowercased()),
                   let info = try? file.resourceValues(forKeys: keys),
                   info.isRegularFile == true, info.isSymbolicLink != true else { continue }
+            if !ignoredFingerprints.isEmpty,
+               let prefix = roots.first(where: { file.path.hasPrefix($0) }),
+               let ignored = ignoredFingerprints[String(file.path.dropFirst(prefix.count))] {
+                // A new file at a previously ignored path is countable when
+                // its own observed fingerprint proves it is a replacement.
+                // An unreadable candidate cannot prove a different occupant.
+                let observed = LibraryScanWalk.playbackFingerprint(at: file.path)
+                if observed == nil || observed == ignored { continue }
+            }
             count += 1
         }
         return count
@@ -467,6 +1112,7 @@ public actor LibraryFolderStore {
 
     public func scan(_ folderID: Int64? = nil, control: LibraryScanControl = LibraryScanControl()) async throws -> ScanReport {
         guard !scanActive else { throw FolderError.scanInProgress }
+        try retryPermanentPurges()
         scanActive = true
         defer { scanActive = false }
         _ = try folders()
@@ -528,8 +1174,12 @@ public actor LibraryFolderStore {
                                                 arguments: [id]) else { return }
             let files = try Row.fetchAll(db, sql: """
                 SELECT m.id, m.rel_path, m.fingerprint, m.item_id, p.media_file_id AS history_id,
+                    m.user_visibility_updated_at IS NOT NULL AS has_visibility_decision,
+                    (i.user_visibility_updated_at IS NOT NULL OR s.user_visibility_updated_at IS NOT NULL) AS has_item_visibility_decision,
                     EXISTS(SELECT 1 FROM media_playback_binding b WHERE b.media_file_id = m.id) AS has_binding
-                FROM media_file m LEFT JOIN playback_state p ON p.media_file_id = m.id WHERE m.folder_id = ?
+                FROM media_file m LEFT JOIN playback_state p ON p.media_file_id = m.id
+                LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
+                WHERE m.folder_id = ?
                 """, arguments: [id])
             let shows = try Int64.fetchAll(db, sql: """
                 SELECT DISTINCT i.show_id FROM item i JOIN media_file m ON m.item_id = i.id
@@ -543,7 +1193,9 @@ public actor LibraryFolderStore {
                 let historyID: Int64? = file["history_id"]
                 let itemID: Int64? = file["item_id"]
                 let hasBinding: Bool = file["has_binding"]
-                guard historyID != nil || hasBinding || itemID != nil else {
+                let hasVisibilityDecision: Bool = file["has_visibility_decision"]
+                let hasItemVisibilityDecision: Bool = file["has_item_visibility_decision"]
+                guard historyID != nil || hasBinding || itemID != nil || hasVisibilityDecision || hasItemVisibilityDecision else {
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                     continue
                 }
@@ -561,7 +1213,7 @@ public actor LibraryFolderStore {
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                     continue
                 }
-                guard historyID != nil || hasBinding else {
+                guard historyID != nil || hasBinding || hasVisibilityDecision || hasItemVisibilityDecision else {
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                     continue
                 }
@@ -569,23 +1221,28 @@ public actor LibraryFolderStore {
                     SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? AND fingerprint = ?
                     ORDER BY playback_detached, id LIMIT 1
                     """, arguments: [absolute, fingerprint]) {
-                    try LibraryPlaybackStore.mergePlayback(from: fileID, into: standalone, in: db)
+                    if hasVisibilityDecision || hasItemVisibilityDecision {
+                        try LibraryScanIndex.absorbPlayback(from: fileID, into: standalone, in: db)
+                    } else {
+                        try LibraryPlaybackStore.mergePlayback(from: fileID, into: standalone, in: db)
+                    }
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                 } else {
                     try db.execute(sql: """
-                        UPDATE media_file SET folder_id = NULL, item_id = NULL, rel_path = ?, state = 'present',
-                            missing_since = NULL, playback_detached = 1 WHERE id = ?
-                        """, arguments: [absolute, fileID])
+                        UPDATE media_file SET folder_id = NULL,
+                            item_id = CASE WHEN ? THEN item_id ELSE NULL END,
+                            rel_path = ?, state = 'present', missing_since = NULL, playback_detached = 1 WHERE id = ?
+                        """, arguments: [hasVisibilityDecision || hasItemVisibilityDecision, absolute, fileID])
                 }
             }
             for item in affected {
-                try db.execute(sql: "DELETE FROM item WHERE id = ? AND NOT EXISTS (SELECT 1 FROM media_file WHERE item_id = ?)",
+                try db.execute(sql: "DELETE FROM item WHERE id = ? AND user_hidden = 0 AND user_visibility_updated_at IS NULL AND NOT EXISTS (SELECT 1 FROM media_file WHERE item_id = ?)",
                                arguments: [item, item])
             }
             try db.execute(sql: "DELETE FROM library_folder WHERE id = ?", arguments: [id])
             if !affected.isEmpty {
                 for show in shows {
-                    try db.execute(sql: "DELETE FROM show WHERE id = ? AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = ?)",
+                    try db.execute(sql: "DELETE FROM show WHERE id = ? AND user_hidden = 0 AND user_visibility_updated_at IS NULL AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = ?)",
                                    arguments: [show, show])
                 }
                 try LibrarySchema.rebuildSearchIndex(in: db)

@@ -37,14 +37,13 @@ final class LibraryV2RenderingTests: XCTestCase {
     }
 
     @MainActor
-    func testDetailFactsAlignShortColumnsWithWrappedSubtitles() throws {
+    func testDetailFactsAlignShortColumnsWithEllipsizedValues() throws {
         func field(_ text: String, color: Color) -> some View {
-            Text(text).font(.system(size: 12))
-                .fixedSize(horizontal: false, vertical: true)
+            LibraryDetailFacts.factValue(text, scheme: .dark)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(color)
         }
-        let grid = LazyVGrid(columns: LibraryDetailFacts.columns(series: true, windowWidth: 1220),
+        let grid = LazyVGrid(columns: LibraryDetailFacts.columns(windowWidth: 1220),
                              alignment: .leading, spacing: 12) {
             field("Audio: English", color: Color(red: 1, green: 0, blue: 0))
             field("Subtitles: English, Hindi, French, Spanish, Japanese, Mandarin Chinese, Italian, Portuguese", color: Color(red: 0, green: 1, blue: 0))
@@ -68,10 +67,88 @@ final class LibraryV2RenderingTests: XCTestCase {
         XCTAssertNotNil(file.first)
         XCTAssertEqual(audio.first, subtitles.first)
         XCTAssertEqual(file.first, subtitles.first)
-        XCTAssertGreaterThan(subtitles.count, audio.count, "The subtitle field really wraps to a taller natural row")
-        XCTAssertGreaterThan(subtitles.count, file.count)
-        XCTAssertEqual(LibraryDetailFacts.columns(series: true, windowWidth: 760).count, 1)
-        XCTAssertEqual(LibraryDetailFacts.columns(series: false, windowWidth: 760).count, 2)
+        XCTAssertEqual(subtitles.count, audio.count, "Overflowing subtitles stay exactly one line")
+        XCTAssertEqual(subtitles.count, file.count)
+        XCTAssertEqual(LibraryDetailFacts.columns(windowWidth: 760).count, 1)
+        XCTAssertEqual(LibraryDetailFacts.columns(windowWidth: 899).count, 1)
+        XCTAssertEqual(LibraryDetailFacts.columns(windowWidth: 900).count, 3)
+        XCTAssertEqual(LibraryDetailFacts.columns(windowWidth: 1220).map(\.spacing), [40, 40, 40])
+    }
+
+    @MainActor
+    func testUnifiedDetailFactsRenderAndPreserveKnownFields() async throws {
+        let movieFile = LibraryDisplayMetadata.fileInfo(relativePath: "Example Movie.mkv", fileSize: 2_400_000_000, folderPath: "/Volumes/QA")
+        let episodeFile = LibraryDisplayMetadata.fileInfo(relativePath: "Show/Season 1/Episode.mp4", fileSize: 1_234_567, folderPath: "/Volumes/QA")
+        let tracks = LibraryTrackDetails(audio: ["English", "Hindi"], subtitles: ["English", "French", "Spanish", "Japanese", "Mandarin Chinese", "Italian", "Portuguese"])
+        for file in [movieFile, episodeFile] {
+            XCTAssertEqual(LibraryDetailFacts.fields(fileInfo: file, tracks: tracks), [
+                .init(label: "Audio", value: "English, Hindi"),
+                .init(label: "Subtitles", value: tracks.subtitles.joined(separator: ", ")),
+                .init(label: "File", value: file.joined(separator: " · "))
+            ])
+        }
+        XCTAssertEqual(LibraryDetailFacts.fields(fileInfo: ["MP4", "/Volumes/QA"], tracks: nil),
+                       [.init(label: "File", value: "MP4 · /Volumes/QA")])
+        XCTAssertEqual(LibraryDetailFacts.fields(fileInfo: [], tracks: .init(audio: [], subtitles: ["English"])),
+                       [.init(label: "Subtitles", value: "English")])
+        XCTAssertTrue(LibraryDetailFacts.fields(fileInfo: [], tracks: nil).isEmpty)
+
+        for (name, file) in [("movie", movieFile), ("episode", episodeFile)] {
+            for windowWidth: CGFloat in [1220, 760] {
+                let inset = LibrarySpacing.contentInset(forWindowWidth: windowWidth)
+                let contentWidth = windowWidth - 220
+                let component = LibraryDetailFacts(fileInfo: file, tracks: tracks)
+                    .environment(\.libraryWindowWidth, windowWidth)
+                    .environment(\.libraryContentInset, inset)
+                try await render(component, width: contentWidth, height: 260, mode: .dark,
+                                 name: "unified-detail-\(name)-\(Int(windowWidth))")
+            }
+        }
+    }
+
+    @MainActor
+    func testUnifiedDetailFactsSingleLineAtWideAndNarrowWidths() async throws {
+        let longLanguages = Array(repeating: ["English", "Hindi", "French", "Spanish", "Japanese", "Mandarin Chinese", "Portuguese"], count: 4).flatMap { $0 }
+        let longPath = "/Volumes/QA/" + Array(repeating: "very-long-containing-folder", count: 10).joined(separator: "/")
+        let longFile = ["MKV", "2.4 GB", longPath]
+        let longTracks = LibraryTrackDetails(audio: longLanguages, subtitles: longLanguages.reversed())
+        let shortTracks = LibraryTrackDetails(audio: ["English"], subtitles: ["Hindi"])
+        let fullFields = LibraryDetailFacts.fields(fileInfo: longFile, tracks: longTracks)
+        XCTAssertEqual(fullFields.map(\.value), [longLanguages.joined(separator: ", "),
+                                                 longTracks.subtitles.joined(separator: ", "),
+                                                 longFile.joined(separator: " · ")],
+                       "Presentation never pre-truncates the full tooltip/accessibility value")
+        for windowWidth: CGFloat in [1220, 760] {
+            let width = windowWidth - 220
+            let inset = LibrarySpacing.contentInset(forWindowWidth: windowWidth)
+            let short = LibraryDetailFacts(fileInfo: ["MKV", "2.4 GB", "/QA"], tracks: shortTracks)
+                .environment(\.libraryWindowWidth, windowWidth)
+                .environment(\.libraryContentInset, inset)
+                .frame(width: width)
+            let overflowing = LibraryDetailFacts(fileInfo: longFile, tracks: longTracks)
+                .environment(\.libraryWindowWidth, windowWidth)
+                .environment(\.libraryContentInset, inset)
+                .frame(width: width)
+            let shortImage = try XCTUnwrap(ImageRenderer(content: short).cgImage)
+            let longImage = try XCTUnwrap(ImageRenderer(content: overflowing).cgImage)
+            XCTAssertEqual(longImage.height, shortImage.height, "Long values must not increase row height at \(windowWidth)pt")
+            XCTAssertEqual(longImage.width, shortImage.width)
+            for mode in [ColorScheme.dark, .light] {
+                try await render(overflowing, width: width, height: 160, mode: mode,
+                                 name: "detail-ellipsized-\(Int(windowWidth))-\(mode == .dark ? "dark" : "light")")
+            }
+        }
+
+        // Actual shared value rendering at a width where a short value fits
+        // is identical to ordinary one-line text (no unnecessary ellipsis).
+        let short = "English"
+        let value = LibraryDetailFacts.factValue(short, scheme: .dark).frame(width: 160, alignment: .leading)
+        let reference = Text(short).font(.system(size: 12))
+            .foregroundStyle(LibraryV2Theme.secondary(.dark))
+            .frame(width: 160, alignment: .leading)
+        let actual = NSBitmapImageRep(cgImage: try XCTUnwrap(ImageRenderer(content: value).cgImage))
+        let expected = NSBitmapImageRep(cgImage: try XCTUnwrap(ImageRenderer(content: reference).cgImage))
+        XCTAssertEqual(actual.representation(using: .png, properties: [:]), expected.representation(using: .png, properties: [:]))
     }
 
     @MainActor
@@ -156,6 +233,57 @@ final class LibraryV2RenderingTests: XCTestCase {
         }))
         XCTAssertLessThan(firstPlay, trackStart)
         XCTAssertGreaterThanOrEqual(firstPlay, 8 * 4)
+        let noTrack = ImageRenderer(content: LibraryWidePlaybackStrip(progress: nil, playbackTime: "18m left", unavailable: false))
+        noTrack.scale = 4
+        let runtime = try XCTUnwrap(noTrack.cgImage)
+        XCTAssertEqual(runtime.height, bitmap.pixelsHigh)
+        XCTAssertEqual(bitmap.pixelsWide - runtime.width, (36 + 6) * 4, "Only the exact 36pt progress and its 6pt gap are removed when no progress exists")
+    }
+
+    @MainActor
+    func testWidePlaybackLabelsUseNormalSystemFontWithoutTabularDigits() throws {
+        // The entire shared strip should render identically to native
+        // proportional system text, keeping its existing controls and insets.
+        func reference(progress: Double?, playbackTime: String?, unavailable: Bool) -> some View {
+            HStack(spacing: 6) {
+                if unavailable {
+                    Image(systemName: "externaldrive.badge.xmark").font(.system(size: 12))
+                    Text("Unavailable").font(.system(size: 11, weight: .regular, design: .default))
+                } else {
+                    Image(systemName: "play.fill").font(.system(size: 12, weight: .semibold))
+                    if let progress { LibraryCardProgressTrack(progress: progress) }
+                    if let playbackTime {
+                        Text(playbackTime).font(.system(size: 11, weight: .regular, design: .default))
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                    }
+                }
+            }
+            .foregroundStyle(.white.opacity(0.88))
+            .padding(.horizontal, 8).frame(height: 22)
+        }
+        func image<V: View>(_ view: V) throws -> NSBitmapImageRep {
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 4
+            return NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+        }
+        let fixtures: [(Double?, String?, Bool, String)] = [
+            (0.5, "18m left", false, "remaining"),
+            (0.8, "1h 11m left", false, "remaining-long"),
+            (nil, "2h 41m", false, "runtime"),
+            (nil, nil, true, "unavailable")
+        ]
+        for (progress, time, unavailable, name) in fixtures {
+            let actual = try image(LibraryWidePlaybackStrip(progress: progress, playbackTime: time, unavailable: unavailable))
+            let expected = try image(reference(progress: progress, playbackTime: time, unavailable: unavailable))
+            XCTAssertEqual(actual.pixelsHigh, 88)
+            XCTAssertEqual(actual.pixelsWide, expected.pixelsWide)
+            let data = try XCTUnwrap(actual.representation(using: .png, properties: [:]))
+            XCTAssertEqual(data, expected.representation(using: .png, properties: [:]),
+                           "Exactly proportional native SF rendering including existing play and progress controls")
+            if let path = ProcessInfo.processInfo.environment["VIDP_DESIGN_QA_DIR"] {
+                try data.write(to: URL(fileURLWithPath: path).appendingPathComponent("wide-playback-normal-\(name).png"))
+            }
+        }
     }
 
     @MainActor
@@ -269,8 +397,8 @@ final class LibraryV2RenderingTests: XCTestCase {
             try await render(seriesPage, width: 1000, height: 720, mode: mode, name: "v2-series-" + suffix)
             let landscape = HStack(spacing: 20) {
                 LibraryVideoCard.continueWatching(video: episode, title: "Episode 1", hasMenu: true, showType: false,
-                    episodeHoverRows: ["Episode Name 1", "Audio: English, Hindi"]) {}
-                LibraryVideoCard.continueWatching(video: episode, title: "Episode 1", hasMenu: true, showType: false, canPlay: false) {}
+                    seasonEpisode: true) {}
+                LibraryVideoCard.continueWatching(video: episode, title: "Episode 1", hasMenu: true, showType: false, canPlay: false, seasonEpisode: true) {}
             }.background(LibraryV2Theme.canvas(mode))
             try await render(landscape, width: 608, height: 196, mode: mode, name: "v2-hover-unavailable-" + suffix)
         }

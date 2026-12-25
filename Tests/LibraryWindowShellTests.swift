@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import AppKit
+import GRDB
 import SwiftUI
 import VidpLibrary
 import XCTest
@@ -544,6 +545,27 @@ final class LibraryWindowShellTests: XCTestCase {
         guard case .show(let showID) = show.id else { return XCTFail("Expected a series card") }
         let episodes = LibraryPosterEntry.episodes(videos, showID: showID)
         XCTAssertEqual(episodes.map(\.episodeNumber), [1, 3, 7])
+        // Every native item-menu surface projects the same exact action target.
+        let currentFolders = try await store.folders()
+        let episode = try XCTUnwrap(episodes.first { LibraryVideoCard.isInProgress($0) })
+        let groupMenu = try XCTUnwrap(LibraryItemActionContext(selection: .show(showID), rows: videos, folders: currentFolders, canPlay: { _ in true }))
+        XCTAssertEqual(groupMenu.commands.compactMap(\.action), [.play, .toggleWatched, .getInfo, .copyMetadata, .showInFinder, .notMovieOrShow, .removeFromLibrary, .moveToTrash, .deletePermanently])
+        XCTAssertEqual(groupMenu.videos.count, 3)
+        XCTAssertEqual(groupMenu.removalTitle, "Remove Show from Library…")
+        XCTAssertTrue(groupMenu.commands.first { $0.action == .toggleWatched }?.title.hasPrefix("Mark All Episodes") == true)
+        let singleMenu = try XCTUnwrap(LibraryItemActionContext(selection: .video(episode.id, activityID: episode.id), rows: videos, folders: currentFolders, canPlay: { _ in true }))
+        XCTAssertEqual(singleMenu.commands.compactMap(\.action), [.play, .startOver, .removeContinueWatching, .toggleWatched, .getInfo, .copyMetadata, .showInFinder, .notMovieOrShow, .removeFromLibrary, .moveToTrash, .deletePermanently])
+        XCTAssertEqual(singleMenu.selection.target, .video(episode.id))
+        XCTAssertEqual(singleMenu.removalTitle, "Remove from Library…")
+        let offlineMenu = try XCTUnwrap(LibraryItemActionContext(selection: .video(episode.id), rows: videos, folders: currentFolders, canPlay: { _ in false }))
+        XCTAssertEqual(Set(offlineMenu.commands.filter { $0.action != nil && !$0.enabled }.compactMap(\.action)), [.play, .startOver, .showInFinder, .moveToTrash, .deletePermanently])
+        XCTAssertFalse(offlineMenu.snapshot().canReveal)
+        XCTAssertTrue(offlineMenu.snapshot().fileRows.contains { $0.label == "File Name" })
+        XCTAssertFalse(offlineMenu.snapshot().fileRows.contains { $0.label == "Resolution" })
+        let movieMenu = try XCTUnwrap(LibraryItemActionContext(selection: LibraryItemSelection(movie), rows: videos, folders: currentFolders, canPlay: { _ in true }))
+        XCTAssertFalse(movieMenu.commands.contains { $0.action == .startOver || $0.action == .removeContinueWatching || $0.action == .ignoreFile })
+        XCTAssertEqual(movieMenu.removalTitle, "Remove from Library…")
+        XCTAssertEqual(movieMenu.snapshot().detailRows.first { $0.label == "Playback" }?.value, "Unwatched")
         let seasons = LibrarySeriesPage.seasons(for: episodes)
         XCTAssertEqual(seasons.map(\.title), ["Season 1", "Season 2"])
         XCTAssertEqual(seasons.last?.episodes.map(\.episodeNumber), [3, 7])
@@ -561,7 +583,7 @@ final class LibraryWindowShellTests: XCTestCase {
 
         XCTAssertEqual(LibraryVideoCard.timeLeft(pilot), "20m left")
         XCTAssertEqual(LibrarySeriesPage.episodeCardLabel(pilot), "Episode 3")
-        let seriesCard = LibraryVideoCard.continueWatching(video: pilot, title: LibrarySeriesPage.episodeCardLabel(pilot), showType: false) {}
+        let seriesCard = LibraryVideoCard.continueWatching(video: pilot, title: LibrarySeriesPage.episodeCardLabel(pilot), showType: false, seasonEpisode: true) {}
         let homeCard = LibraryVideoCard.continueWatching(video: pilot) {}
         let seriesImage = try XCTUnwrap(ImageRenderer(content: seriesCard).cgImage)
         let homeImage = try XCTUnwrap(ImageRenderer(content: homeCard).cgImage)
@@ -578,44 +600,41 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertEqual(episodeCard.actionTitle, "Mark as Watched")
         XCTAssertNil(LibraryEpisodeCard.totalRuntime(for: pilot, probed: 3750.94), "Partial playback retains existing remaining-time presentation")
         XCTAssertEqual(LibraryHeroPlaybackControls.episodeSubtitle(for: pilot), "Pilot")
-        let hoverTracks = LibraryTrackDetails(audio: ["English", "Hindi"], subtitles: ["English", "French", "German"])
-        let hoverRows = LibraryEpisodeCard.hoverRows(for: pilot, tracks: hoverTracks, hovered: true)
-        XCTAssertEqual(hoverRows, ["Pilot", "Audio: English, Hindi"])
-        XCTAssertEqual(LibraryEpisodeCard.hoverRows(for: pilot, tracks: LibraryTrackDetails(audio: [], subtitles: ["English"]), hovered: true), ["Pilot"])
-        XCTAssertTrue(LibraryEpisodeCard.hoverRows(for: pilot, tracks: hoverTracks, hovered: false).isEmpty)
-        XCTAssertEqual(LibraryEpisodeCard.hoverRows(for: pilot, tracks: nil, hovered: true), ["Pilot"])
-        XCTAssertEqual(LibraryEpisodeCard.hoverRows(for: untitled, tracks: hoverTracks, hovered: true), Array(hoverRows.dropFirst()))
-        XCTAssertTrue(LibraryEpisodeCard.hoverRows(for: untitled, tracks: nil, hovered: true).isEmpty)
-        let card = LibraryHomeLayout.continueCard
-        XCTAssertEqual(LibraryEpisodeHoverDetails.visibleRows(hoverRows, cardSize: card, centerTitleHeight: 24), hoverRows)
-        XCTAssertEqual(LibraryEpisodeHoverDetails.visibleRows(hoverRows, cardSize: card, centerTitleHeight: 40), Array(hoverRows.prefix(2)))
-        XCTAssertEqual(LibraryEpisodeHoverDetails.visibleRows(hoverRows, cardSize: card, centerTitleHeight: 86), Array(hoverRows.prefix(1)))
-        XCTAssertTrue(LibraryEpisodeHoverDetails.visibleRows(hoverRows, cardSize: card, centerTitleHeight: 0).isEmpty)
-        // Render only synthetic metadata with the same bounded layout, at the
-        // actual card size and a narrower width to exercise native truncation.
-        let longTracks = LibraryTrackDetails(audio: ["English", "Hindi", "Spanish", "Portuguese", "Mandarin Chinese", "Japanese"], subtitles: ["English"])
-        let longRows = LibraryEpisodeCard.hoverRows(for: pilot, tracks: longTracks, hovered: true)
-        for width in [card.width, 200] {
-            let size = CGSize(width: width, height: card.height)
-            let rendered = try XCTUnwrap(ImageRenderer(content:
-                LibraryEpisodeHoverDetails(rows: longRows, cardSize: size, centerTitleHeight: 24)
-                    .frame(width: size.width, height: size.height, alignment: .bottomLeading).background(.black)
-                    .environment(\.colorScheme, .dark)).cgImage)
-            XCTAssertEqual(rendered.width, Int(width))
-            XCTAssertEqual(rendered.height, Int(card.height))
-            let bitmap = NSBitmapImageRep(cgImage: rendered)
-            let visibleRows = (0..<bitmap.pixelsHigh).filter { y in
-                (0..<bitmap.pixelsWide).contains { x in
+        // Render the production artwork in both actual hover states. The
+        // former below-title preview band stays clear; the existing fixed
+        // playback strip must not move or change, even while the title zooms.
+        let seasonCard = LibraryVideoCard.continueWatching(video: pilot,
+            title: LibrarySeriesPage.episodeCardLabel(pilot), hasMenu: true, showType: false, seasonEpisode: true) {}
+        let resting = try XCTUnwrap(ImageRenderer(content: seasonCard.artwork(hovered: false)
+            .environment(\.colorScheme, .dark)).cgImage)
+        let hovered = try XCTUnwrap(ImageRenderer(content: seasonCard.artwork(hovered: true)
+            .environment(\.colorScheme, .dark)).cgImage)
+        XCTAssertEqual(resting.width, 294)
+        XCTAssertEqual(resting.height, 196)
+        XCTAssertEqual(hovered.width, resting.width)
+        XCTAssertEqual(hovered.height, resting.height)
+        for image in [resting, hovered] {
+            let bitmap = NSBitmapImageRep(cgImage: image)
+            let brightPreviewPixels = (119..<146).reduce(0) { total, y in
+                total + (12..<282).filter { x in
                     guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
-                    return max(color.redComponent, color.greenComponent, color.blueComponent) > 0.08
-                }
+                    return max(color.redComponent, color.greenComponent, color.blueComponent) > 0.45
+                }.count
             }
-            // Exactly bottom42 above the controls; verify actual drawn glyphs,
-            // not PNG byte encoding.
-            XCTAssertGreaterThanOrEqual(try XCTUnwrap(visibleRows.first), 120)
-            XCTAssertLessThan(try XCTUnwrap(visibleRows.last), 154)
-
+            XCTAssertEqual(brightPreviewPixels, 0, "The former title/audio hover preview band is empty")
         }
+        // The bottom controls remain stationary. Crop individual foreground
+        // glyph geometry instead of comparing artwork pixels, which subtly zoom.
+        func brightControlPixels(_ image: CGImage) -> Set<Int> {
+            let bitmap = NSBitmapImageRep(cgImage: image)
+            return Set((158..<196).flatMap { y in (12..<250).compactMap { x in
+                guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                      min(c.redComponent, c.greenComponent, c.blueComponent) > 0.75 else { return nil as Int? }
+                return y * 294 + x
+            } })
+        }
+        XCTAssertFalse(brightControlPixels(resting).isEmpty)
+        XCTAssertEqual(brightControlPixels(resting), brightControlPixels(hovered))
         XCTAssertEqual(LibraryHeroPlaybackControls.metadataRows(for: pilot).first, ["Season 2 · Episode 3"])
         XCTAssertEqual(LibraryHeroPlaybackControls.metadataRows(for: pilot).last, ["30m", "20m left"])
         episodeCard.toggleWatched()
@@ -1027,8 +1046,8 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: 0), 0)
         XCTAssertEqual(LibraryCardProgressTrack.height, 4)
         XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: tiny), 4)
-        XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: 0.5), 22)
-        XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: 1), 44)
+        XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: 0.5), 18)
+        XCTAssertEqual(LibraryCardProgressTrack.fillWidth(for: 1), 36)
 
         let renderer = ImageRenderer(content: LibraryCardProgressTrack(progress: tiny).background(.black))
         renderer.scale = 4
@@ -1036,12 +1055,27 @@ final class LibraryWindowShellTests: XCTestCase {
         func isWhite(_ x: Int, _ y: Int) -> Bool {
             (bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB)?.redComponent ?? 0) > 0.95
         }
-        XCTAssertEqual(bitmap.pixelsWide, 44 * 4)
+        XCTAssertEqual(bitmap.pixelsWide, 36 * 4)
         XCTAssertEqual(bitmap.pixelsHigh, 4 * 4)
         XCTAssertTrue(isWhite(8, 8), "The positive fill must have a visibly white center")
         XCTAssertFalse(isWhite(0, 0), "Its leading corner should stay rounded")
         XCTAssertFalse(isWhite(15, 0), "Its trailing corner should stay rounded")
         XCTAssertFalse(isWhite(19, 8), "A tiny value must not fill beyond the end cap")
+        for (progress, expectedWhite) in [(0.0, false), (0.5, false), (1.0, true)] {
+            let sample = ImageRenderer(content: LibraryCardProgressTrack(progress: progress).background(.black))
+            sample.scale = 4
+            let rendered = NSBitmapImageRep(cgImage: try XCTUnwrap(sample.cgImage))
+            XCTAssertEqual(rendered.pixelsWide, 36 * 4)
+            XCTAssertEqual(rendered.pixelsHigh, 4 * 4)
+            let leadingWhite = (rendered.colorAt(x: 8, y: 8)?.usingColorSpace(.deviceRGB)?.redComponent ?? 0) > 0.95
+            let trailingWhite = (rendered.colorAt(x: 120, y: 8)?.usingColorSpace(.deviceRGB)?.redComponent ?? 0) > 0.95
+            XCTAssertEqual(leadingWhite, progress > 0)
+            XCTAssertEqual(trailingWhite, expectedWhite)
+            if progress == 0.5 {
+                XCTAssertGreaterThan(rendered.colorAt(x: 60, y: 8)?.usingColorSpace(.deviceRGB)?.redComponent ?? 0, 0.95)
+                XCTAssertLessThan(rendered.colorAt(x: 80, y: 8)?.usingColorSpace(.deviceRGB)?.redComponent ?? 1, 0.95)
+            }
+        }
     }
 
     @MainActor
@@ -1159,6 +1193,13 @@ final class LibraryWindowShellTests: XCTestCase {
         func facts(_ row: LibraryFolderStore.IndexedVideo) -> [String] {
             LibraryDisplayMetadata.fileInfo(relativePath: row.relativePath, fileSize: row.fileSize, folderPath: folder.path)
         }
+        for row in [offlineMovie, offlineEpisode] {
+            XCTAssertEqual(LibraryDetailFacts.fields(fileInfo: facts(row), tracks: row.trackMetadata), [
+                .init(label: "Audio", value: "English"),
+                .init(label: "Subtitles", value: "English"),
+                .init(label: "File", value: facts(row).joined(separator: " · "))
+            ])
+        }
         func render<V: View>(_ view: V) throws {
             let host = NSHostingView(rootView: view.frame(width: 1000, height: 720))
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
@@ -1205,6 +1246,10 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertEqual(missingMovie.resumePosition, 120)
         XCTAssertEqual(missingMovie.trackMetadata?.audio, ["English"])
         XCTAssertEqual(missingEpisode.mediaDuration, 2400)
+        XCTAssertEqual(LibraryDetailFacts.fields(fileInfo: facts(missingMovie), tracks: missingMovie.trackMetadata),
+                       LibraryDetailFacts.fields(fileInfo: facts(offlineMovie), tracks: offlineMovie.trackMetadata))
+        XCTAssertEqual(LibraryDetailFacts.fields(fileInfo: facts(missingEpisode), tracks: missingEpisode.trackMetadata),
+                       LibraryDetailFacts.fields(fileInfo: facts(offlineEpisode), tracks: offlineEpisode.trackMetadata))
         XCTAssertEqual(LibraryHeroPlaybackControls.availabilityReason(for: missingMovie, folderAvailable: true), "File is missing")
         XCTAssertEqual(LibrarySeriesPage.featuredEpisode(in: [missingEpisode], canPlay: { $0.isOnline })?.id, episode.id)
         try render(moviePage(missingMovie, folderAvailable: true))
@@ -1237,6 +1282,21 @@ final class LibraryWindowShellTests: XCTestCase {
         try bytes.write(to: file)
         let result = try XCTUnwrap(LibraryTrackProbe.inspect(file))
         XCTAssertEqual(try XCTUnwrap(result.duration), 2, accuracy: 0.1)
+        XCTAssertNil(result.width)
+        XCTAssertNil(result.height)
+        XCTAssertNil(result.videoCodec)
+        let syntheticVideo = root.appendingPathComponent("two-frames.y4m")
+        var yuv = Data("YUV4MPEG2 W16 H16 F1:1 Ip A1:1 C420jpeg\n".utf8)
+        for _ in 0..<2 {
+            yuv.append(Data("FRAME\n".utf8))
+            yuv.append(Data(repeating: 128, count: 16 * 16 * 3 / 2))
+        }
+        try yuv.write(to: syntheticVideo)
+        let technical = try XCTUnwrap(LibraryTrackProbe.inspect(syntheticVideo))
+        XCTAssertEqual(technical.width, 16)
+        XCTAssertEqual(technical.height, 16)
+        XCTAssertNotNil(technical.videoCodec)
+        XCTAssertNil(technical.hdr)
         let broken = root.appendingPathComponent("broken.mkv")
         try Data("not media".utf8).write(to: broken)
         XCTAssertNil(LibraryTrackProbe.inspect(broken))
@@ -1317,4 +1377,270 @@ final class LibraryWindowShellTests: XCTestCase {
         shell.setPlaybackActive(false)
         XCTAssertTrue(player.isHidden)
     }
+
+    @MainActor
+    func testItemMenuRemovalScopesFollowActualLinkedVersions() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("QA Media")
+        let season = folder.appendingPathComponent("QA Show/Season 01")
+        try FileManager.default.createDirectory(at: season, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let urls = [
+            folder.appendingPathComponent("Aster (2024).mkv"),
+            folder.appendingPathComponent("Aster (2024) [720p].mkv"),
+            folder.appendingPathComponent("Aster (2024) [1080p].mkv"),
+            season.appendingPathComponent("QA Show S01E01.mkv"),
+            season.appendingPathComponent("QA Show S01E01 [720p].mkv"),
+            season.appendingPathComponent("QA Show S01E02.mkv"),
+            folder.appendingPathComponent("Screen Recording 2026-12-25 at 12.00.00.mov")
+        ]
+        for (index, url) in urls.enumerated() {
+            try Data(repeating: UInt8(index + 1), count: 1_100_000 + index).write(to: url)
+        }
+        let database = root.appendingPathComponent("Library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        _ = try await store.scan()
+        let initial = try await store.indexedVideos()
+        let ids = try urls.map { url in try XCTUnwrap(initial.first { $0.relativePath.hasSuffix(url.lastPathComponent) }?.id) }
+        let folders = try await store.folders()
+        let db = try DatabaseQueue(path: database.path)
+        // Seed proven shared item relationships only; the similarly titled
+        // third movie deliberately retains its independent item ID.
+        try await db.write { connection in
+            for (first, second) in [(ids[0], ids[1]), (ids[3], ids[4])] {
+                let item = try XCTUnwrap(Int64.fetchOne(connection, sql: "SELECT item_id FROM media_file WHERE id = ?", arguments: [first]))
+                try connection.execute(sql: "UPDATE media_file SET item_id = ? WHERE id = ?", arguments: [item, second])
+            }
+            let independent = try XCTUnwrap(Int64.fetchOne(connection, sql: "SELECT item_id FROM media_file WHERE id = ?", arguments: [ids[2]]))
+            let shared = try XCTUnwrap(Int64.fetchOne(connection, sql: "SELECT item_id FROM media_file WHERE id = ?", arguments: [ids[0]]))
+            XCTAssertNotEqual(independent, shared)
+        }
+
+        func context(_ id: Int64, rows: [LibraryFolderStore.IndexedVideo], activityID: Int64? = nil) throws -> LibraryItemActionContext {
+            try XCTUnwrap(LibraryItemActionContext(selection: .video(id, activityID: activityID), rows: rows, folders: folders, canPlay: { $0.isOnline }))
+        }
+        func assertRemove(_ menu: LibraryItemActionContext, title: String, ignore: Bool, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertEqual(menu.commands.first { $0.action == .removeFromLibrary }?.title, title, file: file, line: line)
+            XCTAssertEqual(menu.commands.first { $0.action == .ignoreFile }?.title, ignore ? "Ignore This File…" : nil, file: file, line: line)
+            XCTAssertEqual(menu.commands.suffix(3).map(\.action), [nil, .moveToTrash, .deletePermanently], file: file, line: line)
+            XCTAssertEqual(menu.commands.suffix(2).map(\.title), ["Move to Trash", "Delete Permanently…"], file: file, line: line)
+            let allAvailable = menu.availableCount == menu.videos.count && menu.videos.allSatisfy { !$0.isMissing && $0.isOnline }
+            XCTAssertEqual(menu.commands.suffix(2).map(\.enabled), [allAvailable, allAvailable], file: file, line: line)
+        }
+        var rows = try await store.indexedVideos()
+        for id in [ids[0], ids[1]] {
+            let movie = try context(id, rows: rows)
+            XCTAssertEqual(movie.exactVideo?.linkedVersionCount, 2)
+            assertRemove(movie, title: "Remove Title from Library…", ignore: true)
+        }
+        assertRemove(try context(ids[2], rows: rows), title: "Remove from Library…", ignore: false)
+        assertRemove(try context(ids[5], rows: rows), title: "Remove from Library…", ignore: false)
+        let recording = try context(ids[6], rows: rows)
+        XCTAssertEqual(recording.exactVideo?.kind, "other")
+        assertRemove(recording, title: "Remove from Library…", ignore: false)
+        XCTAssertFalse(recording.commands.contains { $0.action == .notMovieOrShow })
+        let episode = try context(ids[3], rows: rows)
+        assertRemove(episode, title: "Remove Episode from Library…", ignore: true)
+        let cwEpisode = try context(ids[3], rows: rows, activityID: ids[5])
+        XCTAssertEqual(cwEpisode.selection.target, .video(ids[3]))
+        XCTAssertTrue(cwEpisode.commands.contains { $0.action == .removeContinueWatching })
+        assertRemove(cwEpisode, title: "Remove Episode from Library…", ignore: true)
+        let showID = try XCTUnwrap(episode.exactVideo?.showID)
+        let show = try XCTUnwrap(LibraryItemActionContext(selection: .show(showID), rows: rows, folders: folders, canPlay: { $0.isOnline }))
+        assertRemove(show, title: "Remove Show from Library…", ignore: false)
+
+        // Actual retained offline and missing variants still have proven
+        // links; ordinary browse omits missing rows but the count stays valid.
+        try await db.write { connection in
+            try connection.execute(sql: "UPDATE media_file SET state = 'offline' WHERE id = ?", arguments: [ids[0]])
+            try connection.execute(sql: "UPDATE media_file SET state = 'missing' WHERE id = ?", arguments: [ids[1]])
+        }
+        rows = try await store.indexedVideos()
+        XCTAssertFalse(rows.contains { $0.id == ids[1] })
+        let offline = try context(ids[0], rows: rows)
+        XCTAssertEqual(offline.exactVideo?.linkedVersionCount, 2)
+        assertRemove(offline, title: "Remove Title from Library…", ignore: true)
+        XCTAssertFalse(try XCTUnwrap(offline.commands.first { $0.action == .play }).enabled)
+        XCTAssertFalse(try XCTUnwrap(offline.commands.first { $0.action == .showInFinder }).enabled)
+        let detail = try await store.indexedVideos(includingMissingFor: .video(ids[1]))
+        let missing = try context(ids[1], rows: detail)
+        XCTAssertTrue(try XCTUnwrap(missing.exactVideo).isMissing)
+        assertRemove(missing, title: "Remove Title from Library…", ignore: true)
+
+        // The remaining visible variant becomes a single-file menu after
+        // exact-file exclusion, and expands again after restoring it.
+        _ = try await store.setUserIgnored(mediaID: ids[1], ignored: true)
+        rows = try await store.indexedVideos()
+        assertRemove(try context(ids[0], rows: rows), title: "Remove from Library…", ignore: false)
+        XCTAssertTrue(rows.contains { $0.id == ids[2] }, "Independent same-title file is not excluded")
+        _ = try await store.restoreLibraryVisibility(.file(ids[1]))
+        rows = try await store.indexedVideos()
+        assertRemove(try context(ids[0], rows: rows), title: "Remove Title from Library…", ignore: true)
+    }
+
+
+    func testPlaybackTimingRejectsInvalidAndOutOfRangeDurations() {
+        func duration(_ playback: Double?, _ media: Double?, _ probe: Double?, position: Double? = 54,
+                      inProgress: Bool = true) -> Double? {
+            LibraryVideoCard.timingDuration(playback: playback, media: media, probed: probe,
+                                            position: position, inProgress: inProgress)
+        }
+        XCTAssertEqual(duration(120, 180, 240), 120)
+        XCTAssertEqual(duration(nil, 180, nil), 180)
+        XCTAssertEqual(duration(nil, nil, 240), 240)
+        XCTAssertEqual(duration(20, 180, nil), 180, "An out-of-range checkpoint duration cannot override actual media duration")
+        XCTAssertNil(duration(54, 30, nil))
+        XCTAssertNil(duration(nil, nil, nil))
+        XCTAssertNil(duration(.infinity, -.infinity, .nan))
+        XCTAssertNil(duration(120, 180, nil, position: .infinity))
+        XCTAssertNil(duration(Double.greatestFiniteMagnitude, nil, nil))
+        XCTAssertEqual(duration(nil, 120, nil, position: nil, inProgress: false), 120)
+    }
+
+    @MainActor
+    func testContinueWatchingLazilyHydratesLegacyResumeAndNextEpisodeDuration() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let media = root.appendingPathComponent("QA Media")
+        let season = media.appendingPathComponent("QA Show/Season 01")
+        try FileManager.default.createDirectory(at: season, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Synthetic 120-second, seekable video: the scanner accepts the
+        // normal filename suffix and libmpv identifies the Y4M media header.
+        func synthetic(_ path: URL, seconds: Int, fill: UInt8) throws {
+            var data = Data("YUV4MPEG2 W128 H128 F1:1 Ip A1:1 C420jpeg\n".utf8)
+            let frame = Data(repeating: fill, count: 128 * 128 * 3 / 2)
+            for _ in 0..<seconds { data.append(Data("FRAME\n".utf8)); data.append(frame) }
+            try data.write(to: path)
+        }
+        let movie = media.appendingPathComponent("QA Legacy Movie (2024).mkv")
+        let e1 = season.appendingPathComponent("QA Show S01E01.mkv")
+        let e2 = season.appendingPathComponent("QA Show S01E02.mkv")
+        let broken = media.appendingPathComponent("QA Broken (2024).mkv")
+        try synthetic(movie, seconds: 120, fill: 70)
+        try synthetic(e1, seconds: 60, fill: 80)
+        try synthetic(e2, seconds: 90, fill: 90)
+        try Data(repeating: 91, count: 1_100_001).write(to: broken)
+
+        let database = root.appendingPathComponent("Library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(media)
+        _ = try await store.scan()
+        let defaultsName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        defaults.set(54.0, forKey: "pos:" + movie.path)
+        let session = LibraryPlaybackSession(defaults: defaults, databaseURL: database)
+        session.prepare()
+        await withCheckedContinuation { continuation in session.flush { continuation.resume() } }
+
+        let initial = try await store.indexedVideos()
+        let legacy = try XCTUnwrap(initial.first { $0.relativePath == movie.lastPathComponent })
+        let previous = try XCTUnwrap(initial.first { $0.episodeNumber == 1 && $0.kind == "episode" })
+        let next = try XCTUnwrap(initial.first { $0.episodeNumber == 2 && $0.kind == "episode" })
+        let bad = try XCTUnwrap(initial.first { $0.relativePath == broken.lastPathComponent })
+        XCTAssertEqual(legacy.resumePosition, 54)
+        XCTAssertNil(legacy.lastPlayedAt)
+        XCTAssertNil(legacy.playbackDuration)
+        XCTAssertNil(legacy.mediaDuration)
+        XCTAssertEqual(LibraryVideoCard.playbackTiming(for: legacy), .init(progress: nil, text: nil))
+        let originalKey = try XCTUnwrap(LibraryContinueWatchingCard.probeKey(for: legacy, canPlay: true))
+        XCTAssertNil(LibraryContinueWatchingCard.probeKey(for: legacy, canPlay: false))
+
+        // Exercise the actual visible CW card .task with the same shared
+        // loader wired by LibraryWindowShellView, no playback or user files.
+        let entry = try XCTUnwrap(LibraryContinueWatchingEntry.entries(from: initial).first { $0.video.id == legacy.id })
+        let host = NSHostingView(rootView: LibraryContinueWatchingCard(entry: entry, canPlay: true,
+            loadTracks: { await LibraryTrackMetadataLoader.load(for: $0, store: store) },
+            updateContinueWatching: { _, _ in XCTFail("Metadata must not change playback actions") },
+            play: { XCTFail("Metadata must not start playback") }))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: LibraryHomeLayout.continueCard),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.alphaValue = 0
+        window.orderBack(nil)
+        defer { window.close() }
+        var hydrated: LibraryTrackDetails?
+        for _ in 0..<120 {
+            hydrated = try await store.cachedTrackMetadata(for: legacy)
+            if hydrated?.duration != nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+            host.layoutSubtreeIfNeeded()
+        }
+        let actualDuration = try XCTUnwrap(hydrated?.duration)
+        XCTAssertEqual(actualDuration, 120, accuracy: 0.5)
+        let timing = LibraryVideoCard.playbackTiming(for: legacy, probedDuration: actualDuration)
+        XCTAssertEqual(try XCTUnwrap(timing.progress), 54 / 120.0, accuracy: 0.01)
+        XCTAssertEqual(timing.text, "2m left")
+        XCTAssertNil(LibraryContinueWatchingCard.probeKey(for: legacy, canPlay: true, probedDuration: actualDuration))
+        var rows = try await store.indexedVideos()
+        let hydratedRow = try XCTUnwrap(rows.first { $0.id == legacy.id })
+        XCTAssertEqual(hydratedRow.resumePosition, 54)
+        XCTAssertNil(hydratedRow.playbackDuration, "Metadata must not mutate saved playback")
+        XCTAssertNil(hydratedRow.lastPlayedAt)
+        XCTAssertEqual(LibraryVideoCard.playbackTiming(for: hydratedRow), timing)
+        XCTAssertNil(LibraryContinueWatchingCard.probeKey(for: hydratedRow, canPlay: true))
+        let cached = await LibraryTrackMetadataLoader.load(for: legacy, store: store, inspect: { _ in
+            XCTFail("Same-version duration must use cache, not reopen the media")
+            return nil
+        })
+        XCTAssertEqual(cached?.duration, actualDuration)
+
+        // A queued next episode has no resume. Probe its missing duration,
+        // then show total runtime, never a progress bar or 'left'.
+        _ = try await store.setWatched([previous.id], watched: true)
+        rows = try await store.indexedVideos()
+        let queued = try XCTUnwrap(LibraryContinueWatchingEntry.entries(from: rows).first { $0.video.id == next.id })
+        XCTAssertEqual(queued.activity.id, previous.id)
+        XCTAssertNil(LibraryVideoCard.playbackTiming(for: queued.video).text)
+        XCTAssertNotNil(LibraryContinueWatchingCard.probeKey(for: queued.video, canPlay: true))
+        let episodeTracks = await LibraryTrackMetadataLoader.load(for: queued.video, store: store)
+        XCTAssertEqual(try XCTUnwrap(episodeTracks?.duration), 90, accuracy: 0.5)
+        let queuedTiming = LibraryVideoCard.playbackTiming(for: queued.video, probedDuration: episodeTracks?.duration)
+        XCTAssertEqual(queuedTiming, .init(progress: nil, text: "2m"))
+        XCTAssertNil(LibraryContinueWatchingCard.probeKey(for: queued.video, canPlay: true, probedDuration: episodeTracks?.duration))
+
+        // Failed probe leaves the card honest and does not manufacture cache.
+        let failed = await LibraryTrackMetadataLoader.load(for: bad, store: store)
+        XCTAssertNil(failed)
+        let badCache = try await store.cachedTrackMetadata(for: bad)
+        XCTAssertNil(badCache)
+        XCTAssertEqual(LibraryVideoCard.playbackTiming(for: bad), .init(progress: nil, text: nil))
+
+        // Replacing the exact file invalidates both DB metadata and the view
+        // request key; stale identity cannot be probed/saved as the new file.
+        try synthetic(movie, seconds: 121, fill: 71)
+        _ = try await store.scan()
+        rows = try await store.indexedVideos()
+        let replacement = try XCTUnwrap(rows.first { $0.relativePath == movie.lastPathComponent })
+        XCTAssertNil(replacement.mediaDuration)
+        XCTAssertNotEqual(LibraryContinueWatchingCard.probeKey(for: replacement, canPlay: true), originalKey)
+        let stale = await LibraryTrackMetadataLoader.load(for: legacy, store: store, inspect: { _ in
+            XCTFail("Old indexed identity must never reach the probe")
+            return nil
+        })
+        XCTAssertNil(stale)
+
+        // Offline/missing rows must never open their media for hydration.
+        let db = try DatabaseQueue(path: database.path)
+        try await db.write { connection in
+            try connection.execute(sql: "UPDATE media_file SET state = 'offline' WHERE id = ?", arguments: [replacement.id])
+        }
+        rows = try await store.indexedVideos()
+        let offline = try XCTUnwrap(rows.first { $0.id == replacement.id })
+        XCTAssertNil(LibraryContinueWatchingCard.probeKey(for: offline, canPlay: true))
+        let offlineProbe = await LibraryTrackMetadataLoader.load(for: offline, store: store, inspect: { _ in XCTFail("Offline probe"); return nil })
+        XCTAssertNil(offlineProbe)
+        try await db.write { connection in
+            try connection.execute(sql: "UPDATE media_file SET state = 'missing' WHERE id = ?", arguments: [replacement.id])
+        }
+        let missingRows = try await store.indexedVideos(includingMissingFor: .video(replacement.id))
+        let missing = try XCTUnwrap(missingRows.first { $0.id == replacement.id })
+        XCTAssertNil(LibraryContinueWatchingCard.probeKey(for: missing, canPlay: true))
+        let missingProbe = await LibraryTrackMetadataLoader.load(for: missing, store: store, inspect: { _ in XCTFail("Missing probe"); return nil })
+        XCTAssertNil(missingProbe)
+    }
+
 }

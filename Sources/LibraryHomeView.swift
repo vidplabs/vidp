@@ -52,6 +52,14 @@ enum LibraryPortraitStatus: String {
     case new = "New"
     case watched = "Watched"
 
+    static func showStatus(_ status: LibraryFolderStore.ShowPlaybackStatus?) -> Self? {
+        switch status {
+        case .watched: .watched
+        case .new: .new
+        case .mixed, nil: nil
+        }
+    }
+
     static func actionTitle(isWatched: Bool) -> String {
         isWatched ? "Mark as Unwatched" : "Mark as Watched"
     }
@@ -107,7 +115,7 @@ struct LibraryPosterEntry: Identifiable {
             guard seenShows.insert(showID).inserted else { return nil }
             return Self(id: .show(showID), video: video,
                         seriesMetadata: LibraryDisplayMetadata.series(episodesByShow[showID] ?? [video]),
-                        groupedStatus: LibraryPortraitStatus.status(for: episodesByShow[showID] ?? [video]),
+                        groupedStatus: LibraryPortraitStatus.showStatus(video.showPlaybackStatus),
                         groupedEpisodeIDs: (episodesByShow[showID] ?? [video]).map(\.id))
         }
     }
@@ -267,6 +275,7 @@ struct LibraryHomeView: View {
     let canPlay: (LibraryFolderStore.IndexedVideo) -> Bool
     let isScanning: Bool
     let allFoldersOffline: Bool
+    var allShowVideos: [LibraryFolderStore.IndexedVideo]? = nil
     @Environment(\.colorScheme) private var scheme
 
     static func emptyMessage(hasFolders: Bool, isScanning: Bool, allFoldersOffline: Bool) -> String {
@@ -368,24 +377,18 @@ struct LibraryHomeView: View {
             if !watching.isEmpty {
             LibraryCardShelf(title: "Continue Watching", heading: .system(size: 18, weight: .semibold)) {
                 ForEach(watching) { entry in
-                    LibraryVideoCard.continueWatching(video: entry.video, title: entry.title, episodeLabel: entry.episodeLabel, hasMenu: true, canPlay: canPlay(entry.video)) { play(entry.video) }
-                        .overlay(alignment: .bottomTrailing) {
-                            LibraryContinueWatchingMenu(title: entry.title ?? entry.video.title, select: { action in
-                                updateContinueWatching(entry.target(for: action), action)
-                            })
-                            .padding(.trailing, 12)
-                            .padding(.bottom, 8)
-                        }
+                    LibraryContinueWatchingCard(entry: entry, canPlay: canPlay(entry.video), loadTracks: loadTracks,
+                                                updateContinueWatching: updateContinueWatching) { play(entry.video) }
                 }
             }
             }
             TimelineView(.everyMinute) { context in
-                let entries = LibraryRecentWindow(now: context.date).flattenedEntries(from: videos)
+                let entries = LibraryRecentWindow(now: context.date).flattenedEntries(from: videos, allVideos: allShowVideos)
                 posterShelf("Recently Added", entries: entries, emptyMessage: "No recent additions.", destination: .recentlyAdded)
             }
             posterShelf("Movies", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "movie" }),
                         emptyMessage: "No movies yet.", destination: .movies)
-            posterShelf("TV Shows", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "episode" }),
+            posterShelf("TV Shows", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "episode" }, allVideos: allShowVideos),
                         emptyMessage: "No TV shows yet.", destination: .tvShows)
             posterShelf("Other Videos", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "other" }),
                         emptyMessage: "No other videos yet.", destination: .otherVideos)
@@ -398,7 +401,7 @@ struct LibraryHomeView: View {
                          openSection: { openDestination(destination) }) {
             ForEach(entries) { entry in
                 LibraryPortraitCard(entry: entry, showType: destination.showsCardType, canPlay: canPlay(entry.video),
-                                    markWatched: markPortraitWatched) { openPoster(entry) }
+                                    loadTracks: loadTracks, markWatched: markPortraitWatched) { openPoster(entry) }
             }
         }
     }
@@ -410,10 +413,13 @@ private struct LibraryContinueWatchingMenu: View {
     let title: String
     let select: (LibraryFolderStore.ContinueWatchingAction) -> Void
     var portraitActionTitle: String? = nil
+    var selection: LibraryItemSelection? = nil
     var portraitStyle = false
     var onMenuOpen: (Bool) -> Void = { _ in }
     var heroStyle = false
-    @State private var presenter = Presenter()
+    @State private var presenter = LibraryNativeItemMenuPresenter()
+    @Environment(\.libraryItemActionRouting) private var routing
+    @FocusState private var menuFocused: Bool
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -431,7 +437,13 @@ private struct LibraryContinueWatchingMenu: View {
     private var menuButton: some View {
         Button {
             onMenuOpen(true)
-            presenter.open(portraitActionTitle: portraitActionTitle, select: select)
+            if let selection, let routing, let context = routing.context(selection) {
+                presenter.open(context.commands) { routing.perform(selection, $0) }
+            } else {
+                let legacy: [LibraryItemMenuCommand] = portraitActionTitle.map { [.init(.toggleWatched, $0)] }
+                    ?? [.init(.removeContinueWatching, "Remove from Continue Watching"), .init(.toggleWatched, "Mark as Watched")]
+                presenter.open(legacy) { select($0 == .removeContinueWatching ? .remove : .markWatched) }
+            }
             onMenuOpen(false)
         } label: {
             if heroStyle {
@@ -446,48 +458,16 @@ private struct LibraryContinueWatchingMenu: View {
             }
         }
         .buttonStyle(.plain)
-        .background(Anchor(presenter: presenter).allowsHitTesting(false))
+        .background(LibraryItemMenuAnchor(presenter: presenter).allowsHitTesting(false))
+        .focused($menuFocused)
+        .onChange(of: menuFocused) { _, focused in
+            if let selection { routing?.focus(selection, focused) }
+        }
         .libraryActionCursor()
         .accessibilityLabel("More options for \(title)")
     }
 
-    @MainActor
-    final class Presenter: NSObject {
-        weak var anchor: NSView?
-        private var select: ((LibraryFolderStore.ContinueWatchingAction) -> Void)?
 
-        func open(portraitActionTitle: String? = nil, select: @escaping (LibraryFolderStore.ContinueWatchingAction) -> Void) {
-            guard let anchor, anchor.window != nil else { return }
-            self.select = select
-            defer { self.select = nil }
-            let menu = NSMenu()
-            let options = portraitActionTitle.map { [(1, $0)] } ?? [(0, "Remove from Continue Watching"), (1, "Mark as Watched")]
-            for (tag, label) in options {
-                let item = NSMenuItem(title: label, action: #selector(chosen(_:)), keyEquivalent: "")
-                item.target = self
-                item.tag = tag
-                menu.addItem(item)
-            }
-            let size = menu.size
-            let gap: CGFloat = 4
-            let top = anchor.isFlipped ? anchor.bounds.minY - gap - size.height : anchor.bounds.maxY + gap + size.height
-            menu.popUp(positioning: nil, at: NSPoint(x: anchor.bounds.maxX - size.width, y: top), in: anchor)
-        }
-
-        @objc private func chosen(_ item: NSMenuItem) {
-            select?(item.tag == 0 ? .remove : .markWatched)
-        }
-    }
-
-    private struct Anchor: NSViewRepresentable {
-        let presenter: Presenter
-        func makeNSView(context: Context) -> NSView {
-            let view = NSView()
-            presenter.anchor = view
-            return view
-        }
-        func updateNSView(_ view: NSView, context: Context) { presenter.anchor = view }
-    }
 }
 
 struct LibraryHeroPage<Hero: View, Top: View, Shelves: View>: View {
@@ -639,7 +619,7 @@ struct LibraryHeroWatchedMenu: View {
     var body: some View {
         LibraryContinueWatchingMenu(title: target.title, select: { _ in
             markWatched(target.ids, target.nextWatched)
-        }, portraitActionTitle: target.actionTitle, heroStyle: true)
+        }, portraitActionTitle: target.actionTitle, selection: target.ids.first.map { .video($0) }, heroStyle: true)
     }
 }
 
@@ -647,7 +627,7 @@ private struct LibraryMediaTrackSnapshot {
     let key: String
     let details: LibraryTrackDetails
     static func key(for video: LibraryFolderStore.IndexedVideo, canPlay: Bool) -> String {
-        "\(video.id):\(video.folderID):\(video.relativePath):\(video.isOnline):\(video.fileSize ?? -1):\(video.fileModifiedAt ?? -1):\(video.fileFingerprint?.base64EncodedString() ?? "-"):\(canPlay)"
+        "\(video.id):\(video.folderID):\(video.relativePath):\(video.isOnline):\(video.fileSize ?? -1):\(video.fileModifiedAt ?? -1):\(video.fileFingerprint?.base64EncodedString() ?? "-"):\(video.fileResourceID?.base64EncodedString() ?? "-"):\(video.addedAt.timeIntervalSince1970):\(canPlay)"
     }
     static func value(_ snapshot: Self?, video: LibraryFolderStore.IndexedVideo, canPlay: Bool) -> LibraryTrackDetails? {
         if let snapshot, snapshot.key == key(for: video, canPlay: canPlay) { return snapshot.details }
@@ -671,9 +651,12 @@ struct LibraryHeroPlaybackControls: View {
     var detailHero = false
     var detailTracks: LibraryTrackDetails? = nil
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.libraryItemActionRouting) private var routing
+    @FocusState private var playFocused: Bool
+    private var itemSelection: LibraryItemSelection { continueWatchingEntry.map(LibraryItemSelection.init) ?? .video(video.id) }
     @State private var loadedTracks: (key: String, details: LibraryTrackDetails)?
     private var trackKey: String {
-        "\(video.id):\(video.folderID):\(video.relativePath):\(video.isOnline):\(video.fileSize ?? -1):\(video.fileModifiedAt ?? -1):\(video.fileFingerprint?.base64EncodedString() ?? "-"):\(canPlay)"
+        "\(video.id):\(video.folderID):\(video.relativePath):\(video.isOnline):\(video.fileSize ?? -1):\(video.fileModifiedAt ?? -1):\(video.fileFingerprint?.base64EncodedString() ?? "-"):\(video.fileResourceID?.base64EncodedString() ?? "-"):\(video.addedAt.timeIntervalSince1970):\(canPlay)"
     }
     private var tracks: LibraryTrackDetails? {
         if detailHero { return detailTracks ?? video.trackMetadata }
@@ -702,7 +685,7 @@ struct LibraryHeroPlaybackControls: View {
             [video.kind == "episode" ? LibrarySeriesPage.episodeNumberLabel(video) : nil].compactMap { $0 }
         let duration = [video.mediaDuration, probedDuration, video.playbackDuration].compactMap { $0 }.first { $0.isFinite && $0 > 0 }
         let timing = [LibraryDisplayMetadata.runtime(seconds: duration),
-                      LibraryVideoCard.isInProgress(video) ? LibraryVideoCard.timeLeft(video) : nil].compactMap { $0 }
+                      LibraryVideoCard.isInProgress(video) ? LibraryVideoCard.timeLeft(video, probedDuration: probedDuration) : nil].compactMap { $0 }
         return [identity, timing].filter { !$0.isEmpty }
     }
 
@@ -719,29 +702,31 @@ struct LibraryHeroPlaybackControls: View {
             .foregroundStyle(scheme == .dark ? .white.opacity(0.75) : LibraryV2Theme.secondary(scheme))
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: 576, alignment: .leading)
-            if detailHero, LibraryVideoCard.isInProgress(video), let duration = video.playbackDuration,
-               let position = video.resumePosition, duration.isFinite, position.isFinite, duration > 0 {
+            if detailHero, let progress = LibraryVideoCard.playbackTiming(for: video, probedDuration: tracks?.duration).progress {
                 ZStack(alignment: .leading) {
                     Capsule().fill(LibraryV2Theme.primary(scheme).opacity(0.25))
                     Capsule().fill(LibraryV2Theme.primary(scheme).opacity(0.90))
-                        .frame(width: max(LibraryCardProgressTrack.height, 176 * min(1, max(0, position / duration))))
+                        .frame(width: max(LibraryCardProgressTrack.height, 176 * progress))
                 }.frame(width: 176, height: LibraryCardProgressTrack.height).accessibilityHidden(true)
             }
             HStack(spacing: 10) {
                 LibraryHeroButton(title: LibraryVideoCard.isInProgress(video) ? "Resume" : "Play", symbol: "play.fill", horizontalPadding: 20) { play(video) }
                     .disabled(!canPlay || !video.isOnline)
+                    .focused($playFocused)
+                    .onChange(of: playFocused) { _, focused in routing?.focus(itemSelection, focused) }
                 if let info {
                     LibraryHeroInfoButton(action: info)
                 }
                 if let entry = continueWatchingEntry, let updateContinueWatching {
                     LibraryContinueWatchingMenu(title: entry.title ?? entry.video.title,
                                                 select: { action in updateContinueWatching(entry.target(for: action), action) },
-                                                heroStyle: true)
+                                                selection: LibraryItemSelection(entry), heroStyle: true)
                 } else if let watchedTarget, let markWatched {
                     LibraryHeroWatchedMenu(target: watchedTarget, markWatched: markWatched)
                 }
             }
         }
+        .modifier(LibraryItemSecondaryMenu(selection: itemSelection))
         .task(id: trackKey) {
             guard !detailHero, let loadTracks, canPlay, video.isOnline else { return }
             let key = trackKey
@@ -753,66 +738,58 @@ struct LibraryHeroPlaybackControls: View {
 }
 
 struct LibraryDetailFacts: View {
-    let video: LibraryFolderStore.IndexedVideo
     let fileInfo: [String]
-    let canPlay: Bool
-    let series: Bool
     let tracks: LibraryTrackDetails?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.libraryContentInset) private var contentInset
     @Environment(\.libraryWindowWidth) private var windowWidth
-    private var fields: [(String, String)] {
+
+    struct Field: Equatable, Identifiable {
+        let label: String
+        let value: String
+        var id: String { label }
+    }
+
+    /// Movie and current episode details share this exact projection. All
+    /// known indexed file facts (format, size, containing path) remain intact.
+    static func fields(fileInfo: [String], tracks: LibraryTrackDetails?) -> [Field] {
         let audio = tracks?.audio ?? []
         let subtitles = tracks?.subtitles ?? []
-        var result: [(String, String)] = []
-        if !audio.isEmpty { result.append(("Audio", audio.joined(separator: ", "))) }
-        if !subtitles.isEmpty { result.append(("Subtitles", subtitles.joined(separator: ", "))) }
-        if series {
-            if !fileInfo.isEmpty { result.append(("File", fileInfo.joined(separator: " · "))) }
-        } else {
-            let format = (video.relativePath as NSString).pathExtension.uppercased()
-            if !format.isEmpty { result.append(("Format", format)) }
-            if let size = video.fileSize, size >= 0 {
-                let sizeLabel = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
-                let path = fileInfo.last.flatMap { $0.hasPrefix("/") || $0.hasPrefix("~/") ? $0 : nil }
-                result.append(("File Size", [sizeLabel, path].compactMap { $0 }.joined(separator: " · ")))
-            }
-        }
+        var result: [Field] = []
+        if !audio.isEmpty { result.append(.init(label: "Audio", value: audio.joined(separator: ", "))) }
+        if !subtitles.isEmpty { result.append(.init(label: "Subtitles", value: subtitles.joined(separator: ", "))) }
+        if !fileInfo.isEmpty { result.append(.init(label: "File", value: fileInfo.joined(separator: " · "))) }
         return result
     }
 
     var body: some View {
+        let fields = Self.fields(fileInfo: fileInfo, tracks: tracks)
         if !fields.isEmpty {
             VStack(alignment: .leading, spacing: 20) {
                 Rectangle().fill(LibraryV2Theme.hairline(scheme)).frame(height: 1)
-                LazyVGrid(columns: Self.columns(series: series, windowWidth: windowWidth),
-                          alignment: .leading, spacing: series ? 12 : 16) {
-                    ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
-                        Group {
-                            if series {
-                                HStack(alignment: .top, spacing: 8) {
-                                    factLabel(field.0 + ":")
-                                    factValue(field.1)
-                                }
-                            } else {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    factLabel(field.0)
-                                    factValue(field.1)
-                                }
-                            }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
+                LazyVGrid(columns: Self.columns(windowWidth: windowWidth),
+                          alignment: .leading, spacing: 12) {
+                    ForEach(fields) { field in
+                        HStack(alignment: .top, spacing: 8) {
+                            factLabel(field.label + ":")
+                            Self.factValue(field.value, scheme: scheme)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(Text(field.label))
+                        .accessibilityValue(Text(field.value))
                     }
                 }
-                .frame(maxWidth: series ? .infinity : 768, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, contentInset)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    static func columns(series: Bool, windowWidth: CGFloat) -> [GridItem] {
-        Array(repeating: GridItem(.flexible(minimum: 0), spacing: series ? 40 : 48, alignment: .topLeading),
-              count: series ? (windowWidth < 900 ? 1 : 3) : 2)
+    static func columns(windowWidth: CGFloat) -> [GridItem] {
+        Array(repeating: GridItem(.flexible(minimum: 0), spacing: 40, alignment: .topLeading),
+              count: windowWidth < 900 ? 1 : 3)
     }
 
     private func factLabel(_ text: String) -> some View {
@@ -820,9 +797,12 @@ struct LibraryDetailFacts: View {
             .foregroundStyle(LibraryV2Theme.primary(scheme).opacity(0.90)).fixedSize()
     }
 
-    private func factValue(_ text: String) -> some View {
+    static func factValue(_ text: String, scheme: ColorScheme) -> some View {
         Text(text).font(.system(size: 12)).foregroundStyle(LibraryV2Theme.secondary(scheme))
+            .lineLimit(1)
+            .truncationMode(.tail)
             .fixedSize(horizontal: false, vertical: true)
+            .help(text)
     }
 
 }
@@ -895,11 +875,23 @@ struct LibraryShelfPaging: Equatable {
     }
 }
 
+private struct LibraryPortraitShelfVisibilityKey: EnvironmentKey {
+    static let defaultValue = true
+}
+private extension EnvironmentValues {
+    var libraryPortraitShelfVisible: Bool {
+        get { self[LibraryPortraitShelfVisibilityKey.self] }
+        set { self[LibraryPortraitShelfVisibilityKey.self] = newValue }
+    }
+}
+
 struct LibraryCardShelf<Content: View>: View {
     @Environment(\.libraryContentInset) private var contentInset
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var position = ScrollPosition()
     @State private var paging = LibraryShelfPaging()
+    @State private var shelfVisible = false
+    @Environment(\.libraryPortraitShelfVisible) private var ancestorShelfVisible
     let title: String
     let heading: Font
     var emptyMessage: String?
@@ -952,9 +944,11 @@ struct LibraryCardShelf<Content: View>: View {
             } else {
                 ScrollView(.horizontal) {
                     LazyHStack(alignment: .top, spacing: LibrarySpacing.cardGap, content: content)
+                        .environment(\.libraryPortraitShelfVisible, ancestorShelfVisible && shelfVisible)
                         .padding(.horizontal, contentInset)
                 }
                 .scrollIndicators(.hidden)
+                .background { LibraryShelfSwipeRegion() }
                 .scrollPosition($position)
                 .onScrollGeometryChange(for: LibraryShelfPaging.self) { geometry in
                     // The native split view can include its sidebar in the scroll
@@ -974,6 +968,7 @@ struct LibraryCardShelf<Content: View>: View {
                 .overlay(alignment: .trailing) { arrow(towardEnd: true) }
             }
         }
+        .onScrollVisibilityChange(threshold: 0.01) { shelfVisible = $0 }
     }
 
     @ViewBuilder
@@ -1018,19 +1013,19 @@ struct LibraryRecentWindow {
         return addedAt >= startOfThisMonth ? .earlierThisMonth : .lastMonth
     }
 
-    func entries(from videos: [LibraryFolderStore.IndexedVideo]) -> [Shelf: [LibraryPosterEntry]] {
+    func entries(from videos: [LibraryFolderStore.IndexedVideo], allVideos: [LibraryFolderStore.IndexedVideo]? = nil) -> [Shelf: [LibraryPosterEntry]] {
         let sorted = videos.filter { shelf(for: $0.recentAddedAt) != nil }.sorted { lhs, rhs in
             lhs.recentAddedAt == rhs.recentAddedAt ? lhs.id > rhs.id : lhs.recentAddedAt > rhs.recentAddedAt
         }
         var rows: [Shelf: [LibraryPosterEntry]] = [:]
-        for entry in LibraryPosterEntry.grouped(sorted, allVideos: videos) {
+        for entry in LibraryPosterEntry.grouped(sorted, allVideos: allVideos ?? videos) {
             if let shelf = shelf(for: entry.video.recentAddedAt) { rows[shelf, default: []].append(entry) }
         }
         return rows
     }
 
-    func flattenedEntries(from videos: [LibraryFolderStore.IndexedVideo]) -> [LibraryPosterEntry] {
-        let rows = entries(from: videos)
+    func flattenedEntries(from videos: [LibraryFolderStore.IndexedVideo], allVideos: [LibraryFolderStore.IndexedVideo]? = nil) -> [LibraryPosterEntry] {
+        let rows = entries(from: videos, allVideos: allVideos)
         return Shelf.allCases.flatMap { rows[$0, default: []] }
     }
 }
@@ -1041,13 +1036,15 @@ struct LibraryRecentlyAddedView: View {
     let play: (LibraryFolderStore.IndexedVideo) -> Void
     let openPoster: (LibraryPosterEntry) -> Void
     let markPortraitWatched: ([Int64], Bool) -> Void
+    var loadTracks: ((LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?)? = nil
     var titleFilter = LibraryTitleFilter()
     var filterField: AnyView? = nil
     var emptyLibraryAction: AnyView? = nil
+    var allShowVideos: [LibraryFolderStore.IndexedVideo]? = nil
 
     var body: some View {
         TimelineView(.everyMinute) { context in
-            let rows = LibraryRecentWindow(now: context.date).entries(from: videos)
+            let rows = LibraryRecentWindow(now: context.date).entries(from: videos, allVideos: allShowVideos)
             ScrollView {
                 VStack(alignment: .leading, spacing: LibrarySpacing.sectionGap) {
                     ForEach(LibraryRecentWindow.Shelf.allCases) { shelf in
@@ -1062,7 +1059,7 @@ struct LibraryRecentlyAddedView: View {
                                          emptyAction: shelf == .thisWeek ? emptyLibraryAction : nil) {
                             ForEach(entries) { entry in
                                 LibraryPortraitCard(entry: entry, canPlay: canPlay(entry.video),
-                                                    markWatched: markPortraitWatched) { openPoster(entry) }
+                                                    loadTracks: loadTracks, markWatched: markPortraitWatched) { openPoster(entry) }
                             }
                         }
                     }
@@ -1147,8 +1144,8 @@ struct LibrarySeriesPage: View {
                 .padding(.top, 24)
         } shelves: {
             if let episode = featured {
-                LibraryDetailFacts(video: episode, fileInfo: fileInfo(episode), canPlay: canPlay(episode),
-                                   series: true, tracks: LibraryMediaTrackSnapshot.value(trackSnapshot, video: episode, canPlay: canPlay(episode))).id(episode.id)
+                LibraryDetailFacts(fileInfo: fileInfo(episode),
+                                   tracks: LibraryMediaTrackSnapshot.value(trackSnapshot, video: episode, canPlay: canPlay(episode))).id(episode.id)
             }
             ForEach(Self.seasons(for: episodes)) { season in
                 LibraryCardShelf(title: season.title, heading: .system(size: 18, weight: .semibold)) {
@@ -1167,56 +1164,51 @@ struct LibrarySeriesPage: View {
     }
 }
 
-/// Hover-only details fit between the unchanged centered episode label and
-/// the playback controls. Use only the two requested preview rows.
-struct LibraryEpisodeHoverDetails: View {
-    let rows: [String]
-    let cardSize: CGSize
-    let centerTitleHeight: CGFloat
-    @Environment(\.colorScheme) private var scheme
+/// The lazy Home shelf hydrates only a displayed card lacking valid timing.
+/// Its local result is keyed to the exact indexed file version.
+struct LibraryContinueWatchingCard: View {
+    let entry: LibraryContinueWatchingEntry
+    let canPlay: Bool
+    let loadTracks: (LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?
+    let updateContinueWatching: (LibraryFolderStore.IndexedVideo, LibraryFolderStore.ContinueWatchingAction) -> Void
+    let play: () -> Void
+    @State private var loadedTracks: LibraryMediaTrackSnapshot?
 
-    static let rowHeight: CGFloat = 14
-    static let rowGap: CGFloat = 2
-    // The control strip starts at 40pt, but the play pill lies 12pt above
-    // the bottom; position text in the strip's clear upper area.
-    static let bottomInset: CGFloat = 42
-
-    static func visibleRows(_ rows: [String], cardSize: CGSize, centerTitleHeight: CGFloat) -> [String] {
-        guard centerTitleHeight > 0, cardSize.width > 26 else { return [] }
-        // The existing title has 22pt bottom padding; its center is 11pt
-        // above card center. Reserve 6pt above the details to prevent overlap.
-        let titleBottom = (cardSize.height - 24) / 2 + centerTitleHeight / 2
-        let available = max(0, cardSize.height - bottomInset - titleBottom - 6)
-        let count = Int(floor((available + rowGap) / (rowHeight + rowGap)))
-        return Array(rows.prefix(min(2, count)))
+    private var tracks: LibraryTrackDetails? {
+        LibraryMediaTrackSnapshot.value(loadedTracks, video: entry.video, canPlay: canPlay)
     }
+
+    static func probeKey(for video: LibraryFolderStore.IndexedVideo, canPlay: Bool,
+                         probedDuration: Double? = nil) -> String? {
+        guard canPlay, video.isOnline, !video.isMissing,
+              LibraryVideoCard.timingDuration(for: video, probedDuration: probedDuration) == nil,
+              LibraryVideoCard.validDuration(video.mediaDuration) == nil,
+              LibraryVideoCard.validDuration(probedDuration) == nil else { return nil }
+        // An invalid resume cannot be corrected by guessing or probing a
+        // duration. A valid legacy resume without a duration can be.
+        if LibraryVideoCard.isInProgress(video), video.resumePosition?.isFinite != true { return nil }
+        return LibraryMediaTrackSnapshot.key(for: video, canPlay: canPlay)
+    }
+
+    private var probeKey: String? { Self.probeKey(for: entry.video, canPlay: canPlay, probedDuration: tracks?.duration) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Self.rowGap) {
-            ForEach(Array(Self.visibleRows(rows, cardSize: cardSize, centerTitleHeight: centerTitleHeight).enumerated()), id: \.offset) { _, row in
-                rowText(row)
-                    .font(.system(size: 12))
-                    .foregroundStyle(LibraryV2Theme.secondary(scheme))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(height: Self.rowHeight, alignment: .leading)
-                    .clipped()
-                    .help(row)
-                    .accessibilityLabel(row)
+        LibraryVideoCard.continueWatching(video: entry.video, title: entry.title, episodeLabel: entry.episodeLabel,
+                                          hasMenu: true, canPlay: canPlay, probedDuration: tracks?.duration,
+                                          itemSelection: LibraryItemSelection(entry), action: play)
+            .overlay(alignment: .bottomTrailing) {
+                LibraryContinueWatchingMenu(title: entry.title ?? entry.video.title, select: { action in
+                    updateContinueWatching(entry.target(for: action), action)
+                }, selection: LibraryItemSelection(entry))
+                .padding(.trailing, 12)
+                .padding(.bottom, 8)
             }
-        }
-        .padding(.horizontal, 12)
-        .padding(.bottom, Self.bottomInset)
-    }
-
-    private func rowText(_ row: String) -> Text {
-        let prefix = "Audio: "
-        if row.hasPrefix(prefix) {
-            return Text(prefix).fontWeight(.semibold).foregroundColor(LibraryV2Theme.primary(scheme))
-            + Text(String(row.dropFirst(prefix.count))).foregroundColor(LibraryV2Theme.secondary(scheme))
-        }
-        return Text(row)
+            .modifier(LibraryItemSecondaryMenu(selection: LibraryItemSelection(entry)))
+            .task(id: probeKey) {
+                guard let key = probeKey, let result = await loadTracks(entry.video),
+                      !Task.isCancelled else { return }
+                loadedTracks = .init(key: key, details: result)
+            }
     }
 }
 
@@ -1228,13 +1220,7 @@ struct LibraryEpisodeCard: View {
     let markWatched: ([Int64], Bool) -> Void
     var loadTracks: ((LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?)? = nil
     let play: () -> Void
-    @State private var loadedTracks: (key: String, details: LibraryTrackDetails)?
-    @State private var loadingKey: String?
-    @State private var hovered = false
-
-    private var versionKey: String {
-        "\(episode.id):\(episode.folderID):\(episode.relativePath):\(episode.fileSize ?? -1):\(episode.fileModifiedAt ?? -1):\(episode.fileFingerprint?.base64EncodedString() ?? "-"):\(episode.isOnline):\(canPlay)"
-    }
+    @State private var loadedTracks: LibraryMediaTrackSnapshot?
 
     static func totalRuntime(for episode: LibraryFolderStore.IndexedVideo, probed: Double? = nil) -> String? {
         guard !episode.isWatched, episode.lastPlayedAt == nil, (episode.resumePosition ?? 0) == 0 else { return nil }
@@ -1242,31 +1228,15 @@ struct LibraryEpisodeCard: View {
     }
 
     private var tracks: LibraryTrackDetails? {
-        if let loadedTracks, loadedTracks.key == versionKey { return loadedTracks.details }
-        return episode.trackMetadata
+        LibraryMediaTrackSnapshot.value(loadedTracks, video: episode, canPlay: canPlay)
     }
 
     private var totalRuntime: String? {
         Self.totalRuntime(for: episode, probed: tracks?.duration)
     }
 
-    static func hoverRows(for episode: LibraryFolderStore.IndexedVideo, tracks: LibraryTrackDetails?, hovered: Bool) -> [String] {
-        guard hovered else { return [] }
-        let audio = tracks?.audio ?? []
-        return [LibraryHeroPlaybackControls.episodeSubtitle(for: episode),
-                audio.isEmpty ? nil : "Audio: " + audio.joined(separator: ", ")].compactMap { $0 }
-    }
-
-    @MainActor
-    private func loadMetadata() async {
-        guard canPlay, episode.isOnline, let loadTracks else { return }
-        let key = versionKey
-        guard loadingKey != key else { return }
-        loadingKey = key
-        defer { if loadingKey == key { loadingKey = nil } }
-        if let details = await loadTracks(episode), !Task.isCancelled {
-            loadedTracks = (key, details)
-        }
+    private var probeKey: String? {
+        LibraryContinueWatchingCard.probeKey(for: episode, canPlay: canPlay, probedDuration: tracks?.duration)
     }
 
     var actionTitle: String { LibraryPortraitStatus.actionTitle(isWatched: episode.isWatched) }
@@ -1276,23 +1246,20 @@ struct LibraryEpisodeCard: View {
     var body: some View {
         LibraryVideoCard.continueWatching(video: episode, title: LibrarySeriesPage.episodeCardLabel(episode),
                                           hasMenu: true, showType: false, canPlay: canPlay,
-                                          totalRuntime: totalRuntime,
-                                          episodeHoverRows: Self.hoverRows(for: episode, tracks: tracks, hovered: hovered), action: play)
+                                          totalRuntime: totalRuntime, probedDuration: tracks?.duration,
+                                          seasonEpisode: true,
+                                          itemSelection: .video(episode.id), action: play)
             .overlay(alignment: .bottomTrailing) {
                 LibraryContinueWatchingMenu(title: LibrarySeriesPage.episodeCardLabel(episode),
-                                            select: { _ in toggleWatched() }, portraitActionTitle: actionTitle)
+                                            select: { _ in toggleWatched() }, portraitActionTitle: actionTitle, selection: .video(episode.id))
                     .padding(.trailing, 12)
                     .padding(.bottom, 8)
             }
-            .onHover { hovered = $0 }
-            .task(id: versionKey) {
-                guard !episode.isWatched, episode.lastPlayedAt == nil,
-                      (episode.resumePosition ?? 0) == 0, totalRuntime == nil else { return }
-                await loadMetadata()
-            }
-            .task(id: hovered ? versionKey : nil) {
-                guard hovered, tracks == nil else { return }
-                await loadMetadata()
+            .modifier(LibraryItemSecondaryMenu(selection: .video(episode.id)))
+            .task(id: probeKey) {
+                guard let key = probeKey, let loadTracks, let details = await loadTracks(episode),
+                      !Task.isCancelled else { return }
+                loadedTracks = .init(key: key, details: details)
             }
     }
 }
@@ -1327,8 +1294,8 @@ struct LibraryMoviePage: View {
                 .padding(.top, 24)
         } shelves: {
             if let video {
-                LibraryDetailFacts(video: video, fileInfo: fileInfo(video), canPlay: canPlay(video),
-                                   series: false, tracks: LibraryMediaTrackSnapshot.value(trackSnapshot, video: video, canPlay: canPlay(video))).id(video.id)
+                LibraryDetailFacts(fileInfo: fileInfo(video),
+                                   tracks: LibraryMediaTrackSnapshot.value(trackSnapshot, video: video, canPlay: canPlay(video))).id(video.id)
             }
         }
         .task(id: video.map { LibraryMediaTrackSnapshot.key(for: $0, canPlay: canPlay($0)) }) {
@@ -1418,28 +1385,57 @@ struct LibraryPortraitCard: View {
     let entry: LibraryPosterEntry
     var showType = true
     var canPlay = true
+    var loadTracks: ((LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?)? = nil
     let markWatched: ([Int64], Bool) -> Void
     let action: () -> Void
     @State private var hovered = false
     @State private var menuOpen = false
     @State private var confirmSeries = false
     @State private var pendingWatched = true
+    @State private var visible = false
+    @State private var loadedTracks: LibraryMediaTrackSnapshot?
+    @Environment(\.libraryPortraitShelfVisible) private var shelfVisible
     @FocusState private var focused: Focus?
+    @Environment(\.libraryItemActionRouting) private var routing
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private enum Focus: Hashable { case poster, menu }
     private var nextWatched: Bool { entry.portraitStatus != .watched }
-    private var actionTitle: String { LibraryPortraitStatus.actionTitle(isWatched: !nextWatched) }
+    private var actionTitle: String {
+        if case .show = entry.id { return "Mark All Episodes as \(nextWatched ? "Watched" : "Unwatched")…" }
+        return LibraryPortraitStatus.actionTitle(isWatched: !nextWatched)
+    }
+
+    // Accessibility uses the same grouped confirmation as the native menu.
+    // Keep isolated preview/legacy callers' existing fallback below.
+    static func routeWatched(_ entry: LibraryPosterEntry, through routing: LibraryItemActionRouting?) -> Bool {
+        guard let routing else { return false }
+        routing.perform(LibraryItemSelection(entry), .toggleWatched)
+        return true
+    }
+
+    static func probeKey(for entry: LibraryPosterEntry, canPlay: Bool, probedDuration: Double? = nil) -> String? {
+        guard case .video = entry.id, entry.video.kind == "movie" || entry.video.kind == "other" else { return nil }
+        return LibraryContinueWatchingCard.probeKey(for: entry.video, canPlay: canPlay, probedDuration: probedDuration)
+    }
+
+    private var tracks: LibraryTrackDetails? {
+        LibraryMediaTrackSnapshot.value(loadedTracks, video: entry.video, canPlay: canPlay)
+    }
+    private var probeKey: String? {
+        guard visible, shelfVisible, loadTracks != nil else { return nil }
+        return Self.probeKey(for: entry, canPlay: canPlay, probedDuration: tracks?.duration)
+    }
 
     var body: some View {
         LibraryVideoCard(video: entry.video, showTitle: entry.showTitle, seriesMetadata: entry.seriesMetadata,
                          portraitStatus: entry.portraitStatus, showType: showType, canPlay: canPlay,
-                         portraitFocused: focused != nil, portraitHovered: hovered || menuOpen, action: action)
+                         probedDuration: tracks?.duration, portraitFocused: focused != nil, portraitHovered: hovered || menuOpen, action: action)
             .focused($focused, equals: .poster)
             .accessibilityAction(named: Text(actionTitle), mark)
             .overlay(alignment: .topTrailing) {
                 if hovered || focused != nil || menuOpen {
                     LibraryContinueWatchingMenu(title: entry.showTitle ?? entry.video.title,
-                                                select: { _ in mark() }, portraitActionTitle: actionTitle, portraitStyle: true,
+                                                select: { _ in mark() }, portraitActionTitle: actionTitle, selection: LibraryItemSelection(entry), portraitStyle: true,
                                                 onMenuOpen: { menuOpen = $0 })
                         .focused($focused, equals: .menu)
                         .padding(10)
@@ -1448,7 +1444,15 @@ struct LibraryPortraitCard: View {
             }
             .animation(reduceMotion ? .easeInOut(duration: 0.1) : .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.15),
                        value: hovered || focused != nil || menuOpen)
+            .modifier(LibraryItemSecondaryMenu(selection: LibraryItemSelection(entry)))
+            .onChange(of: focused) { _, focused in routing?.focus(LibraryItemSelection(entry), focused != nil) }
             .onHover { hovered = $0 }
+            .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
+            .task(id: probeKey) {
+                guard let key = probeKey, let loadTracks, let details = await loadTracks(entry.video),
+                      !Task.isCancelled else { return }
+                loadedTracks = .init(key: key, details: details)
+            }
             .alert(pendingWatched ? "Mark all episodes as watched?" : "Mark all episodes as unwatched?", isPresented: $confirmSeries) {
                 Button("Cancel", role: .cancel) {}
                 Button(pendingWatched ? "Mark as Watched" : "Mark as Unwatched") { markWatched(entry.watchedTargetIDs, pendingWatched) }
@@ -1458,6 +1462,7 @@ struct LibraryPortraitCard: View {
     }
 
     private func mark() {
+        guard !Self.routeWatched(entry, through: routing) else { return }
         guard !entry.watchedTargetIDs.isEmpty else { return }
         if case .show = entry.id {
             pendingWatched = nextWatched
@@ -1480,15 +1485,17 @@ struct LibraryVideoCard: View {
     var showType = true
     var canPlay = true
     var totalRuntime: String? = nil
-    // nil for all non-episode cards; empty means episode card not hovered.
-    var episodeHoverRows: [String]? = nil
+    var probedDuration: Double? = nil
+    // Season rows show only the centered episode label, not a second year/episode line.
+    var seasonEpisode = false
     var posterArtwork: Image? = nil
     var portraitFocused = false
     var portraitHovered = false
+    var itemSelection: LibraryItemSelection? = nil
     let action: () -> Void
-    @State private var centerTitleHeight: CGFloat = 0
     @State private var hovered = false
     @FocusState private var focused: Bool
+    @Environment(\.libraryItemActionRouting) private var routing
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -1498,11 +1505,12 @@ struct LibraryVideoCard: View {
 
     static func continueWatching(video: LibraryFolderStore.IndexedVideo, title: String? = nil,
                                  episodeLabel: String? = nil, hasMenu: Bool = false,
-                                 showType: Bool = true, canPlay: Bool = true, totalRuntime: String? = nil,
-                                 episodeHoverRows: [String]? = nil, action: @escaping () -> Void) -> Self {
+                                 showType: Bool = true, canPlay: Bool = true, totalRuntime: String? = nil, probedDuration: Double? = nil,
+                                 seasonEpisode: Bool = false, itemSelection: LibraryItemSelection? = nil,
+                                 action: @escaping () -> Void) -> Self {
         Self(video: video, wide: true, showProgress: true, titleOverride: title,
-             episodeLabel: episodeLabel, hasMenu: hasMenu, showType: showType, canPlay: canPlay, totalRuntime: totalRuntime,
-             episodeHoverRows: episodeHoverRows, action: action)
+             episodeLabel: episodeLabel, hasMenu: hasMenu, showType: showType, canPlay: canPlay, totalRuntime: totalRuntime, probedDuration: probedDuration,
+             seasonEpisode: seasonEpisode, itemSelection: itemSelection, action: action)
     }
 
     static func typeLabel(for kind: String?) -> String {
@@ -1531,20 +1539,23 @@ struct LibraryVideoCard: View {
             .minimumScaleFactor(0.75)
     }
 
-    static func portraitMetadata(video: LibraryFolderStore.IndexedVideo, seriesMetadata: [String]?) -> String? {
+    static func portraitMetadata(video: LibraryFolderStore.IndexedVideo, seriesMetadata: [String]?, probedDuration: Double? = nil) -> String? {
         var fields = seriesMetadata ?? LibraryDisplayMetadata.yearAndGenres(video, includeGenres: false)
         if seriesMetadata == nil {
-            if isInProgress(video), let remaining = timeLeft(video) { fields.append(remaining) }
-            else if let runtime = LibraryDisplayMetadata.runtime(seconds: video.mediaDuration ?? video.playbackDuration) { fields.append(runtime) }
+            if isInProgress(video), let remaining = timeLeft(video, probedDuration: probedDuration) {
+                fields.append(remaining)
+            } else if let runtime = LibraryDisplayMetadata.runtime(seconds: [video.mediaDuration, video.playbackDuration, probedDuration].compactMap(validDuration).first) {
+                fields.append(runtime)
+            }
         }
         var seen = Set<String>()
         let unique = fields.filter { seen.insert($0).inserted }
         return unique.isEmpty ? nil : unique.joined(separator: " · ")
     }
 
-    private var metadata: String? { Self.portraitMetadata(video: video, seriesMetadata: seriesMetadata) }
+    private var metadata: String? { Self.portraitMetadata(video: video, seriesMetadata: seriesMetadata, probedDuration: probedDuration) }
 
-    @ViewBuilder private var artwork: some View {
+    @ViewBuilder func artwork(hovered: Bool) -> some View {
         ZStack(alignment: .bottomLeading) {
             LibraryArtworkViewport(size: size, hovered: wide ? hovered : (hovered || portraitHovered),
                                    reduceMotion: reduceMotion) {
@@ -1554,12 +1565,8 @@ struct LibraryVideoCard: View {
                     } else {
                         posterStyle.background.opacity(canPlay ? 1 : 0.55)
                         VStack(spacing: 4) {
-                            if episodeHoverRows != nil {
-                                titleText.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { centerTitleHeight = $0 }
-                            } else {
-                                titleText
-                            }
-                            if wide, episodeHoverRows == nil, let information = episodeLabel ?? video.year.map(String.init) {
+                            titleText
+                            if wide, !seasonEpisode, let information = episodeLabel ?? video.year.map(String.init) {
                                 Text(information).font(.system(size: 12)).foregroundStyle(scheme == .dark ? .white.opacity(0.70) : LibraryV2Theme.secondary(scheme))
                                     .lineLimit(1)
                             }
@@ -1575,9 +1582,6 @@ struct LibraryVideoCard: View {
             if showProgress {
                 LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom)
                     .frame(height: 40).allowsHitTesting(false)
-                if let episodeHoverRows, !episodeHoverRows.isEmpty {
-                    LibraryEpisodeHoverDetails(rows: episodeHoverRows, cardSize: size, centerTitleHeight: centerTitleHeight)
-                }
                 progressPill(video).padding(.leading, 12).padding(.trailing, hasMenu ? 44 : 12).padding(.bottom, 9)
             }
         }
@@ -1619,12 +1623,15 @@ struct LibraryVideoCard: View {
             if wide { cardButton.focused($focused) }
             else { cardButton }
         }
+        .onChange(of: focused) { _, focused in
+            if let itemSelection { routing?.focus(itemSelection, focused) }
+        }
     }
 
     private var cardButton: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: wide ? 0 : LibraryHomeLayout.posterLabelGap) {
-                artwork
+                artwork(hovered: hovered)
                 if !wide {
                     VStack(alignment: .leading, spacing: 3) {
                         if posterArtwork != nil {
@@ -1646,8 +1653,7 @@ struct LibraryVideoCard: View {
         .onHover { hovered = $0 }
         .libraryActionCursor()
         .disabled(!opensDetails && (!canPlay || !video.isOnline))
-        .accessibilityLabel(([title, episodeLabel, showType ? typeLabel : nil, wide ? nil : portraitStatus?.rawValue].compactMap { $0 } +
-                             LibraryEpisodeHoverDetails.visibleRows(episodeHoverRows ?? [], cardSize: size, centerTitleHeight: centerTitleHeight)).joined(separator: ", "))
+        .accessibilityLabel([title, episodeLabel, showType ? typeLabel : nil, wide ? nil : portraitStatus?.rawValue].compactMap { $0 }.joined(separator: ", "))
         .accessibilityHint(opensDetails ? (showTitle != nil ? "Opens episodes" : "Opens details") : "Plays video")
     }
 
@@ -1657,12 +1663,47 @@ struct LibraryVideoCard: View {
         !video.isWatched && (video.resumePosition ?? 0) > 0
     }
 
-    static func timeLeft(_ video: LibraryFolderStore.IndexedVideo) -> String? {
-        guard let duration = video.playbackDuration, let position = video.resumePosition,
-              duration.isFinite, position.isFinite, duration > 0, position >= 0, duration > position else { return nil }
-        let minutes = ceil((duration - position) / 60)
-        guard minutes < Double(Int.max) else { return nil }
-        return remainingLabel(minutes: Int(minutes))
+    static func validDuration(_ duration: Double?) -> Double? {
+        guard let duration, duration.isFinite, duration > 0,
+              ceil(duration / 60) < Double(Int.max) else { return nil }
+        return duration
+    }
+
+    static func timingDuration(playback: Double?, media: Double?, probed: Double?,
+                               position: Double?, inProgress: Bool) -> Double? {
+        if inProgress {
+            guard let position, position.isFinite, position > 0 else { return nil }
+            return [playback, probed, media].compactMap(validDuration).first { $0 > position }
+        }
+        return [playback, probed, media].compactMap(validDuration).first
+    }
+
+    static func timingDuration(for video: LibraryFolderStore.IndexedVideo, probedDuration: Double? = nil) -> Double? {
+        timingDuration(playback: video.playbackDuration, media: video.mediaDuration, probed: probedDuration,
+                       position: video.resumePosition, inProgress: isInProgress(video))
+    }
+
+    static func timeLeft(_ video: LibraryFolderStore.IndexedVideo, probedDuration: Double? = nil) -> String? {
+        guard isInProgress(video), let duration = timingDuration(for: video, probedDuration: probedDuration),
+              let position = video.resumePosition else { return nil }
+        return remainingLabel(minutes: Int(ceil((duration - position) / 60)))
+    }
+
+    struct PlaybackTiming: Equatable {
+        let progress: Double?
+        let text: String?
+    }
+
+    static func playbackTiming(for video: LibraryFolderStore.IndexedVideo, probedDuration: Double? = nil,
+                               totalRuntime: String? = nil) -> PlaybackTiming {
+        let duration = timingDuration(for: video, probedDuration: probedDuration)
+        if isInProgress(video) {
+            guard let duration, let position = video.resumePosition else {
+                return .init(progress: nil, text: nil)
+            }
+            return .init(progress: position / duration, text: timeLeft(video, probedDuration: probedDuration))
+        }
+        return .init(progress: nil, text: totalRuntime ?? LibraryDisplayMetadata.runtime(seconds: duration))
     }
 
     static func remainingLabel(minutes: Int) -> String {
@@ -1672,14 +1713,9 @@ struct LibraryVideoCard: View {
     }
 
     private func progressPill(_ video: LibraryFolderStore.IndexedVideo) -> some View {
-        let duration = video.playbackDuration ?? 0
-        let position = video.resumePosition ?? 0
-        let progress = duration.isFinite && position.isFinite && duration > 0 ? min(1, max(0, position / duration)) : 0
-        let playbackTime = Self.isInProgress(video) ? Self.timeLeft(video)
-            : (totalRuntime ?? LibraryDisplayMetadata.runtime(seconds: video.mediaDuration ?? video.playbackDuration))
-        return LibraryWidePlaybackStrip(progress: Self.isInProgress(video) && progress > 0 ? progress : nil,
-                                        playbackTime: playbackTime, unavailable: !canPlay || !video.isOnline)
-
+        let timing = Self.playbackTiming(for: video, probedDuration: probedDuration, totalRuntime: totalRuntime)
+        return LibraryWidePlaybackStrip(progress: timing.progress, playbackTime: timing.text,
+                                        unavailable: !canPlay || !video.isOnline)
     }
 
 }
@@ -1710,12 +1746,12 @@ struct LibraryWidePlaybackStrip: View {
         HStack(spacing: 6) {
             if unavailable {
                 Image(systemName: "externaldrive.badge.xmark").font(.system(size: 12))
-                Text("Unavailable").font(.system(size: 11, design: .monospaced))
+                Text("Unavailable").font(.system(size: 11))
             } else {
                 Image(systemName: "play.fill").font(.system(size: 12, weight: .semibold))
                 if let progress { LibraryCardProgressTrack(progress: progress) }
                 if let playbackTime {
-                    Text(playbackTime).font(.system(size: 11, design: .monospaced))
+                    Text(playbackTime).font(.system(size: 11))
                         .lineLimit(1).minimumScaleFactor(0.75)
                 }
             }
@@ -1754,7 +1790,7 @@ private struct LibraryV2CardButtonStyle: ButtonStyle {
 struct LibraryCardProgressTrack: View {
     let progress: Double
 
-    static let width: CGFloat = 44
+    static let width: CGFloat = 36
     static let height: CGFloat = 4
 
     static func fillWidth(for progress: Double) -> CGFloat {

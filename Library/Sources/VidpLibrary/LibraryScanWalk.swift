@@ -141,8 +141,45 @@ enum LibraryScanWalk {
         return Result(root: root, reachable: true, complete: complete, files: files)
     }
 
-    /// Attach file evidence on the first standalone write. Legacy import and
-    /// subsequent checkpoints do not read the file again.
+    /// A bounded fresh observation for legacy values that have no fingerprint.
+    /// Compare the opened descriptor and pathname before/after reading, so a
+    /// replacement or modification while sampling is never accepted.
+    struct PlaybackObservation: Sendable {
+        let canonicalPath: String
+        let identity: LibraryDiskFileIdentity
+        let fingerprint: Data
+        let mtime: Double?
+        let resourceID: Data?
+
+        func stillCurrent(at path: String) -> Bool {
+            let resolved = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+            guard resolved.path == canonicalPath,
+                  let current = try? LibraryDiskPath.fileIdentity(resolved) else { return false }
+            return current == identity
+        }
+    }
+
+    static func stablePlaybackObservation(at path: String) -> PlaybackObservation? {
+        let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+        guard let identity = try? LibraryDiskPath.fileIdentity(url), identity.size > 0,
+              let metadata = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileResourceIdentifierKey]),
+              let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        var before = stat(), after = stat()
+        guard fstat(file.fileDescriptor, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
+              LibraryDiskFileIdentity(before) == identity,
+              let digest = try? fingerprint(file, size: identity.size),
+              fstat(file.fileDescriptor, &after) == 0, LibraryDiskFileIdentity(after) == identity else { return nil }
+        let resourceID: Data?
+        if let number = metadata.fileResourceIdentifier as? NSNumber { resourceID = Data(number.stringValue.utf8) }
+        else { resourceID = metadata.fileResourceIdentifier as? Data }
+        let observation = PlaybackObservation(canonicalPath: url.path, identity: identity, fingerprint: digest,
+            mtime: metadata.contentModificationDate?.timeIntervalSince1970, resourceID: resourceID)
+        return observation.stillCurrent(at: path) ? observation : nil
+    }
+
+    /// Attach file evidence on the first standalone write. Subsequent
+    /// checkpoints do not read the file again.
     static func playbackFingerprint(at path: String) -> Data? {
         let url = URL(fileURLWithPath: path)
         guard let metadata = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
@@ -155,6 +192,10 @@ enum LibraryScanWalk {
     private static func fingerprint(_ url: URL, size: Int64) throws -> Data {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
+        return try fingerprint(file, size: size)
+    }
+
+    private static func fingerprint(_ file: FileHandle, size: Int64) throws -> Data {
         let span = Int(min(size, 65_536))
         guard let head = try file.read(upToCount: span), head.count == span else {
             throw CocoaError(.fileReadUnknown)

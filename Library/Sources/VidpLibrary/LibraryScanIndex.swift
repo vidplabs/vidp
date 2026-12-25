@@ -76,6 +76,7 @@ enum LibraryScanIndex {
         let revision = try observationRevision ?? LibraryPlaybackStore.nextObservationRevision(in: db)
         let timestamp = now.timeIntervalSince1970
         let inferenceYear = LibraryInferenceYear.year(at: now)
+        let removalGuards = Set(try Data.fetchAll(db, sql: "SELECT path_hash FROM permanent_removal_path_epoch WHERE revision > ?", arguments: [revision]))
         var report = Report()
         var available: [Input] = []
         var scanned: Set<Int64> = []
@@ -95,6 +96,10 @@ enum LibraryScanIndex {
                 if result.complete { scanned.insert(id) }
             } else {
                 report.unreachable += 1
+                // A walk started before permanent removal may have older
+                // availability information for a newly re-acquired path.
+                // Defer offline writes until a fresh scan in that rare case.
+                guard removalGuards.isEmpty else { continue }
                 try db.execute(sql: """
                     UPDATE media_file SET state = 'offline'
                     WHERE folder_id = ? AND state = 'present'
@@ -116,7 +121,8 @@ enum LibraryScanIndex {
         let verifiedDiscoveries = listed.filter { entry in
             // An unreadable file is still present in the directory listing,
             // but it cannot replace verified identity or prove a move.
-            guard let fingerprint = entry.file.fingerprint else { return false }
+            guard let fingerprint = entry.file.fingerprint,
+                  !removalGuards.contains(LibraryPlaybackStore.permanentRemovalPathKey(entry.absolutePath)) else { return false }
             guard let later = newerByPath[entry.absolutePath] else { return true }
             return fingerprint == later
         }
@@ -124,7 +130,7 @@ enum LibraryScanIndex {
             guard let root = roots[path.folder] else { return false }
             let absolute = URL(fileURLWithPath: root, isDirectory: true)
                 .appendingPathComponent(path.relative).standardizedFileURL.path
-            return newerByPath[absolute] != nil
+            return newerByPath[absolute] != nil || removalGuards.contains(LibraryPlaybackStore.permanentRemovalPathKey(absolute))
         }
         // Overlapping roots can observe one physical path more than once.
         // If they disagree about its contents mid-walk, defer that path.
@@ -419,7 +425,8 @@ enum LibraryScanIndex {
                     && (assigned[entry.path].map { provisionalIDs.contains($0) } ?? (detached == nil))
                 // Technical metadata belongs to this file version, not its path or show.
                 try db.execute(sql: """
-                    UPDATE media_file SET audio_langs = NULL, sub_langs = NULL, duration = NULL, probed_at = NULL
+                    UPDATE media_file SET audio_langs = NULL, sub_langs = NULL, duration = NULL,
+                        width = NULL, height = NULL, video_codec = NULL, hdr = NULL, probed_at = NULL
                     WHERE id = ? AND (size IS NOT ? OR mtime IS NOT ? OR fingerprint IS NOT ?)
                     """, arguments: [id, file.size, file.mtime, file.fingerprint])
                 try db.execute(sql: """
@@ -444,7 +451,23 @@ enum LibraryScanIndex {
                 folderName: entry.root.url.lastPathComponent, hint: hints[entry.root.id] ?? .mixed,
                 inferenceYear: inferenceYear, in: db)
         }
-        report.indexed = currentByAbsolute.count
+        // Keep walking ignored identities so renames and replacements still
+        // reconcile normally, but don't report ignored files as indexed
+        // library items. Count one physical path across overlapping roots.
+        let hiddenRows = try Row.fetchAll(db, sql: """
+            SELECT m.folder_id, m.rel_path, m.fingerprint FROM media_file m
+            LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
+            WHERE m.folder_id IS NOT NULL AND m.fingerprint IS NOT NULL
+              AND (m.user_ignored = 1 OR i.user_hidden = 1 OR s.user_hidden = 1)
+            """)
+        let hiddenByPath: [Path: Data] = Dictionary(uniqueKeysWithValues: hiddenRows.map {
+            (Path(folder: $0["folder_id"], relative: $0["rel_path"]), $0["fingerprint"])
+        })
+        report.indexed = currentByAbsolute.values.filter { observations in
+            observations.contains { observation in
+                hiddenByPath[observation.path] != observation.file.fingerprint
+            }
+        }.count
 
         for old in previous where scanned.contains(old.path.folder)
             && !listedPaths.contains(old.path) && !reused.contains(old.id) && old.state != "ignored"
@@ -461,8 +484,12 @@ enum LibraryScanIndex {
             try db.execute(sql: """
                 UPDATE media_file SET state = 'ignored'
                 WHERE folder_id = ? AND state = 'missing' AND missing_since <= ?
-                  AND (EXISTS (SELECT 1 FROM item WHERE id = media_file.item_id
+                  AND (user_ignored = 1 OR user_visibility_updated_at IS NOT NULL
+                       OR EXISTS (SELECT 1 FROM item WHERE id = media_file.item_id
                              AND (local_grouping = 0 OR locked = 1 OR provider IS NOT NULL OR match_state = 'manual'))
+                       OR EXISTS (SELECT 1 FROM item i LEFT JOIN show s ON s.id = i.show_id
+                            WHERE i.id = media_file.item_id
+                              AND (i.user_visibility_updated_at IS NOT NULL OR s.user_visibility_updated_at IS NOT NULL))
                        OR EXISTS (SELECT 1 FROM playback_state WHERE media_file_id = media_file.id))
                 """, arguments: [id, deadline])
             try db.execute(sql: """
@@ -472,12 +499,22 @@ enum LibraryScanIndex {
         }
         try db.execute(sql: """
             DELETE FROM item WHERE local_grouping = 1 AND locked = 0 AND provider IS NULL AND match_state != 'manual'
+              AND user_hidden = 0 AND user_visibility_updated_at IS NULL
               AND NOT EXISTS (SELECT 1 FROM media_file WHERE item_id = item.id);
             DELETE FROM season WHERE show_id IN (SELECT id FROM show WHERE local_group_key IS NOT NULL AND provider IS NULL)
               AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = season.show_id AND season_number = season.number);
             DELETE FROM show WHERE local_group_key IS NOT NULL AND provider IS NULL
+              AND user_hidden = 0 AND user_visibility_updated_at IS NULL
               AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = show.id);
             """)
+        let hasVisibilityDecision = try Bool.fetchOne(db, sql: """
+            SELECT EXISTS(SELECT 1 FROM media_file WHERE user_visibility_updated_at IS NOT NULL)
+                OR EXISTS(SELECT 1 FROM item WHERE user_visibility_updated_at IS NOT NULL)
+                OR EXISTS(SELECT 1 FROM show WHERE user_visibility_updated_at IS NOT NULL)
+            """) == true
+        if hasVisibilityDecision {
+            try LibrarySchema.rebuildSearchIndex(in: db)
+        }
         return report
     }
 
@@ -517,27 +554,43 @@ enum LibraryScanIndex {
     }
 
     static func absorbPlayback(from provisional: Int64, into original: Int64, in db: Database) throws {
-        // The file identity and the metadata choice are independent. Keep the
-        // original media ID, but carry over a protected assignment in place of
-        // an automatic one. When both are protected, preserve the original.
+        // The file identity and metadata choice are independent. Preserve the
+        // original media ID and established protected assignments. A hidden
+        // logical group also wins over an unrelated automatic assignment,
+        // but never over an explicitly protected metadata assignment.
+        let donorItem = try Int64.fetchOne(db, sql: "SELECT item_id FROM media_file WHERE id = ?", arguments: [provisional])
+        let originalItem = try Int64.fetchOne(db, sql: "SELECT item_id FROM media_file WHERE id = ?", arguments: [original])
         try db.execute(sql: """
             WITH donor AS (
                 SELECT i.id, m.parsed, m.local_grouping_context,
                        (i.local_grouping = 0 OR i.locked = 1
-                              OR i.provider IS NOT NULL OR i.match_state = 'manual') AS protected
-                FROM media_file m JOIN item i ON i.id = m.item_id WHERE m.id = ?
+                              OR i.provider IS NOT NULL OR i.match_state = 'manual') AS protected,
+                       (i.user_hidden = 1 OR coalesce(s.user_hidden, 0) = 1) AS hidden
+                FROM media_file m JOIN item i ON i.id = m.item_id
+                LEFT JOIN show s ON s.id = i.show_id WHERE m.id = ?
             )
             UPDATE media_file AS survivor
             SET (item_id, parsed, local_grouping_context) =
                 (SELECT id, parsed, local_grouping_context FROM donor)
             WHERE id = ? AND EXISTS (
                 SELECT 1 FROM donor
-                WHERE survivor.item_id IS NULL OR (donor.protected AND NOT EXISTS (
-                    SELECT 1 FROM item i WHERE i.id = survivor.item_id
-                      AND (i.local_grouping = 0 OR i.locked = 1 OR i.provider IS NOT NULL OR i.match_state = 'manual')
-                ))
+                WHERE survivor.item_id IS NULL OR (
+                    NOT EXISTS (SELECT 1 FROM item i WHERE i.id = survivor.item_id
+                      AND (i.local_grouping = 0 OR i.locked = 1 OR i.provider IS NOT NULL OR i.match_state = 'manual'))
+                    AND (donor.protected OR (donor.hidden AND NOT EXISTS (
+                        SELECT 1 FROM item i LEFT JOIN show s ON s.id = i.show_id
+                        WHERE i.id = survivor.item_id AND (i.user_hidden = 1 OR s.user_hidden = 1)
+                    )))
+                )
             )
             """, arguments: [provisional, original])
+        if let survivingItem = try Int64.fetchOne(db, sql: "SELECT item_id FROM media_file WHERE id = ?", arguments: [original]) {
+            for (candidate, mediaID) in [(donorItem, provisional), (originalItem, original)] {
+                if let candidate, candidate != survivingItem {
+                    try LibraryItemVisibilityStore.mergeItemDecision(from: candidate, into: survivingItem, donorMediaID: mediaID, in: db)
+                }
+            }
+        }
         try LibraryPlaybackStore.mergePlayback(from: provisional, into: original, in: db)
     }
 }

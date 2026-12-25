@@ -22,10 +22,28 @@ extension LibraryTrackDetails {
     }
 }
 
-/// Bound concurrent local probes across hero and visible episode cards.
+/// Exact version identity includes the store, so isolated libraries never
+/// share work merely because their local row IDs happen to match.
+struct LibraryTrackProbeKey: Hashable, Sendable {
+    let store: ObjectIdentifier
+    let version: LibraryFolderStore.IndexedFileVersion
+
+    init(store: LibraryFolderStore, video: LibraryFolderStore.IndexedVideo) {
+        self.store = ObjectIdentifier(store)
+        version = video.fileVersion
+    }
+}
+
+/// Bound concurrent local probes across visible Library cards and heroes.
 actor LibraryTrackProbeGate {
     static let shared = LibraryTrackProbeGate()
     private var active = 0
+    private struct SharedProbe {
+        let generation: UUID
+        let task: Task<LibraryTrackDetails?, Never>
+        var waiters: Set<UUID>
+    }
+    private var inFlight: [LibraryTrackProbeKey: SharedProbe] = [:]
 
     func run(_ operation: @Sendable () async -> LibraryTrackDetails?) async -> LibraryTrackDetails? {
         while active >= 2 {
@@ -36,6 +54,67 @@ actor LibraryTrackProbeGate {
         active += 1
         defer { active -= 1 }
         return await operation()
+    }
+
+    /// Coalesce simultaneous requests for the same version. If all requesting
+    /// views leave, cancel the shared operation rather than probe unseen media.
+    func run(key: LibraryTrackProbeKey, operation: @escaping @Sendable () async -> LibraryTrackDetails?) async -> LibraryTrackDetails? {
+        guard !Task.isCancelled else { return nil }
+        let waiter = UUID()
+        let generation: UUID
+        let task: Task<LibraryTrackDetails?, Never>
+        if var shared = inFlight[key] {
+            shared.waiters.insert(waiter)
+            inFlight[key] = shared
+            generation = shared.generation; task = shared.task
+        } else {
+            generation = UUID()
+            task = Task { await self.run(operation) }
+            inFlight[key] = .init(generation: generation, task: task, waiters: [waiter])
+        }
+        let value = await withTaskCancellationHandler(operation: {
+            await task.value
+        }, onCancel: {
+            Task { await self.release(key: key, generation: generation, waiter: waiter) }
+        })
+        release(key: key, generation: generation, waiter: waiter)
+        return Task.isCancelled ? nil : value
+    }
+
+    private func release(key: LibraryTrackProbeKey, generation: UUID, waiter: UUID) {
+        guard var shared = inFlight[key], shared.generation == generation,
+              shared.waiters.remove(waiter) != nil else { return }
+        if shared.waiters.isEmpty {
+            shared.task.cancel()
+            inFlight.removeValue(forKey: key)
+        } else { inFlight[key] = shared }
+    }
+
+}
+
+/// Reuse a current cache and the same bounded, version-coalesced read-only
+/// probe for heroes, portraits, episodes, Continue Watching and Get Info.
+/// The latter may request technical fields beyond timing when needed.
+enum LibraryTrackMetadataLoader {
+    static func load(for video: LibraryFolderStore.IndexedVideo, store: LibraryFolderStore,
+                     requiresTechnicalDetails: Bool = false,
+                     inspect: @escaping @Sendable (URL) -> LibraryTrackDetails? = { LibraryTrackProbe.inspect($0) }) async -> LibraryTrackDetails? {
+        guard video.isOnline, !video.isMissing, !Task.isCancelled else { return nil }
+        @Sendable func sufficient(_ tracks: LibraryTrackDetails?) -> Bool {
+            guard let tracks, let seconds = tracks.duration, seconds.isFinite, seconds > 0 else { return false }
+            return !requiresTechnicalDetails || (tracks.width != nil && tracks.videoCodec != nil)
+        }
+        if !requiresTechnicalDetails, sufficient(video.trackMetadata) { return video.trackMetadata }
+        let key = LibraryTrackProbeKey(store: store, video: video)
+        return await LibraryTrackProbeGate.shared.run(key: key) {
+            let cached = try? await store.cachedTrackMetadata(for: video)
+            if sufficient(cached) { return cached }
+            guard !Task.isCancelled,
+                  let tracks = try? await store.inspectVideo(video, inspect: inspect),
+                  !Task.isCancelled else { return cached }
+            guard (try? await store.saveTrackMetadata(tracks, for: video)) == true else { return cached }
+            return tracks
+        }
     }
 }
 
@@ -69,17 +148,39 @@ enum LibraryTrackProbe {
                     defer { mpv_free(value) }
                     return String(cString: value)
                 }
+                func number(_ name: String) -> Int? {
+                    var value: Int64 = 0
+                    guard mpv_get_property(handle, name, MPV_FORMAT_INT64, &value) >= 0, value > 0 else { return nil }
+                    return Int(exactly: value)
+                }
                 var audio: [String] = [], subtitles: [String] = []
+                var videoTrack: String?
                 for index in 0..<count {
                     let prefix = "track-list/\(index)/"
-                    guard let type = string(prefix + "type"), type == "audio" || type == "sub" else { continue }
-                    guard let label = LibraryTrackDetails.label(language: string(prefix + "lang")) else { continue }
-                    if type == "audio" { audio.append(label) } else { subtitles.append(label) }
+                    guard let type = string(prefix + "type") else { continue }
+                    if type == "video", string(prefix + "albumart") != "yes" {
+                        if videoTrack == nil || string(prefix + "selected") == "yes" { videoTrack = prefix }
+                    } else if type == "audio" || type == "sub" {
+                        guard let label = LibraryTrackDetails.label(language: string(prefix + "lang")) else { continue }
+                        if type == "audio" { audio.append(label) } else { subtitles.append(label) }
+                    }
                 }
                 var duration: Double = 0
                 let hasDuration = mpv_get_property(handle, "duration", MPV_FORMAT_DOUBLE, &duration) >= 0
+                let width = videoTrack.flatMap { number($0 + "demux-w") ?? number("video-params/w") }
+                let height = videoTrack.flatMap { number($0 + "demux-h") ?? number("video-params/h") }
+                let codec = videoTrack.flatMap { string($0 + "codec") }
+                // Report only the transfer function actually exposed by mpv,
+                // not an inferred HDR standard, and never label an unknown as SDR.
+                let hdr: String?
+                switch videoTrack.flatMap({ _ in string("video-params/gamma") })?.lowercased() {
+                case "pq", "smpte2084": hdr = "PQ"
+                case "hlg", "arib-std-b67": hdr = "HLG"
+                default: hdr = nil
+                }
                 return LibraryTrackDetails(audio: LibraryTrackDetails.unique(audio), subtitles: LibraryTrackDetails.unique(subtitles),
-                                           duration: hasDuration ? duration : nil)
+                                           duration: hasDuration ? duration : nil, width: width, height: height,
+                                           videoCodec: codec, hdr: hdr)
             }
             if event.event_id == MPV_EVENT_END_FILE || event.event_id == MPV_EVENT_SHUTDOWN { return nil }
         }

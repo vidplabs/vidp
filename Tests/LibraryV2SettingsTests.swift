@@ -30,40 +30,132 @@ final class LibraryV2SettingsTests: XCTestCase {
     @MainActor
     func testScanScopeUsesActualFolderAndClearsAfterQueuedFullScan() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let folder = root.appendingPathComponent("QA Folder")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let first = root.appendingPathComponent("QA Folder A")
+        let second = root.appendingPathComponent("QA Folder B")
+        try FileManager.default.createDirectory(at: first, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: second, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        for (index, file) in [first.appendingPathComponent("Alpha (2024).mkv"),
+                               second.appendingPathComponent("Beta (2024).mkv"),
+                               second.appendingPathComponent("Gamma (2024).mkv")].enumerated() {
+            try Data(repeating: UInt8(index + 1), count: 1_100_000 + index).write(to: file)
+        }
         let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite"))
-        try await store.add(folder)
+        try await store.add(first)
+        try await store.add(second)
+        _ = try await store.scan()
         let folders = try await store.folders()
-        let id = try XCTUnwrap(folders.first?.id)
+        let a = try XCTUnwrap(folders.first { $0.name == "QA Folder A" }?.id)
+        let b = try XCTUnwrap(folders.first { $0.name == "QA Folder B" }?.id)
         let scanner = LibraryScanActions(store: store)
-
-        scanner.scan(id)
-        XCTAssertTrue(scanner.isScanning)
-        XCTAssertEqual(scanner.scanningFolderID, id)
-
-        // A complete-library request queues behind the active scoped scan.
-        scanner.scan()
-        XCTAssertEqual(scanner.scanningFolderID, id)
-        for _ in 0..<100 {
-            if scanner.revision >= 2 && !scanner.isScanning { break }
-            try await Task.sleep(for: .milliseconds(20))
+        var visit = LibraryFolderScanVisit()
+        func feedback(_ id: Int64) -> LibraryScopedScanFeedback? {
+            visit.feedback(for: id, current: scanner.scopedFeedback)
         }
-        XCTAssertEqual(scanner.revision, 2)
-        XCTAssertFalse(scanner.isScanning)
-        XCTAssertNil(scanner.scanningFolderID)
-
-        scanner.scan()
-        XCTAssertTrue(scanner.isScanning)
-        XCTAssertNil(scanner.scanningFolderID)
-        for _ in 0..<100 {
-            if !scanner.isScanning { break }
-            try await Task.sleep(for: .milliseconds(20))
+        func click(_ id: Int64) {
+            let previous = scanner.scopedFeedback?.id
+            scanner.scan(id)
+            visit.select(id)
+            visit.begin(scanner.scopedFeedback, previousID: previous)
         }
-        XCTAssertFalse(scanner.isScanning)
-        XCTAssertNil(scanner.scanningFolderID)
-        XCTAssertEqual(scanner.revision, 3)
+        func assertCounts() async throws {
+            let rows = try await store.indexedVideos()
+            XCTAssertEqual(LibraryV2BrowsePresentation.folderSummary(itemCount: rows.filter { $0.folderID == a }.count, hint: .mixed), "1 item · Mixed")
+            XCTAssertEqual(LibraryV2BrowsePresentation.folderSummary(itemCount: rows.filter { $0.folderID == b }.count, hint: .mixed), "2 items · Mixed")
+        }
+        func settle(revision: Int) async throws {
+            for _ in 0..<100 {
+                if scanner.revision >= revision && !scanner.isScanning { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(scanner.revision, revision)
+            XCTAssertFalse(scanner.isScanning)
+            XCTAssertNil(scanner.scanningFolderID)
+            XCTAssertNotNil(scanner.summary, "Completed and error summaries remain available in Settings")
+        }
+
+        visit.select(a)
+        XCTAssertNil(feedback(a)); XCTAssertNil(feedback(b))
+        // The user's exact click creates the visit token synchronously.
+        // A near-instant scan retains completion even without rendering active.
+        click(a)
+        let firstRequest = try XCTUnwrap(feedback(a)?.id)
+        XCTAssertEqual(feedback(a)?.phase, .scanning)
+        XCTAssertNil(feedback(b))
+        try await settle(revision: 1)
+        XCTAssertEqual(feedback(a)?.id, firstRequest)
+        XCTAssertEqual(feedback(a)?.phase, .completed("1 videos checked"))
+        XCTAssertNil(feedback(b))
+        try await assertCounts()
+        visit.select(nil)
+        visit.select(a)
+        XCTAssertNil(feedback(a), "Leaving for any non-folder destination clears completed feedback")
+
+        // A scoped scan launched somewhere else is not this visit's click.
+        scanner.scan(a)
+        XCTAssertNil(feedback(a))
+        try await settle(revision: 2)
+        XCTAssertNil(feedback(a))
+
+        // Leaving and reentering while the same scan is still paused also
+        // clears the request; returning never resumes the previous banner.
+        click(a)
+        scanner.togglePause()
+        XCTAssertTrue(scanner.isPaused)
+        XCTAssertEqual(feedback(a)?.phase, .scanning)
+        visit.select(nil)
+        visit.select(a)
+        XCTAssertNil(feedback(a))
+        scanner.togglePause()
+        try await settle(revision: 3)
+        XCTAssertNil(feedback(a))
+
+        // A different folder visit owns only its own clicked scan.
+        visit.select(b)
+        click(b)
+        XCTAssertNil(feedback(a))
+        XCTAssertEqual(feedback(b)?.phase, .scanning)
+        try await settle(revision: 4)
+        XCTAssertEqual(feedback(b)?.phase, .completed("2 videos checked"))
+        visit.select(a)
+        visit.select(b)
+        XCTAssertNil(feedback(b))
+
+        // New/global work clears the old scoped request; global status and
+        // actual result are still available through Library Settings.
+        click(b)
+        scanner.scan()
+        XCTAssertEqual(scanner.scanningFolderID, b)
+        XCTAssertEqual(feedback(b)?.phase, .scanning)
+        try await settle(revision: 6)
+        XCTAssertNil(feedback(a)); XCTAssertNil(feedback(b))
+        scanner.scan()
+        XCTAssertNil(feedback(a)); XCTAssertNil(feedback(b))
+        try await settle(revision: 7)
+        XCTAssertNil(feedback(a)); XCTAssertNil(feedback(b))
+        try await assertCounts()
+
+        // A conflicting in-flight store scan makes the scoped scan fail.
+        // Only its originating visit sees the genuine error, not success.
+        let held = LibraryScanControl()
+        held.setPaused(true)
+        let blocked = Task { try await store.scan(a, control: held) }
+        defer { held.setPaused(false); blocked.cancel() }
+        try await Task.sleep(for: .milliseconds(80))
+        visit.select(a)
+        click(a)
+        XCTAssertEqual(feedback(a)?.phase, .scanning)
+        try await settle(revision: 8)
+        XCTAssertEqual(scanner.summary, "A Library scan is already running.")
+        XCTAssertEqual(feedback(a)?.phase, .failed("A Library scan is already running."))
+        XCTAssertNil(feedback(b))
+        blocked.cancel()
+        held.setPaused(false)
+        _ = try? await blocked.value
+        visit.select(b)
+        visit.select(a)
+        XCTAssertNil(feedback(a)); XCTAssertNil(feedback(b))
+        try await assertCounts()
     }
 
     @MainActor
@@ -130,16 +222,20 @@ final class LibraryV2SettingsTests: XCTestCase {
             let window = try XCTUnwrap(controller.window)
             let view = try XCTUnwrap(window.contentView)
             window.alphaValue = 0
+            await controller.prepareForPresentation()
+            let initialFrame = window.contentRect(forFrameRect: window.frame).size
             window.orderBack(nil)
             defer { window.close() }
-            for _ in 0..<50 {
+            for _ in 0..<30 {
                 try await Task.sleep(for: .milliseconds(40))
                 view.layoutSubtreeIfNeeded()
-                if abs(view.bounds.height - LibrarySettingsLayout.initialHeight) > 1 { break }
             }
             let available = window.contentRect(forFrameRect: (window.screen ?? screen).visibleFrame).size
             let cap = min(LibrarySettingsLayout.maximumHeight, available.height)
             let height = view.bounds.height
+            let measured = try XCTUnwrap(controller.measuredNaturalHeight)
+            XCTAssertEqual(height, LibrarySettingsLayout.fittingHeight(content: measured, available: available.height), accuracy: 1)
+            XCTAssertEqual(height, initialFrame.height, accuracy: 1, "First order uses actual loaded content height")
 
             XCTAssertEqual(view.bounds.width, min(LibrarySettingsLayout.width, available.width), accuracy: 1)
             XCTAssertGreaterThanOrEqual(height, min(LibrarySettingsLayout.minimumHeight, cap) - 1)
@@ -160,5 +256,141 @@ final class LibraryV2SettingsTests: XCTestCase {
             }
             print("V2 Settings QA: \(count) folders, \(view.bounds.width) × \(height), cap \(cap)")
         }
+    }
+
+    @MainActor
+    func testNativeSettingsRefitsAfterFolderChangesInSameWindow() async throws {
+        guard let screen = NSScreen.main else { throw XCTSkip("Native sizing requires a display") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite"))
+        let scanner = LibraryScanActions(store: store)
+        let controller = LibrarySettingsWindow(scanner: scanner, suggestedPlaces: { [] })
+        let window = try XCTUnwrap(controller.window)
+        let view = try XCTUnwrap(window.contentView)
+        window.alphaValue = 0
+        window.orderBack(nil)
+        defer { window.close() }
+        func settle() async throws {
+            for _ in 0..<30 {
+                try await Task.sleep(for: .milliseconds(40))
+                view.layoutSubtreeIfNeeded()
+            }
+        }
+        func awaitVisibilityFit(after generation: UUID, entries: Set<LibraryFolderStore.VisibilityEntry.ID>,
+                                overrides: Set<String>, heightMatches: (CGFloat) -> Bool) async throws {
+            // Wait for the actual published model AND its measured native fit,
+            // instead of assuming a slow CI runner processed every refresh in
+            // a fixed number of sleeps. Do not bypass the UI's refresh route.
+            let deadline = ContinuousClock.now + .seconds(12)
+            while ContinuousClock.now < deadline {
+                view.layoutSubtreeIfNeeded()
+                let state = controller.visibilityFitState
+                let available = window.contentRect(forFrameRect: (window.screen ?? screen).visibleFrame).size.height
+                if state.generation != generation, state.loaded, !state.refreshing, !state.failed,
+                   state.entries == entries, state.overrides == overrides,
+                   let natural = controller.measuredNaturalHeight,
+                   let document = scrollView(in: view)?.documentView,
+                   abs(document.bounds.height - natural) <= 1,
+                   heightMatches(natural),
+                   abs(view.bounds.height - LibrarySettingsLayout.fittingHeight(content: natural, available: available)) <= 1 {
+                    print("Settings visibility settled generation \(state.generation), entries \(state.entries.count), overrides \(state.overrides.count), natural \(natural), actual \(view.bounds.height)")
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(40))
+            }
+            let state = controller.visibilityFitState
+            XCTFail("Settings visibility did not settle: generation \(state.generation) (previous \(generation)), loaded \(state.loaded), refreshing \(state.refreshing), failed \(state.failed), entries \(state.entries) expected \(entries), overrides \(state.overrides) expected \(overrides), natural \(String(describing: controller.measuredNaturalHeight)), viewport \(view.bounds.height), document \(String(describing: scrollView(in: view)?.documentView?.bounds.height))")
+        }
+        func assertFits() throws {
+            let available = window.contentRect(forFrameRect: (window.screen ?? screen).visibleFrame).size
+            let measured = try XCTUnwrap(controller.measuredNaturalHeight)
+            XCTAssertEqual(view.bounds.height, LibrarySettingsLayout.fittingHeight(content: measured, available: available.height), accuracy: 1)
+            print("Settings fit natural \(measured), actual \(view.bounds.size), frame \(window.frame)")
+        }
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let native = view as? NSScrollView { return native }
+            return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+        }
+        try await settle()
+        try assertFits()
+        let emptyHeight = view.bounds.height
+        let initialTop = window.frame.maxY
+
+        let folder = root.appendingPathComponent(Array(repeating: "SyntheticLongFolder", count: 6).joined(separator: " "))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for (index, name) in ["Hidden Example (2024).mkv", "Ignored Example (2024).mkv", "Other Example (2024).mkv"].enumerated() {
+            try Data(repeating: UInt8(index + 1), count: 1_100_000 + index).write(to: folder.appendingPathComponent(name))
+        }
+        try await store.add(folder)
+        _ = try await store.scan()
+        scanner.publishLibraryItemChange()
+        try await settle()
+        try assertFits()
+        let oneHeight = view.bounds.height
+        XCTAssertGreaterThan(oneHeight, emptyHeight)
+        XCTAssertEqual(window.frame.maxY, initialTop, accuracy: 1)
+        let indexed = try await store.indexedVideos()
+        let hidden = try XCTUnwrap(indexed.first { $0.title.contains("Hidden") })
+        let ignored = try XCTUnwrap(indexed.first { $0.title.contains("Ignored") })
+        let other = try XCTUnwrap(indexed.first { $0.title.contains("Other") })
+        _ = try await store.setLibraryHidden(.video(hidden.id), hidden: true)
+        _ = try await store.setUserIgnored(mediaID: ignored.id, ignored: true)
+        let override = try await store.markNotMovieOrShow(.video(other.id))
+        let overrideID = try XCTUnwrap(override).id
+        let entries = try await store.libraryVisibilityEntries()
+        XCTAssertEqual(entries.count, 2)
+        let visibilityGeneration = controller.visibilityFitState.generation
+        scanner.publishLibraryItemChange()
+        try await awaitVisibilityFit(after: visibilityGeneration, entries: Set(entries.map(\.id)), overrides: [overrideID]) { $0 > oneHeight }
+        try assertFits()
+        let visibilityHeight = view.bounds.height
+        XCTAssertGreaterThan(visibilityHeight, oneHeight, "Actual Hidden/Ignored/Other rows grow the same panel")
+        let restoreGeneration = controller.visibilityFitState.generation
+        for entry in entries { _ = try await scanner.restoreItemVisibility(entry.id) }
+        _ = try await scanner.resetItemClassification(overrideID)
+        try await awaitVisibilityFit(after: restoreGeneration, entries: [], overrides: []) { abs($0 - oneHeight) <= 1 }
+        try assertFits()
+        XCTAssertEqual(view.bounds.height, oneHeight, accuracy: 1)
+
+        let width = min(530, (window.screen ?? screen).visibleFrame.width)
+        window.setContentSize(CGSize(width: width, height: view.bounds.height))
+        for index in 0..<16 {
+            let folder = root.appendingPathComponent("QA folder \(index)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try await store.add(folder)
+        }
+        scanner.publishLibraryItemChange()
+        try await settle()
+        try assertFits()
+        let cap = min(LibrarySettingsLayout.maximumHeight, window.contentRect(forFrameRect: (window.screen ?? screen).visibleFrame).height)
+        XCTAssertEqual(view.bounds.height, cap, accuracy: 1)
+        XCTAssertEqual(view.bounds.width, width, accuracy: 1)
+        XCTAssertGreaterThan(try XCTUnwrap(controller.measuredNaturalHeight), cap)
+        let scroll = try XCTUnwrap(scrollView(in: view))
+        let document = try XCTUnwrap(scroll.documentView)
+        print("Settings capped scroll document \(document.bounds.size), viewport \(scroll.contentView.bounds.size)")
+        XCTAssertGreaterThan(document.bounds.height, scroll.contentView.bounds.height)
+        let minFrame = controller.windowWillResize(window, to: CGSize(width: 10, height: 10))
+        XCTAssertEqual(window.contentRect(forFrameRect: CGRect(origin: .zero, size: minFrame)).size,
+                       CGSize(width: LibrarySettingsLayout.minimumWidth, height: LibrarySettingsLayout.minimumHeight))
+
+        // Reopen after actual hidden data changes; no stale tall frame should
+        // reach native ordering. Preserve manually resized width.
+        window.close()
+        let folders = try await store.folders()
+        for folder in folders { try await store.remove(folder.id) }
+        scanner.publishLibraryItemChange()
+        await controller.prepareForPresentation()
+        let beforeOrder = window.contentRect(forFrameRect: window.frame).size
+        window.orderBack(nil)
+        XCTAssertEqual(window.contentRect(forFrameRect: window.frame).size, beforeOrder)
+        try await settle()
+        try assertFits()
+        XCTAssertEqual(view.bounds.width, width, accuracy: 1)
+        XCTAssertEqual(view.bounds.height, beforeOrder.height, accuracy: 1)
+        XCTAssertLessThan(beforeOrder.height, cap - 40)
+        print("Settings reopen pre-order \(beforeOrder), settled \(view.bounds.size)")
     }
 }

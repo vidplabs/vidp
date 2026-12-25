@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import CryptoKit
 import Foundation
 import GRDB
 
@@ -17,34 +18,151 @@ public struct LibraryPlaybackState: Equatable, Sendable {
 struct LibraryPlaybackStore {
     typealias State = LibraryPlaybackState
 
-    private static let receiptKey = "legacy-playback-import-v1"
+    private static let obsoleteReceiptKey = "legacy-playback-import-v1"
+    // Legacy defaults carry no historical timestamp. This reserved field
+    // clock denotes an imported fallback, not an observed playback event.
+    // NULL still means no recorded value; real checkpoints always replace
+    // this provenance with their actual clock, even for zero resume/sid 0.
+    static let legacyFieldClock: Double = -1
     let pool: DatabasePool
 
-    /// The receipt and imported rows share one transaction. If the caller
-    /// stops before removing defaults, a retry returns the same cleanup keys.
-    func importLegacy(_ snapshot: @autoclosure () -> LegacyPlaybackSnapshot, now: Date = Date()) throws -> [String] {
-        try pool.write { db in
-            if let receipt = try Data.fetchOne(db, sql: "SELECT value FROM settings_kv WHERE key = ?",
-                                              arguments: [Self.receiptKey]) {
-                return try JSONDecoder().decode([String].self, from: receipt)
-            }
+    struct LegacyImportOutcome {
+        var imported: [String] = []
+        var superseded: [String] = []
+        var permanentlyRemoved: [String] = []
+        var deferred: [String] = []
+        var cleanupKeys: [String] { (imported + superseded + permanentlyRemoved).sorted() }
+    }
+
+    /// Each startup reconciles the calling defaults domain's actual snapshot.
+    /// Existing valid SQLite fields (including explicit watched/zero resume
+    /// and subtitle-off) win, while unrecorded fields and new files can import.
+    /// The database transaction itself makes retries idempotent: after a crash
+    /// between commit and defaults cleanup those same fields are authoritative.
+    /// An old v1 database-wide list of key names proves nothing about a new
+    /// defaults domain or changed values, so it must never be used for cleanup.
+    func importLegacy(_ snapshot: LegacyPlaybackSnapshot, now: Date = Date(),
+                      observe: (String) -> LibraryScanWalk.PlaybackObservation? = LibraryScanWalk.stablePlaybackObservation(at:)) throws -> LegacyImportOutcome {
+        let entries = snapshot.entries + snapshot.unavailableEntries
+        // Reserve observation ordering before reading the real file bytes,
+        // just like scan/open. Sampling is bounded and outside the writer.
+        let revision = snapshot.entries.isEmpty ? 0 : try pool.write { try Self.nextObservationRevision(in: $0) }
+        let observations = Dictionary(uniqueKeysWithValues: snapshot.entries.compactMap { entry in
+            observe(entry.path).map { (entry.path, $0) }
+        })
+        // Resolve path aliases outside the database transaction. The stored
+        // permanent-removal marker is a path hash only, not former media data.
+        let canonical = Dictionary(uniqueKeysWithValues: entries.map { entry in
+            (entry.path, URL(fileURLWithPath: entry.path).standardizedFileURL.resolvingSymlinksInPath().path)
+        })
+        return try pool.write { db in
             let timestamp = now.timeIntervalSince1970
-            var cleanup: [String] = []
-            for entry in snapshot().entries {
-                let id = try Self.ensureMediaFile(path: entry.path, timestamp: timestamp, in: db)
+            var outcome = LegacyImportOutcome()
+            for entry in entries {
+                let keys = [Self.permanentRemovalPathKey(entry.path), Self.permanentRemovalPathKey(canonical[entry.path] ?? entry.path)]
+                if try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM permanent_removal_path_epoch WHERE path_hash IN (?, ?))", arguments: StatementArguments(keys)) == true {
+                    // Legacy path-only values have no generation or file
+                    // fingerprint. A prior explicit permanent deletion wins;
+                    // never attach its old history to a newly acquired file.
+                    // Normal new SQLite playback is unaffected by this rule.
+                    outcome.permanentlyRemoved += entry.sourceKeys
+                    continue
+                }
+                guard let observation = observations[entry.path], observation.stillCurrent(at: entry.path) else {
+                    outcome.deferred += entry.sourceKeys
+                    continue
+                }
+                let fingerprint = observation.fingerprint
+                // A newer conflicting scan/open makes this observation stale.
+                guard try Bool.fetchOne(db, sql: """
+                    SELECT EXISTS(SELECT 1 FROM playback_path_identity WHERE path = ? AND revision > ? AND fingerprint != ?)
+                    """, arguments: [entry.path, revision, fingerprint]) != true else {
+                    outcome.deferred += entry.sourceKeys
+                    continue
+                }
+                let exact = try Int64.fetchOne(db, sql: Self.resolvedPathsSQL(count: 1, requireFingerprint: true, includeUnavailable: true) + "SELECT media_id FROM resolved", arguments: [entry.path, fingerprint, fingerprint])
+                let id: Int64
+                if let exact {
+                    // Match the actual content, not a cached path observation.
+                    // If indexed version evidence changed, wait for scanner
+                    // reconciliation rather than consuming the legacy values.
+                    guard let row = try Row.fetchOne(db, sql: "SELECT state, size, mtime, file_resource_id FROM media_file WHERE id = ?", arguments: [exact]),
+                          (row["state"] as String) != "ignored",
+                          (row["size"] as Int64?).map({ $0 == observation.identity.size }) != false,
+                          (row["mtime"] as Double?).map({ observation.mtime == $0 }) != false,
+                          (row["file_resource_id"] as Data?).map({ observation.resourceID == $0 }) != false else {
+                        outcome.deferred += entry.sourceKeys
+                        continue
+                    }
+                    id = exact
+                } else {
+                    // An older path-only row, indexed or standalone, has no
+                    // evidence tying its existing history to today's file.
+                    // Preserve both sources until a normal scan/open latches
+                    // the identity. A known *different* fingerprint is not a
+                    // conflict: create a distinct row for this current file.
+                    let known = try Int64.fetchOne(db, sql: Self.resolvedPathsSQL(count: 1, includeUnavailable: true) + "SELECT media_id FROM resolved", arguments: [entry.path])
+                    let knownRow = try known.flatMap { try Row.fetchOne(db, sql: "SELECT fingerprint, state FROM media_file WHERE id = ?", arguments: [$0]) }
+                    if let knownRow, (knownRow["fingerprint"] as Data?) == nil, (knownRow["state"] as String) != "ignored" {
+                        outcome.deferred += entry.sourceKeys
+                        continue
+                    }
+                    // The scanner subsequently adopts/merges this exact
+                    // fingerprinted standalone row, without touching old A.
+                    try db.execute(sql: "INSERT INTO media_file (rel_path, added_at, fingerprint) VALUES (?, ?, ?)", arguments: [entry.path, timestamp, fingerprint])
+                    id = db.lastInsertedRowID
+                }
                 try db.execute(sql: """
-                    INSERT INTO playback_state (media_file_id, position, aid, sid, updated_at,
-                        position_updated_at, aid_updated_at, sid_updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_file_id) DO NOTHING
-                    """, arguments: [id, entry.position ?? 0, entry.audioTrackID, entry.subtitleTrackID, timestamp,
-                        entry.position.map { _ in timestamp }, entry.audioTrackID.map { _ in timestamp },
-                        entry.subtitleTrackID.map { _ in timestamp }])
-                cleanup.append(contentsOf: entry.sourceKeys)
+                    INSERT INTO playback_path_identity(path, fingerprint, revision) VALUES (?, ?, ?)
+                    ON CONFLICT(path) DO UPDATE SET fingerprint = excluded.fingerprint, revision = excluded.revision
+                    WHERE excluded.revision > playback_path_identity.revision
+                    """, arguments: [entry.path, fingerprint, revision])
+                // Preserve any effective clocks from older rows before a
+                // fallback import advances the row's bookkeeping updated_at.
+                try Self.normalizeFieldClocks(for: id, in: db)
+                let existing = try Row.fetchOne(db, sql: """
+                    SELECT position, duration, watched, play_count, last_played_at, aid, sid,
+                           position_updated_at FROM playback_state WHERE media_file_id = ?
+                    """, arguments: [id])
+                let hasPosition: Bool
+                if let existing {
+                    let position: Double = existing["position"]
+                    hasPosition = (existing["watched"] as Bool) || (position.isFinite && position >= 0 &&
+                        ((existing["position_updated_at"] as Double?) != nil || position != 0 ||
+                         (existing["duration"] as Double?) != nil || (existing["last_played_at"] as Double?) != nil ||
+                         (existing["play_count"] as Int) != 0))
+                } else { hasPosition = false }
+                let audio: Int? = existing.flatMap { $0["aid"] as Int? }
+                let subtitle: Int? = existing.flatMap { $0["sid"] as Int? }
+                let position = hasPosition ? nil : entry.position
+                let aid = audio.map { $0 > 0 } == true ? nil : entry.audioTrackID
+                let sid = subtitle.map { $0 >= 0 } == true ? nil : entry.subtitleTrackID
+                if existing == nil {
+                    try db.execute(sql: """
+                        INSERT INTO playback_state (media_file_id, position, aid, sid, updated_at,
+                            position_updated_at, aid_updated_at, sid_updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """, arguments: [id, position ?? 0, aid, sid, timestamp,
+                            position.map { _ in Self.legacyFieldClock }, aid.map { _ in Self.legacyFieldClock }, sid.map { _ in Self.legacyFieldClock }])
+                } else if position != nil || aid != nil || sid != nil {
+                    // Fill only genuinely unrecorded fields, never overwrite
+                    // a more recent checkpoint or invent duration/watched data.
+                    try db.execute(sql: """
+                        UPDATE playback_state SET position = coalesce(?, position), aid = coalesce(?, aid), sid = coalesce(?, sid),
+                            position_updated_at = coalesce(?, position_updated_at), aid_updated_at = coalesce(?, aid_updated_at),
+                            sid_updated_at = coalesce(?, sid_updated_at), updated_at = max(updated_at, ?) WHERE media_file_id = ?
+                        """, arguments: [position, aid, sid, position.map { _ in Self.legacyFieldClock }, aid.map { _ in Self.legacyFieldClock },
+                            sid.map { _ in Self.legacyFieldClock }, timestamp, id])
+                }
+                for key in entry.sourceKeys {
+                    let imported = key.hasPrefix("pos:") ? position != nil : key.hasPrefix("aid:") ? aid != nil : sid != nil
+                    if imported { outcome.imported.append(key) }
+                    else { outcome.superseded.append(key) }
+                }
             }
-            let receipt = try JSONEncoder().encode(cleanup)
-            try db.execute(sql: "INSERT INTO settings_kv (key, value) VALUES (?, ?)",
-                           arguments: [Self.receiptKey, String(decoding: receipt, as: UTF8.self)])
-            return cleanup
+            // This obsolete receipt contained paths and only key names. Clear
+            // it transactionally, without replaying any cleanup from it.
+            try db.execute(sql: "DELETE FROM settings_kv WHERE key = ?", arguments: [Self.obsoleteReceiptKey])
+            return outcome
         }
     }
 
@@ -113,17 +231,44 @@ struct LibraryPlaybackStore {
     }
 
 
-    /// Merge only fields that were actually written, each by its own timestamp.
-    /// An audio selection never stands in for a position or subtitle update.
+    /// Old rows may contain actual values before independent field clocks
+    /// were introduced. Freeze their existing effective timestamps before
+    /// a merge or legacy import changes row metadata. Explicit field clocks
+    /// (including legacy provenance) are never reinterpreted or promoted.
+    private static func normalizeFieldClocks(for id: Int64, in db: Database) throws {
+        try db.execute(sql: """
+            UPDATE playback_state SET
+                position_updated_at = coalesce(position_updated_at, last_played_at,
+                    CASE WHEN position != 0 OR duration IS NOT NULL OR watched != 0 OR play_count != 0 THEN updated_at END),
+                aid_updated_at = coalesce(aid_updated_at, CASE WHEN aid > 0 THEN updated_at END),
+                sid_updated_at = coalesce(sid_updated_at, CASE WHEN sid >= 0 THEN updated_at END)
+            WHERE media_file_id = ? AND (
+                (position_updated_at IS NULL AND (last_played_at IS NOT NULL OR position != 0 OR duration IS NOT NULL OR watched != 0 OR play_count != 0))
+                OR (aid_updated_at IS NULL AND aid > 0) OR (sid_updated_at IS NULL AND sid >= 0))
+            """, arguments: [id])
+    }
+
+    /// Merge proven identities field by field. An unknown-time legacy value
+    /// fills only an absent field; actual recorded playback always outranks
+    /// fallback data in either direction. When both values are real use their
+    /// own clocks; when both are legacy retain the existing target value.
     static func mergePlayback(from source: Int64, into target: Int64, in db: Database) throws {
         guard source != target else { return }
+        try normalizeFieldClocks(for: source, in: db)
+        try normalizeFieldClocks(for: target, in: db)
+        // Callers merge only proven aliases of one media identity. Preserve
+        // the most recent explicit visibility decision without changing
+        // playback state, paths, or scanner availability.
+        try LibraryItemVisibilityStore.mergeDecision(from: source, into: target, in: db)
         let groups = [
             ("position_updated_at", ["position", "duration", "watched", "play_count", "last_played_at"]),
             ("aid_updated_at", ["aid"]),
             ("sid_updated_at", ["sid"])
         ]
         let updates = groups.flatMap { clock, fields in
-            let newer = "excluded.\(clock) IS NOT NULL AND (playback_state.\(clock) IS NULL OR excluded.\(clock) > playback_state.\(clock))"
+            let incoming = "excluded.\(clock)", current = "playback_state.\(clock)"
+            let legacy = Self.legacyFieldClock
+            let newer = "\(incoming) IS NOT NULL AND (\(current) IS NULL OR (\(incoming) != \(legacy) AND (\(current) = \(legacy) OR \(incoming) > \(current))))"
             return (fields + [clock]).map { field in
                 "\(field) = CASE WHEN \(newer) THEN excluded.\(field) ELSE playback_state.\(field) END"
             }
@@ -133,10 +278,7 @@ struct LibraryPlaybackStore {
                 last_played_at, aid, sid, speed, updated_at, position_updated_at, aid_updated_at, sid_updated_at,
                 continue_watching_dismissed_at)
             SELECT ?, position, duration, watched, play_count, last_played_at, aid, sid, speed, updated_at,
-                coalesce(position_updated_at, last_played_at,
-                    CASE WHEN position != 0 OR duration IS NOT NULL OR watched != 0 OR play_count != 0 THEN updated_at END),
-                coalesce(aid_updated_at, CASE WHEN aid IS NOT NULL THEN updated_at END),
-                coalesce(sid_updated_at, CASE WHEN sid IS NOT NULL THEN updated_at END), continue_watching_dismissed_at
+                position_updated_at, aid_updated_at, sid_updated_at, continue_watching_dismissed_at
             FROM playback_state WHERE media_file_id = ?
             ON CONFLICT(media_file_id) DO UPDATE SET
                 \(updates.joined(separator: ", ")),
@@ -160,6 +302,12 @@ struct LibraryPlaybackStore {
         let token: String
     }
 
+    /// Non-content hash of the canonical path, used only to invalidate
+    /// observations begun before a permanent deletion. No removed file data.
+    static func permanentRemovalPathKey(_ path: String) -> Data {
+        Data(SHA256.hash(data: Data(path.utf8)))
+    }
+
     /// Reserve observation order before touching the filesystem, so a slow
     /// scan/open cannot publish an older observation after a newer one.
     static func nextObservationRevision(in db: Database) throws -> Int64 {
@@ -173,6 +321,13 @@ struct LibraryPlaybackStore {
         let revision = try pool.write { try Self.nextObservationRevision(in: $0) }
         let fingerprint = LibraryScanWalk.playbackFingerprint(at: path)
         return try pool.write { db in
+            if let deletedAt = try Int64.fetchOne(db, sql: "SELECT revision FROM permanent_removal_path_epoch WHERE path_hash = ?",
+                                                    arguments: [Self.permanentRemovalPathKey(path)]),
+               deletedAt > revision || fingerprint == nil {
+                // A queued open from before deletion, or an unavailable path
+                // after deletion, may not re-create its former playback row.
+                throw CocoaError(.fileNoSuchFile)
+            }
             let id = try Self.boundMediaFile(path: path, fingerprint: fingerprint,
                                             timestamp: Date().timeIntervalSince1970, in: db)
             if let fingerprint {
@@ -207,6 +362,8 @@ struct LibraryPlaybackStore {
     }
 
     private static func mediaID(for binding: Binding, timestamp: Double, in db: Database) throws -> Int64 {
+        guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM permanent_removal_revoked_binding WHERE token = ?)",
+                                arguments: [binding.token]) != true else { throw CocoaError(.fileNoSuchFile) }
         if let row = try Row.fetchOne(db, sql: """
             SELECT m.id, m.folder_id, m.rel_path, m.fingerprint
             FROM media_playback_binding b JOIN media_file m ON m.id = b.media_file_id
@@ -271,7 +428,16 @@ struct LibraryPlaybackStore {
                         SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? AND fingerprint = ?
                         """, arguments: [path, fingerprint])
                     for duplicate in duplicates {
-                        try mergePlayback(from: duplicate, into: id, in: db)
+                        let hasLogicalVisibility = try Bool.fetchOne(db, sql: """
+                            SELECT EXISTS(SELECT 1 FROM media_file m JOIN item i ON i.id = m.item_id
+                                LEFT JOIN show s ON s.id = i.show_id WHERE m.id = ?
+                                AND (i.user_visibility_updated_at IS NOT NULL OR s.user_visibility_updated_at IS NOT NULL))
+                            """, arguments: [duplicate]) == true
+                        if hasLogicalVisibility {
+                            try LibraryScanIndex.absorbPlayback(from: duplicate, into: id, in: db)
+                        } else {
+                            try mergePlayback(from: duplicate, into: id, in: db)
+                        }
                         try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [duplicate])
                     }
                 }

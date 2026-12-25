@@ -398,7 +398,8 @@ final class LibraryScannerTests: XCTestCase {
         _ = try await store.scan()
         let videos = try await store.indexedVideos()
         let first = try XCTUnwrap(videos.first)
-        let metadata = LibraryFolderStore.TrackMetadata(audio: ["English", "Hindi"], subtitles: ["English"], duration: 3750.94)
+        let metadata = LibraryFolderStore.TrackMetadata(audio: ["English", "Hindi"], subtitles: ["English"], duration: 3750.94,
+                                                        width: 1920, height: 1080, videoCodec: "hevc", hdr: "PQ")
         let saved = try await store.saveTrackMetadata(metadata, for: first)
         XCTAssertTrue(saved)
         let reopened = LibraryFolderStore(databaseURL: dbURL)
