@@ -8,6 +8,20 @@ import VidpLibrary
 @testable import Vidp
 
 final class LibraryV2BrowseTests: XCTestCase {
+    /// AppKit limits a window's requested frame to its actual display's
+    /// visible height. In particular, the hosted CI desktop can be shorter
+    /// than the app's 720-point default. Calculate that native limit before
+    /// asking for a resize: don't mistake a screen clamp for a SwiftUI resize
+    /// or let an arbitrary settled size become the regression baseline.
+    @MainActor
+    private func expectedWindowSize(_ requested: NSSize, in window: NSWindow) throws -> NSSize {
+        let screen = try XCTUnwrap(window.screen ?? NSScreen.main)
+        let proposed = NSRect(origin: window.frame.origin, size: requested)
+        let expected = window.constrainFrameRect(proposed, to: screen).size
+        print("Browse fixture requested=\(requested) visible screen=\(screen.visibleFrame.size) native constrained=\(expected)")
+        return expected
+    }
+
     @MainActor
     func testBrowseNavigationPreservesUserWindowSize() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -44,9 +58,18 @@ final class LibraryV2BrowseTests: XCTestCase {
                 shell.layoutSubtreeIfNeeded()
             }
         }
+        func applyRequestedWindowSize(_ requested: NSSize) async throws -> NSSize {
+            let expected = try expectedWindowSize(requested, in: window)
+            window.setContentSize(requested)
+            try await settle()
+            XCTAssertEqual(window.frame.width, expected.width, accuracy: 1)
+            XCTAssertEqual(window.frame.height, expected.height, accuracy: 1)
+            XCTAssertEqual(shell.bounds.width, expected.width, accuracy: 1)
+            XCTAssertEqual(shell.bounds.height, expected.height, accuracy: 1)
+            return expected
+        }
         // Match revealHomepage after the NSViewController is installed.
-        window.setContentSize(LibraryHomeLayout.windowSize)
-        try await settle()
+        _ = try await applyRequestedWindowSize(LibraryHomeLayout.windowSize)
         // Measure the native content start and the rendered title in the
         // actual hosted split view, not just the SwiftUI padding constant.
         func nativeSplit(in view: NSView) -> NSSplitView? {
@@ -92,9 +115,12 @@ final class LibraryV2BrowseTests: XCTestCase {
            let png = bitmap.representation(using: .png, properties: [:]) {
             try png.write(to: URL(fileURLWithPath: path).appendingPathComponent("browse-window-geometry.png"))
         }
-        for size in [NSSize(width: 1220, height: 720), NSSize(width: 940, height: 610)] {
-            window.setContentSize(size)
-            try await settle()
+        let screen = try XCTUnwrap(window.screen ?? NSScreen.main)
+        let excessiveHeight = NSSize(width: 1220, height: screen.visibleFrame.height + 100)
+        // Exercise the native clamp even on a larger local desktop.
+        XCTAssertLessThan(try expectedWindowSize(excessiveHeight, in: window).height, excessiveHeight.height)
+        for size in [NSSize(width: 1220, height: 720), NSSize(width: 940, height: 610), excessiveHeight] {
+            let expected = try await applyRequestedWindowSize(size)
             for destination: LibraryDestination in [.movies, .otherVideos, .genres, .search, .recentlyAdded, .tvShows, .home, .movies] {
                 shell.selectLibraryDestination(destination)
                 try await settle()
@@ -105,8 +131,10 @@ final class LibraryV2BrowseTests: XCTestCase {
                 XCTAssertEqual(hosting.frame.height, shell.bounds.height, accuracy: 1, detail)
                 XCTAssertEqual(split.bounds.height, shell.bounds.height, accuracy: 1, detail)
                 XCTAssertEqual(split.bounds.width, shell.bounds.width, accuracy: 1, detail)
-                XCTAssertEqual(shell.bounds.width, size.width, accuracy: 1, detail)
-                XCTAssertEqual(shell.bounds.height, size.height, accuracy: 1, detail)
+                XCTAssertEqual(window.frame.width, expected.width, accuracy: 1, detail)
+                XCTAssertEqual(window.frame.height, expected.height, accuracy: 1, detail)
+                XCTAssertEqual(shell.bounds.width, expected.width, accuracy: 1, detail)
+                XCTAssertEqual(shell.bounds.height, expected.height, accuracy: 1, detail)
                 if destination.supportsTitleFilter {
                     let currentFilter = try XCTUnwrap(nativeTextFields(in: shell).first {
                         $0.isEditable && $0.placeholderString == destination.titleFilterPlaceholder
@@ -153,10 +181,17 @@ final class LibraryV2BrowseTests: XCTestCase {
         window.alphaValue = 0
         window.orderBack(nil)
         defer { window.close() }
+        let expected = try expectedWindowSize(size, in: window)
+        window.setContentSize(size)
         for _ in 0..<10 {
             try await Task.sleep(for: .milliseconds(40))
+            window.layoutIfNeeded()
             shell.layoutSubtreeIfNeeded()
         }
+        XCTAssertEqual(window.frame.width, expected.width, accuracy: 1)
+        XCTAssertEqual(window.frame.height, expected.height, accuracy: 1)
+        XCTAssertEqual(shell.bounds.width, expected.width, accuracy: 1)
+        XCTAssertEqual(shell.bounds.height, expected.height, accuracy: 1)
         func nativeFields(in view: NSView) -> [NSTextField] {
             (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap { nativeFields(in: $0) }
         }
@@ -192,7 +227,13 @@ final class LibraryV2BrowseTests: XCTestCase {
             try png.write(to: URL(fileURLWithPath: path).appendingPathComponent("browse-search-x-edited.png"))
         }
         print("Single-character no-match shell size: \(shell.bounds.size)")
-        XCTAssertEqual(shell.bounds.height, size.height, accuracy: 1)
+        XCTAssertEqual(window.frame.width, expected.width, accuracy: 1)
+        XCTAssertEqual(window.frame.height, expected.height, accuracy: 1)
+        XCTAssertEqual(shell.bounds.width, expected.width, accuracy: 1)
+        XCTAssertEqual(shell.bounds.height, expected.height, accuracy: 1)
+        let hosting = try XCTUnwrap(shell.subviews.last)
+        XCTAssertEqual(hosting.frame.width, expected.width, accuracy: 1)
+        XCTAssertEqual(hosting.frame.height, expected.height, accuracy: 1)
     }
 
     func testSearchUsesOnlyKnownLocalTitlesPathsAndFolderNames() {
