@@ -57,7 +57,7 @@ enum LibraryLocalGroupingStore {
         }
         // Bump the version if changed inference rules need to refresh prior rows.
         // Year-sensitive parsing must also re-run at the first scan in a new Gregorian year.
-        let context = ["3", String(inferenceYear), hint.rawValue, folderName, path].joined(separator: "\\u{0}")
+        let context = ["4", String(inferenceYear), hint.rawValue, folderName, path].joined(separator: "\\u{0}")
         if itemID != nil, (row["local_grouping_context"] as String?) == context { return }
 
         let components = path.split(separator: "/").map(String.init)

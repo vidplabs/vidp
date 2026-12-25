@@ -22,6 +22,7 @@ enum LibraryLocalGrouping {
         let name = MediaNameParser.parse(filename: filename, folders: folders)
         let kind: Kind
         if hint == .other || name.isExtra || hasPostYearExtraTag(filename, year: name.year)
+            || MediaNameParser.isSystemScreenRecordingFilename(filename)
             || folders.contains(where: { otherFolders.contains(folderLabel($0)) }) {
             kind = .other
         } else if hint == .movies {
