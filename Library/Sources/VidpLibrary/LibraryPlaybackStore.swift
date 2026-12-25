@@ -19,6 +19,11 @@ struct LibraryPlaybackStore {
     typealias State = LibraryPlaybackState
 
     private static let obsoleteReceiptKey = "legacy-playback-import-v1"
+    // Legacy defaults carry no historical timestamp. This reserved field
+    // clock denotes an imported fallback, not an observed playback event.
+    // NULL still means no recorded value; real checkpoints always replace
+    // this provenance with their actual clock, even for zero resume/sid 0.
+    static let legacyFieldClock: Double = -1
     let pool: DatabasePool
 
     struct LegacyImportOutcome {
@@ -112,6 +117,9 @@ struct LibraryPlaybackStore {
                     ON CONFLICT(path) DO UPDATE SET fingerprint = excluded.fingerprint, revision = excluded.revision
                     WHERE excluded.revision > playback_path_identity.revision
                     """, arguments: [entry.path, fingerprint, revision])
+                // Preserve any effective clocks from older rows before a
+                // fallback import advances the row's bookkeeping updated_at.
+                try Self.normalizeFieldClocks(for: id, in: db)
                 let existing = try Row.fetchOne(db, sql: """
                     SELECT position, duration, watched, play_count, last_played_at, aid, sid,
                            position_updated_at FROM playback_state WHERE media_file_id = ?
@@ -134,7 +142,7 @@ struct LibraryPlaybackStore {
                         INSERT INTO playback_state (media_file_id, position, aid, sid, updated_at,
                             position_updated_at, aid_updated_at, sid_updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         """, arguments: [id, position ?? 0, aid, sid, timestamp,
-                            position.map { _ in timestamp }, aid.map { _ in timestamp }, sid.map { _ in timestamp }])
+                            position.map { _ in Self.legacyFieldClock }, aid.map { _ in Self.legacyFieldClock }, sid.map { _ in Self.legacyFieldClock }])
                 } else if position != nil || aid != nil || sid != nil {
                     // Fill only genuinely unrecorded fields, never overwrite
                     // a more recent checkpoint or invent duration/watched data.
@@ -142,8 +150,8 @@ struct LibraryPlaybackStore {
                         UPDATE playback_state SET position = coalesce(?, position), aid = coalesce(?, aid), sid = coalesce(?, sid),
                             position_updated_at = coalesce(?, position_updated_at), aid_updated_at = coalesce(?, aid_updated_at),
                             sid_updated_at = coalesce(?, sid_updated_at), updated_at = max(updated_at, ?) WHERE media_file_id = ?
-                        """, arguments: [position, aid, sid, position.map { _ in timestamp }, aid.map { _ in timestamp },
-                            sid.map { _ in timestamp }, timestamp, id])
+                        """, arguments: [position, aid, sid, position.map { _ in Self.legacyFieldClock }, aid.map { _ in Self.legacyFieldClock },
+                            sid.map { _ in Self.legacyFieldClock }, timestamp, id])
                 }
                 for key in entry.sourceKeys {
                     let imported = key.hasPrefix("pos:") ? position != nil : key.hasPrefix("aid:") ? aid != nil : sid != nil
@@ -223,10 +231,31 @@ struct LibraryPlaybackStore {
     }
 
 
-    /// Merge only fields that were actually written, each by its own timestamp.
-    /// An audio selection never stands in for a position or subtitle update.
+    /// Old rows may contain actual values before independent field clocks
+    /// were introduced. Freeze their existing effective timestamps before
+    /// a merge or legacy import changes row metadata. Explicit field clocks
+    /// (including legacy provenance) are never reinterpreted or promoted.
+    private static func normalizeFieldClocks(for id: Int64, in db: Database) throws {
+        try db.execute(sql: """
+            UPDATE playback_state SET
+                position_updated_at = coalesce(position_updated_at, last_played_at,
+                    CASE WHEN position != 0 OR duration IS NOT NULL OR watched != 0 OR play_count != 0 THEN updated_at END),
+                aid_updated_at = coalesce(aid_updated_at, CASE WHEN aid > 0 THEN updated_at END),
+                sid_updated_at = coalesce(sid_updated_at, CASE WHEN sid >= 0 THEN updated_at END)
+            WHERE media_file_id = ? AND (
+                (position_updated_at IS NULL AND (last_played_at IS NOT NULL OR position != 0 OR duration IS NOT NULL OR watched != 0 OR play_count != 0))
+                OR (aid_updated_at IS NULL AND aid > 0) OR (sid_updated_at IS NULL AND sid >= 0))
+            """, arguments: [id])
+    }
+
+    /// Merge proven identities field by field. An unknown-time legacy value
+    /// fills only an absent field; actual recorded playback always outranks
+    /// fallback data in either direction. When both values are real use their
+    /// own clocks; when both are legacy retain the existing target value.
     static func mergePlayback(from source: Int64, into target: Int64, in db: Database) throws {
         guard source != target else { return }
+        try normalizeFieldClocks(for: source, in: db)
+        try normalizeFieldClocks(for: target, in: db)
         // Callers merge only proven aliases of one media identity. Preserve
         // the most recent explicit visibility decision without changing
         // playback state, paths, or scanner availability.
@@ -237,7 +266,9 @@ struct LibraryPlaybackStore {
             ("sid_updated_at", ["sid"])
         ]
         let updates = groups.flatMap { clock, fields in
-            let newer = "excluded.\(clock) IS NOT NULL AND (playback_state.\(clock) IS NULL OR excluded.\(clock) > playback_state.\(clock))"
+            let incoming = "excluded.\(clock)", current = "playback_state.\(clock)"
+            let legacy = Self.legacyFieldClock
+            let newer = "\(incoming) IS NOT NULL AND (\(current) IS NULL OR (\(incoming) != \(legacy) AND (\(current) = \(legacy) OR \(incoming) > \(current))))"
             return (fields + [clock]).map { field in
                 "\(field) = CASE WHEN \(newer) THEN excluded.\(field) ELSE playback_state.\(field) END"
             }
@@ -247,10 +278,7 @@ struct LibraryPlaybackStore {
                 last_played_at, aid, sid, speed, updated_at, position_updated_at, aid_updated_at, sid_updated_at,
                 continue_watching_dismissed_at)
             SELECT ?, position, duration, watched, play_count, last_played_at, aid, sid, speed, updated_at,
-                coalesce(position_updated_at, last_played_at,
-                    CASE WHEN position != 0 OR duration IS NOT NULL OR watched != 0 OR play_count != 0 THEN updated_at END),
-                coalesce(aid_updated_at, CASE WHEN aid IS NOT NULL THEN updated_at END),
-                coalesce(sid_updated_at, CASE WHEN sid IS NOT NULL THEN updated_at END), continue_watching_dismissed_at
+                position_updated_at, aid_updated_at, sid_updated_at, continue_watching_dismissed_at
             FROM playback_state WHERE media_file_id = ?
             ON CONFLICT(media_file_id) DO UPDATE SET
                 \(updates.joined(separator: ", ")),
