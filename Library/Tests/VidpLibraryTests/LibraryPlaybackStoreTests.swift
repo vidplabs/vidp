@@ -9,7 +9,8 @@ import XCTest
 final class LibraryPlaybackStoreTests: XCTestCase {
     func testLegacyReconciliationSurvivesReopenAndDoesNotOverwriteNewerProgress() throws {
         let url = try fixtureURL()
-        let path = "/media/A: Part 1.mkv"
+        let path = url.deletingLastPathComponent().appendingPathComponent("A: Part 1.mkv").path
+        try Data(repeating: 61, count: 1000).write(to: URL(fileURLWithPath: path))
         let plan = LegacyPlaybackSnapshot(defaults: ["pos:" + path: 27.5, "aid:" + path: 2, "sid:" + path: 0,
                                                       "sid:last": 4], fileExists: { _ in true })
         let expected = ["aid:" + path, "pos:" + path, "sid:" + path]
@@ -140,9 +141,11 @@ final class LibraryPlaybackStoreTests: XCTestCase {
                 """)
         }
         let store = LibraryPlaybackStore(pool: database.pool)
-        let plan = LegacyPlaybackSnapshot(defaults: ["pos:/media/test.mkv": 42], fileExists: { _ in true })
+        let path = database.pool.path.replacingOccurrences(of: "Library.sqlite", with: "test.mkv")
+        try Data(repeating: 61, count: 1000).write(to: URL(fileURLWithPath: path))
+        let plan = LegacyPlaybackSnapshot(defaults: ["pos:" + path: 42], fileExists: { _ in true })
         XCTAssertThrowsError(try store.importLegacy(plan))
-        XCTAssertNil(try store.position(for: "/media/test.mkv"))
+        XCTAssertNil(try store.position(for: path))
         try database.pool.read { db in
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file"), 0)
             XCTAssertEqual(try String.fetchOne(db, sql: "SELECT value FROM settings_kv WHERE key = 'legacy-playback-import-v1'"), "[]")

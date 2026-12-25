@@ -181,6 +181,127 @@ final class LibraryPlaybackSessionTests: XCTestCase {
         XCTAssertNil(defaults.object(forKey: "pos:" + path)); XCTAssertEqual(defaults.object(forKey: "aid:" + path) as? Bool, true)
     }
 
+    func testLegacyReplacementBeforeRescanUsesActualFingerprintAndKeepsOldHistory() async throws {
+        let (db, _, debug) = try fixture()
+        let folder = db.deletingLastPathComponent().appendingPathComponent("QA Media")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let file = folder.appendingPathComponent("QA Movie (2024).mkv")
+        let suite = "vidp-replacement-production-" + UUID().uuidString
+        let production = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { production.removePersistentDomain(forName: suite) }
+        try Data(repeating: 41, count: 1_100_000).write(to: file)
+        let scanner = LibraryFolderStore(databaseURL: db)
+        try await scanner.add(folder); _ = try await scanner.scan()
+        let original = try await scanner.indexedVideos()
+        let old = try XCTUnwrap(original.first)
+        let debugSession = LibraryPlaybackSession(defaults: debug, databaseURL: db)
+        debugSession.savePosition(path: file.path, position: 375, duration: 1000)
+        debugSession.saveTrack(path: file.path, track: .audio, id: 2)
+        await withCheckedContinuation { continuation in debugSession.flush { continuation.resume() } }
+        try FileManager.default.removeItem(at: file); _ = try await scanner.scan()
+        let missing = try await scanner.indexedVideos(includingMissingFor: .video(old.id))
+        XCTAssertTrue(try XCTUnwrap(missing.first).isMissing)
+        try Data(repeating: 62, count: 1_100_001).write(to: file)
+        production.set(112.0, forKey: "pos:" + file.path); production.set(4, forKey: "aid:" + file.path); production.set(0, forKey: "sid:" + file.path)
+        let before = try await load(production, db, [file.path])
+        XCTAssertEqual(before[file.path], .init(position: 112, duration: nil, watched: false, audioTrackID: 4, subtitleTrackID: 0))
+        for prefix in ["pos:", "aid:", "sid:"] { XCTAssertNil(production.object(forKey: prefix + file.path)) }
+        _ = try await scanner.scan()
+        let indexed = try await scanner.indexedVideos()
+        let replacement = try XCTUnwrap(indexed.first { $0.relativePath == file.lastPathComponent })
+        XCTAssertNotEqual(replacement.id, old.id); XCTAssertEqual(replacement.resumePosition, 112)
+        let after = try await load(production, db, [file.path]); XCTAssertEqual(after, before)
+        let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        try await database.pool.read { db in
+            let oldState = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT p.position, p.aid, p.sid FROM playback_state p WHERE media_file_id = ?", arguments: [old.id]))
+            XCTAssertEqual(oldState["position"] as Double, 375); XCTAssertEqual(oldState["aid"] as Int, 2); XCTAssertNil(oldState["sid"] as Int?)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM permanent_removal_path_epoch"), 0)
+        }
+    }
+
+    func testUnfingerprintedV1StandaloneHistoryDefersUntilScanEstablishesIdentity() async throws {
+        let (db, _, defaults) = try fixture()
+        let folder = db.deletingLastPathComponent().appendingPathComponent("QA Media")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let file = folder.appendingPathComponent("QA Movie (2024).mkv")
+        try Data(repeating: 41, count: 1_100_000).write(to: file)
+        let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        try await database.pool.write { db in
+            // Old migration recorded path-only playback without observing
+            // a fingerprint. Do not assume it is the current physical file.
+            try db.execute(sql: "INSERT INTO media_file (id, rel_path, added_at) VALUES (11, ?, 1)", arguments: [file.path])
+            try db.execute(sql: "INSERT INTO playback_state(media_file_id,position,aid,updated_at,position_updated_at,aid_updated_at) VALUES (11,35,2,1,1,1)")
+        }
+        defaults.set(90.0, forKey: "pos:" + file.path); defaults.set(4, forKey: "aid:" + file.path); defaults.set(0, forKey: "sid:" + file.path)
+        _ = try await load(defaults, db, [file.path])
+        for prefix in ["pos:", "aid:", "sid:"] { XCTAssertNotNil(defaults.object(forKey: prefix + file.path)) }
+        try await database.pool.read { db in
+            XCTAssertNil(try Data.fetchOne(db, sql: "SELECT fingerprint FROM media_file WHERE id = 11"))
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id = 11"), 35)
+            XCTAssertNil(try Int.fetchOne(db, sql: "SELECT sid FROM playback_state WHERE media_file_id = 11"))
+        }
+        let scanner = LibraryFolderStore(databaseURL: db)
+        try await scanner.add(folder); _ = try await scanner.scan()
+        let indexed = try await scanner.indexedVideos()
+        XCTAssertEqual(indexed.first?.id, 11); XCTAssertNotNil(indexed.first?.fileFingerprint)
+        let reconciled = try await load(defaults, db, [file.path])
+        XCTAssertEqual(reconciled[file.path], .init(position: 35, duration: nil, watched: false, audioTrackID: 2, subtitleTrackID: 0))
+        for prefix in ["pos:", "aid:", "sid:"] { XCTAssertNil(defaults.object(forKey: prefix + file.path)) }
+    }
+
+    func testLegacyObservationChangedBeforeTransactionDefersKeysWithoutCreatingHistory() async throws {
+        let (db, path, defaults) = try fixture()
+        defaults.set(73.0, forKey: "pos:" + path); defaults.set(2, forKey: "aid:" + path)
+        let values = defaults.dictionaryRepresentation()
+        let snapshot = LegacyPlaybackSnapshot(defaults: values, fileExists: { $0 == path })
+        let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        let store = LibraryPlaybackStore(pool: database.pool)
+        let outcome = try store.importLegacy(snapshot, observe: { path in
+            let observation = LibraryScanWalk.stablePlaybackObservation(at: path)
+            // Replace between bounded observation and transaction, without a
+            // scan or prior DB identity that could otherwise expose the race.
+            try? Data(repeating: 74, count: 1001).write(to: URL(fileURLWithPath: path), options: .atomic)
+            return observation
+        })
+        XCTAssertEqual(outcome.deferred.count, 2); XCTAssertTrue(outcome.cleanupKeys.isEmpty)
+        LibraryPlaybackSession.cleanupLegacy(outcome.cleanupKeys, snapshot: values, defaults: defaults)
+        XCTAssertEqual(defaults.double(forKey: "pos:" + path), 73); XCTAssertEqual(defaults.integer(forKey: "aid:" + path), 2)
+        XCTAssertNil(try store.position(for: path))
+        let newerOutcome = try store.importLegacy(snapshot, observe: { path in
+            let observation = LibraryScanWalk.stablePlaybackObservation(at: path)
+            // Simulate a newer conflicting observation recorded by another
+            // scanner/open before the first migration reaches its writer.
+            try? database.pool.write { db in
+                let revision = try LibraryPlaybackStore.nextObservationRevision(in: db)
+                try db.execute(sql: "INSERT INTO playback_path_identity VALUES (?, ?, ?)", arguments: [path, Data(repeating: 0xAB, count: 32), revision])
+            }
+            return observation
+        })
+        XCTAssertEqual(newerOutcome.deferred.count, 2); XCTAssertTrue(newerOutcome.cleanupKeys.isEmpty)
+        XCTAssertNil(try store.position(for: path))
+        XCTAssertEqual(defaults.double(forKey: "pos:" + path), 73)
+        let resumed = try await load(defaults, db, [path]); XCTAssertEqual(resumed[path]?.position, 73)
+    }
+
+    func testLegacySameFingerprintNewIndexedVersionDefersUntilRescan() async throws {
+        let (db, _, defaults) = try fixture()
+        let folder = db.deletingLastPathComponent().appendingPathComponent("QA Media")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let file = folder.appendingPathComponent("QA Movie (2024).mkv")
+        try Data(repeating: 41, count: 1_100_000).write(to: file)
+        let scanner = LibraryFolderStore(databaseURL: db)
+        try await scanner.add(folder); _ = try await scanner.scan()
+        let initial = try await scanner.indexedVideos(); let old = try XCTUnwrap(initial.first)
+        defaults.set(45.0, forKey: "pos:" + file.path)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: file.path)
+        let deferred = try await load(defaults, db, [file.path])
+        XCTAssertNil(deferred[file.path]); XCTAssertEqual(defaults.double(forKey: "pos:" + file.path), 45)
+        _ = try await scanner.scan()
+        let afterScan = try await scanner.indexedVideos(); XCTAssertEqual(afterScan.first?.id, old.id)
+        let imported = try await load(defaults, db, [file.path]); XCTAssertEqual(imported[file.path]?.position, 45)
+        XCTAssertNil(defaults.object(forKey: "pos:" + file.path))
+    }
+
     func testPermanentDeletionBarrierSuppressesLegacyHistoryButNotFreshPlayback() async throws {
         let (db, path, defaults) = try fixture()
         let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
@@ -214,7 +335,7 @@ final class LibraryPlaybackSessionTests: XCTestCase {
             try FileManager.default.removeItem(at: root)
         }
         let clip = root.appendingPathComponent("fixture.mp4")
-        try Data().write(to: clip)
+        try Data(repeating: 41, count: 1000).write(to: clip)
         return (root.appendingPathComponent("Library.sqlite"), clip.path, defaults)
     }
 }

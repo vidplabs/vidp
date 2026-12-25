@@ -36,9 +36,15 @@ struct LibraryPlaybackStore {
     /// between commit and defaults cleanup those same fields are authoritative.
     /// An old v1 database-wide list of key names proves nothing about a new
     /// defaults domain or changed values, so it must never be used for cleanup.
-    func importLegacy(_ snapshot: LegacyPlaybackSnapshot, now: Date = Date()) throws -> LegacyImportOutcome {
-        let available = Set(snapshot.entries.map(\.path))
+    func importLegacy(_ snapshot: LegacyPlaybackSnapshot, now: Date = Date(),
+                      observe: (String) -> LibraryScanWalk.PlaybackObservation? = LibraryScanWalk.stablePlaybackObservation(at:)) throws -> LegacyImportOutcome {
         let entries = snapshot.entries + snapshot.unavailableEntries
+        // Reserve observation ordering before reading the real file bytes,
+        // just like scan/open. Sampling is bounded and outside the writer.
+        let revision = snapshot.entries.isEmpty ? 0 : try pool.write { try Self.nextObservationRevision(in: $0) }
+        let observations = Dictionary(uniqueKeysWithValues: snapshot.entries.compactMap { entry in
+            observe(entry.path).map { (entry.path, $0) }
+        })
         // Resolve path aliases outside the database transaction. The stored
         // permanent-removal marker is a path hash only, not former media data.
         let canonical = Dictionary(uniqueKeysWithValues: entries.map { entry in
@@ -57,28 +63,55 @@ struct LibraryPlaybackStore {
                     outcome.permanentlyRemoved += entry.sourceKeys
                     continue
                 }
-                guard available.contains(entry.path) else {
+                guard let observation = observations[entry.path], observation.stillCurrent(at: entry.path) else {
                     outcome.deferred += entry.sourceKeys
                     continue
                 }
-                let resolved = try Int64.fetchOne(db, sql: Self.resolvedPathsSQL(count: 1, preferObserved: true, includeUnavailable: true) + "SELECT media_id FROM resolved", arguments: [entry.path])
-                let id: Int64
-                if let resolved {
-                    // Retired scan identities are not safe import targets.
-                    guard try String.fetchOne(db, sql: "SELECT state FROM media_file WHERE id = ?", arguments: [resolved]) != "ignored" else {
-                        outcome.deferred += entry.sourceKeys
-                        continue
-                    }
-                    id = resolved
-                } else {
-                    // An observed replacement with no corresponding row
-                    // cannot safely inherit an older path-only checkpoint.
-                    guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM playback_path_identity WHERE path = ?)", arguments: [entry.path]) != true else {
-                        outcome.deferred += entry.sourceKeys
-                        continue
-                    }
-                    id = try Self.ensureMediaFile(path: entry.path, timestamp: timestamp, in: db)
+                let fingerprint = observation.fingerprint
+                // A newer conflicting scan/open makes this observation stale.
+                guard try Bool.fetchOne(db, sql: """
+                    SELECT EXISTS(SELECT 1 FROM playback_path_identity WHERE path = ? AND revision > ? AND fingerprint != ?)
+                    """, arguments: [entry.path, revision, fingerprint]) != true else {
+                    outcome.deferred += entry.sourceKeys
+                    continue
                 }
+                let exact = try Int64.fetchOne(db, sql: Self.resolvedPathsSQL(count: 1, requireFingerprint: true, includeUnavailable: true) + "SELECT media_id FROM resolved", arguments: [entry.path, fingerprint, fingerprint])
+                let id: Int64
+                if let exact {
+                    // Match the actual content, not a cached path observation.
+                    // If indexed version evidence changed, wait for scanner
+                    // reconciliation rather than consuming the legacy values.
+                    guard let row = try Row.fetchOne(db, sql: "SELECT state, size, mtime, file_resource_id FROM media_file WHERE id = ?", arguments: [exact]),
+                          (row["state"] as String) != "ignored",
+                          (row["size"] as Int64?).map({ $0 == observation.identity.size }) != false,
+                          (row["mtime"] as Double?).map({ observation.mtime == $0 }) != false,
+                          (row["file_resource_id"] as Data?).map({ observation.resourceID == $0 }) != false else {
+                        outcome.deferred += entry.sourceKeys
+                        continue
+                    }
+                    id = exact
+                } else {
+                    // An older path-only row, indexed or standalone, has no
+                    // evidence tying its existing history to today's file.
+                    // Preserve both sources until a normal scan/open latches
+                    // the identity. A known *different* fingerprint is not a
+                    // conflict: create a distinct row for this current file.
+                    let known = try Int64.fetchOne(db, sql: Self.resolvedPathsSQL(count: 1, includeUnavailable: true) + "SELECT media_id FROM resolved", arguments: [entry.path])
+                    let knownRow = try known.flatMap { try Row.fetchOne(db, sql: "SELECT fingerprint, state FROM media_file WHERE id = ?", arguments: [$0]) }
+                    if let knownRow, (knownRow["fingerprint"] as Data?) == nil, (knownRow["state"] as String) != "ignored" {
+                        outcome.deferred += entry.sourceKeys
+                        continue
+                    }
+                    // The scanner subsequently adopts/merges this exact
+                    // fingerprinted standalone row, without touching old A.
+                    try db.execute(sql: "INSERT INTO media_file (rel_path, added_at, fingerprint) VALUES (?, ?, ?)", arguments: [entry.path, timestamp, fingerprint])
+                    id = db.lastInsertedRowID
+                }
+                try db.execute(sql: """
+                    INSERT INTO playback_path_identity(path, fingerprint, revision) VALUES (?, ?, ?)
+                    ON CONFLICT(path) DO UPDATE SET fingerprint = excluded.fingerprint, revision = excluded.revision
+                    WHERE excluded.revision > playback_path_identity.revision
+                    """, arguments: [entry.path, fingerprint, revision])
                 let existing = try Row.fetchOne(db, sql: """
                     SELECT position, duration, watched, play_count, last_played_at, aid, sid,
                            position_updated_at FROM playback_state WHERE media_file_id = ?
