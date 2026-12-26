@@ -907,7 +907,8 @@ final class HUDOverlayView: NSView {
     }
 
     func updateDockVolume(_ volume: Int, muted: Bool) {
-        volumeSlider.update(level: volume, muted: muted)
+        volumeSlider.update(level: volume, muted: muted,
+                            maximum: playerView?.maximumVolume ?? PlayerVolumePolicy.normalMaximum)
         updateMuteIcon(muted: muted)
     }
 
@@ -1082,6 +1083,18 @@ final class HUDOverlayView: NSView {
             self.onAutoDeleteToggle?()
         }
         popover.updateAutoDelete(autoDeleteEnabled)
+        popover.updateVolumeBoost(playerView?.volumeBoostEnabled ?? false)
+        popover.onVolumeBoostChange = { [weak self, weak popover] enabled in
+            guard let self, let player = self.playerView, self.isFileLoaded else {
+                popover?.updateVolumeBoost(false)
+                return
+            }
+            player.setVolumeBoostEnabled(enabled)
+            popover?.updateVolumeBoost(player.volumeBoostEnabled)
+            self.updateDockVolume(Int(player.doubleProperty("volume") ?? 100), muted: player.boolProperty("mute") ?? false)
+            self.showStateFeedback(player.volumeBoostEnabled ? "Volume Boost on" : "Volume Boost off",
+                                   symbol: "speaker.wave.3")
+        }
         popover.onSpeedChange = { [weak self] speed in
             self?.playerView?.setSpeed(speed)
             let value = speed.formatted(.number.precision(.fractionLength(0...2)))

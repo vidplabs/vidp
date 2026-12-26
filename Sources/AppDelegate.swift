@@ -1609,15 +1609,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private func saveVolume() {
         guard let playerView else { return }
         if let vol = playerView.doubleProperty("volume") {
-            UserDefaults.standard.set(Int(vol), forKey: "volume")
+            UserDefaults.standard.set(PlayerVolumePolicy.globalLevel(Int(vol)), forKey: "volume")
         }
     }
 
     private func restoreVolume() {
         guard let playerView else { return }
-        let vol = UserDefaults.standard.integer(forKey: "volume")
-        guard vol > 0 else { return }
-        playerView.setProperty("volume", "\(min(100, vol))")
+        guard UserDefaults.standard.object(forKey: "volume") != nil else { return }
+        let vol = PlayerVolumePolicy.globalLevel(UserDefaults.standard.integer(forKey: "volume"))
+        playerView.setProperty("volume", "\(vol)")
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

@@ -123,6 +123,48 @@ final class HUDBottomDockTests: XCTestCase {
         }
     }
 
+    func testVolumeBoostDoesNotCarryExtraGainIntoNextVideo() {
+        var policy = PlayerVolumePolicy()
+        XCTAssertEqual(policy.clamped(150), 100)
+        policy.boostEnabled = true
+        XCTAssertEqual(policy.clamped(175), 175)
+        XCTAssertEqual(policy.clamped(999), 200)
+        XCTAssertEqual(policy.clamped(50), 50)
+        XCTAssertEqual(PlayerVolumePolicy.globalLevel(175), 100)
+        XCTAssertEqual(PlayerVolumePolicy.globalLevel(50), 50)
+        policy.boostEnabled = false
+        XCTAssertEqual(policy.clamped(175), 100)
+    }
+
+    @MainActor
+    func testVolumeBoostSwitchAndSliderUseExtendedRange() throws {
+        _ = NSApplication.shared
+        let panel = HUDSettingsPopover()
+        func descendants(_ view: NSView) -> [NSView] {
+            view.subviews.flatMap { [$0] + descendants($0) }
+        }
+        let boost = try XCTUnwrap(descendants(panel).compactMap { $0 as? NSSwitch }
+            .first { $0.accessibilityLabel() == "Volume Boost" })
+        XCTAssertEqual(boost.state, .off)
+        var requested: Bool?
+        panel.onVolumeBoostChange = { requested = $0 }
+        boost.state = .on
+        XCTAssertTrue(boost.sendAction(boost.action, to: boost.target))
+        XCTAssertEqual(requested, true)
+        panel.updateVolumeBoost(false)
+        XCTAssertEqual(boost.state, .off)
+        let slider = HUDVolumeSlider(value: 100, minValue: 0, maxValue: 100, target: nil, action: nil)
+        slider.update(level: 175, muted: false, maximum: 200)
+        XCTAssertEqual(slider.maxValue, 200)
+        XCTAssertEqual(slider.doubleValue, 175)
+        slider.update(level: 175, muted: true, maximum: 200)
+        XCTAssertEqual(slider.doubleValue, 0)
+        XCTAssertEqual(slider.accessibilityValueDescription(), "Muted. 175 percent when unmuted.")
+        slider.update(level: 175, muted: false)
+        XCTAssertEqual(slider.maxValue, 100)
+        XCTAssertEqual(slider.doubleValue, 100)
+    }
+
     @MainActor
     func testPlaybackActionsMoveToDockAndVolumeReflectsMuteAndLevel() throws {
         _ = NSApplication.shared

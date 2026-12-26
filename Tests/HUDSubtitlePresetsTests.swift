@@ -34,7 +34,7 @@ final class HUDSubtitlePresetsTests: XCTestCase {
         let panel = HUDSettingsPopover()
         var view = try XCTUnwrap(panel.nextKeyView)
         var labels: [String] = []
-        for _ in 0..<12 {
+        for _ in 0..<13 {
             labels.append(view.accessibilityLabel() ?? "")
             XCTAssertEqual((view as? NSControl)?.controlSize, .small)
             let control = try XCTUnwrap(view as? NSControl)
@@ -46,7 +46,7 @@ final class HUDSubtitlePresetsTests: XCTestCase {
             }.count, 1, "Missing shared cursor tracking for \(control.accessibilityLabel() ?? "")")
             view = try XCTUnwrap(view.nextKeyView)
         }
-        XCTAssertEqual(labels, ["Auto Picture in Picture", "Playback speed", "Reset Subtitle Appearance", "Font", "Colour", "Size",
+        XCTAssertEqual(labels, ["Auto Picture in Picture", "Volume Boost", "Playback speed", "Reset Subtitle Appearance", "Font", "Colour", "Size",
                                 "Italic", "Bold", "Border colour", "Border width", "Shadow", "Shadow width"])
         XCTAssertTrue(view === panel.nextKeyView)
     }

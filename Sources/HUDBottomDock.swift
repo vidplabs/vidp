@@ -158,8 +158,9 @@ final class HUDVolumeSlider: HUDPointingSlider {
     private var muted = false
     private var savedLevel = 100
 
-    func update(level: Int, muted: Bool) {
-        savedLevel = min(100, max(0, level))
+    func update(level: Int, muted: Bool, maximum: Int = PlayerVolumePolicy.normalMaximum) {
+        maxValue = Double(maximum)
+        savedLevel = min(maximum, max(0, level))
         self.muted = muted
         doubleValue = muted ? 0 : Double(savedLevel)
         toolTip = muted ? "Muted" : "Volume: \(savedLevel)%"

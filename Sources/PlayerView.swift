@@ -13,6 +13,9 @@ final class PlayerView: NSView {
     var onPiPToggle: (() -> Void)?
     var onRevealControls: (() -> Void)?
     private(set) var fileLoaded = false
+    private var volumePolicy = PlayerVolumePolicy()
+    var volumeBoostEnabled: Bool { volumePolicy.boostEnabled }
+    var maximumVolume: Int { volumePolicy.maximum }
     private(set) var currentPath: String?
     private var currentMedia: MediaInfo?
     private var lastPaused: Bool?
@@ -232,6 +235,7 @@ final class PlayerView: NSView {
     }
 
     fileprivate func stopBackend() {
+        resetVolumeBoost()
         guard let mpv else { return }
         pendingSkipSeconds = nil
         pendingPlaybackCheckpoint = false
@@ -308,9 +312,31 @@ final class PlayerView: NSView {
             try? playbackEngine.setMuted(false)
             delegate?.playerDidToggleMute(false)
         }
-        let new = min(100, max(0, level))
-        try? playbackEngine.setVolume(Double(new))
-        delegate?.playerDidAdjustVolume(new)
+        let new = volumePolicy.clamped(level)
+        if new > PlayerVolumePolicy.normalMaximum {
+            // VidpEngine's public normalized volume API is deliberately
+            // capped at 100. Extra software gain is an mpv-specific opt-in;
+            // publish the real backend state, not a fake normalized value.
+            setProperty("volume", String(new))
+            emitStateChange()
+        } else {
+            try? playbackEngine.setVolume(Double(new))
+        }
+        delegate?.playerDidAdjustVolume(Int(doubleProperty("volume") ?? Double(new)))
+    }
+
+    func setVolumeBoostEnabled(_ enabled: Bool) {
+        guard fileLoaded else { return }
+        volumePolicy.boostEnabled = enabled
+        if !enabled { resetVolumeBoost() }
+    }
+
+    private func resetVolumeBoost() {
+        volumePolicy.boostEnabled = false
+        // Never unmute as a side effect of loading another video.
+        if let volume = doubleProperty("volume"), volume > Double(PlayerVolumePolicy.normalMaximum) {
+            try? playbackEngine.setVolume(Double(PlayerVolumePolicy.normalMaximum))
+        }
     }
 
     func toggleMute() {
@@ -402,6 +428,7 @@ final class PlayerView: NSView {
 
         // Must be set before mpv_initialize().
         mpv_set_option_string(mpv, "vo", "libmpv")
+        mpv_set_option_string(mpv, "volume-max", String(PlayerVolumePolicy.boostedMaximum))
         mpv_set_option_string(mpv, "hwdec", "videotoolbox")
         mpv_set_option_string(mpv, "keep-open", "always")
         mpv_set_option_string(mpv, "save-position-on-quit", "no")
@@ -465,6 +492,7 @@ final class PlayerView: NSView {
 
     fileprivate func loadBackend(path: String) {
         guard let mpv else { return }
+        resetVolumeBoost()
         pendingSkipSeconds = nil
         pendingPlaybackCheckpoint = false
         fileLoaded = true
@@ -750,4 +778,15 @@ private final class PlayerViewBackend: PlaybackBackend {
         owner?.setTrackBackend(property, id: track.id ?? 0)
     }
     func shutdown() {}
+}
+
+/// Normal volume stays global. Only the range above 100 is opt-in for
+/// this loaded video; neither the switch nor extra gain survives a load.
+struct PlayerVolumePolicy {
+    static let normalMaximum = 100
+    static let boostedMaximum = 200
+    var boostEnabled = false
+    var maximum: Int { boostEnabled ? Self.boostedMaximum : Self.normalMaximum }
+    func clamped(_ level: Int) -> Int { min(maximum, max(0, level)) }
+    static func globalLevel(_ level: Int) -> Int { min(normalMaximum, max(0, level)) }
 }
