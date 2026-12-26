@@ -86,6 +86,70 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].path))
     }
 
+    func testCanceledEpisodeRemainsSuppressedAcrossDeviceNumberChange() async throws {
+        let (_, db, store, files) = try await fixture((1...3).map { "QA Show/Season 01/QA Show S01E0\($0).mkv" })
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        try await mark(store, files, at: completion)
+        let request = try XCTUnwrap(try state(db).pending.first { $0.eligibility.episode == 1 })
+        try await store.cancelAutoDelete(request.id)
+        let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        // Simulate a previous mount with a different st_dev. No removable
+        // disk is required; every other persisted identity field is real.
+        try await database.pool.write { db in
+            let old = try LibraryAutoDeleteState.load(db)
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(old)) as? [String: Any])
+            var suppressions = try XCTUnwrap(json["suppressions"] as? [[String: Any]])
+            var proof = try XCTUnwrap(suppressions[0]["proof"] as? [String: Any])
+            XCTAssertNotNil(proof["volume"])
+            var identity = try XCTUnwrap(proof["identity"] as? [String: Any])
+            var node = try XCTUnwrap(identity["node"] as? [String: Any])
+            let device = try XCTUnwrap(node["device"] as? Int32)
+            node["device"] = device == Int32.max ? device - 1 : device + 1
+            identity["node"] = node; proof["identity"] = identity
+            suppressions[0]["proof"] = proof; json["suppressions"] = suppressions
+            // Opaque resource identifiers may also contain mount-instance
+            // information. Cancellation is based on verified physical version.
+            proof["resourceID"] = Data("old-mount-resource".utf8).base64EncodedString()
+            suppressions[0]["proof"] = proof; json["suppressions"] = suppressions
+            let changed = try JSONDecoder().decode(LibraryAutoDeleteState.self, from: JSONSerialization.data(withJSONObject: json))
+            let previous = try XCTUnwrap(changed.suppressions.first?.proof)
+            let current = request.eligibility.proof
+            XCTAssertNotEqual(previous, current, "Full strict proof must still differ")
+            XCTAssertTrue(previous.matchesSuppressedVersion(current))
+            XCTAssertFalse(previous.identity.matchesCancellationVersion(current.identity, volume: previous.volume, otherVolume: "different-volume"))
+            XCTAssertFalse(previous.identity.matchesCancellationVersion(current.identity, volume: nil, otherVolume: nil))
+            try changed.save(db)
+        }
+        _ = try await store.recomputeAutoDelete(now: completion.addingTimeInterval(100))
+        XCTAssertFalse(try state(db).pending.contains { $0.eligibility.proof.mediaID == request.eligibility.proof.mediaID })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].path))
+    }
+
+    func testOpeningRenamedEpisodeBeforeScanSuppressesPendingWithoutCheckpoint() async throws {
+        let (root, db, store, files) = try await fixture((1...3).map { "QA Show/Season 01/QA Show S01E0\($0).mkv" })
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        try await mark(store, files, at: completion)
+        let request = try XCTUnwrap(try state(db).pending.first { $0.eligibility.episode == 1 })
+        let renamed = root.appendingPathComponent("Renamed Media")
+        try FileManager.default.moveItem(at: root.appendingPathComponent("QA Media"), to: renamed)
+        let moved = renamed.appendingPathComponent("QA Show/Season 01/QA Show S01E01.mkv")
+        let witness = try XCTUnwrap(LibraryAutoDeleteOpenWitness.capture(path: moved.path))
+        XCTAssertNotEqual(witness.path, request.eligibility.proof.path)
+        XCTAssertEqual(witness.identity, request.eligibility.proof.identity)
+        let separateCopy = renamed.appendingPathComponent("Distinct physical copy.mkv")
+        try FileManager.default.copyItem(at: moved, to: separateCopy)
+        let otherWitness = try XCTUnwrap(LibraryAutoDeleteOpenWitness.capture(path: separateCopy.path))
+        let unrelated = try await store.autoDeletePlaybackOpened(otherWitness)
+        XCTAssertFalse(unrelated, "An identical-content independent file does not suppress the original")
+        XCTAssertTrue(try state(db).pending.contains { $0.id == request.id })
+        let canceled = try await store.autoDeletePlaybackOpened(witness)
+        XCTAssertTrue(canceled)
+        _ = try await store.scan()
+        _ = try await store.recomputeAutoDelete(now: completion.addingTimeInterval(120))
+        XCTAssertFalse(try state(db).pending.contains { $0.eligibility.proof.mediaID == request.eligibility.proof.mediaID })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: moved.path))
+    }
+
     func testRenamedMovieCanExplicitlyReenrollWithFreshDeadline() async throws {
         let (root, db, store, files) = try await fixture(["QA Movie (2024).mkv"])
         let old = try await candidate(store, files[0])

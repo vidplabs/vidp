@@ -71,22 +71,47 @@ struct LibraryAutoDeleteProof: Codable, Equatable, Sendable {
     /// pathname. A rename must not silently restore consent. This comparison
     /// is only for suppressions; deletion still requires the full proof.
     func matchesSuppressedVersion(_ other: Self) -> Bool {
-        mediaID == other.mediaID && identity == other.identity && volume == other.volume
-            && fingerprint != nil && fingerprint == other.fingerprint
-            && resourceID == other.resourceID
+        mediaID == other.mediaID && fingerprint != nil && fingerprint == other.fingerprint
+            && identity.matchesCancellationVersion(other.identity, volume: volume, otherVolume: other.volume)
+    }
+
+    /// A playback-open witness may refer to a renamed, not-yet-scanned path.
+    /// This withdraws authorization only; it never authorizes an unlink.
+    func matchesCancellationWitness(_ witness: LibraryAutoDeleteOpenWitness) -> Bool {
+        identity.matchesCancellationVersion(witness.identity, volume: volume, otherVolume: witness.volume)
+    }
+}
+
+extension LibraryDiskFileIdentity {
+    /// st_dev is a mount-instance identifier. On the same proven volume a
+    /// reconnect can change it without changing the inode/birth/version.
+    /// With no stable volume UUID, only the original exact physical identity
+    /// suffices. Never use this relaxed comparison to authorize deletion.
+    func matchesCancellationVersion(_ other: Self, volume: String?, otherVolume: String?) -> Bool {
+        if let volume, let otherVolume, volume != otherVolume { return false }
+        if self == other { return true }
+        guard let volume, !volume.isEmpty, volume == otherVolume else { return false }
+        return node.inode == other.node.inode
+            && node.birthSeconds == other.node.birthSeconds
+            && node.birthNanoseconds == other.node.birthNanoseconds
+            && size == other.size
+            && modifiedSeconds == other.modifiedSeconds
+            && modifiedNanoseconds == other.modifiedNanoseconds
     }
 }
 
 public struct LibraryAutoDeleteOpenWitness: Sendable, Equatable {
     let path: String
     let identity: LibraryDiskFileIdentity
+    let volume: String?
 
     /// Capture the exact pathname/version at the player's open boundary,
     /// before the asynchronous Library candidate lookup runs.
     public static func capture(path: String) -> Self? {
         let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
         guard let identity = try? LibraryDiskPath.fileIdentity(url) else { return nil }
-        return .init(path: url.path, identity: identity)
+        let volume = try? url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+        return .init(path: url.path, identity: identity, volume: volume)
     }
 }
 

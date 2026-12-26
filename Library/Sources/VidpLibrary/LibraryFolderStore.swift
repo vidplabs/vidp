@@ -1049,7 +1049,7 @@ public actor LibraryFolderStore {
         return try pool().write { db in
             var state = try LibraryAutoDeleteState.load(db); let previous = state
             guard state.configuration.enabled else { return false }
-            for request in state.pending.filter({ $0.eligibility.proof.path == witness.path && $0.eligibility.proof.identity == witness.identity && !$0.executing }) {
+            for request in state.pending.filter({ !$0.executing && $0.eligibility.proof.matchesCancellationWitness(witness) }) {
                 let clock = try autoDeletePositionClock(request.eligibility.proof.mediaID, in: db)
                 state.suppressRequest(request, positionClock: clock)
             }
