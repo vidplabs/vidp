@@ -36,13 +36,18 @@ final class LibrarySettingsWindow: NSWindowController, NSWindowDelegate {
     private let data: LibrarySettingsData
     private let edits = LibrarySettingsEdits()
     private var openingTask: Task<Void, Never>?
+    private var widthFitTask: Task<Void, Never>?
     private(set) var measuredNaturalHeight: CGFloat?
+    private var measuredGeneration: UUID?
+    private var measuredWidth: CGFloat?
 
     /// Read-only diagnostic of the actual model backing the native Settings
     /// fit. Invisible test windows do not expose reliable accessibility rows.
-    var visibilityFitState: (generation: UUID, loaded: Bool, refreshing: Bool, failed: Bool,
-                             entries: Set<LibraryFolderStore.VisibilityEntry.ID>, overrides: Set<String>) {
-        (data.generation, data.visibilityLoaded, data.isRefreshing, data.visibilityLoadFailed,
+    var visibilityFitState: (generation: UUID, measuredGeneration: UUID?, measuredWidth: CGFloat?,
+                             loaded: Bool, refreshing: Bool, failed: Bool, counting: Bool,
+                             folders: Set<Int64>, entries: Set<LibraryFolderStore.VisibilityEntry.ID>, overrides: Set<String>) {
+        (data.generation, measuredGeneration, measuredWidth, data.visibilityLoaded, data.isRefreshing, data.visibilityLoadFailed,
+         !data.counting.isEmpty, Set(data.folders.map(\.id)),
          Set(data.visibilityEntries.map(\.id)), Set(data.classificationOverrides.map(\.id)))
     }
 
@@ -64,8 +69,8 @@ final class LibrarySettingsWindow: NSWindowController, NSWindowDelegate {
         window.setContentSize(LibrarySettingsLayout.initialContentSize(
             height: LibrarySettingsLayout.minimumHeight, available: availableContentSize(for: window)))
         window.center()
-        host.rootView = LibrarySettingsView(scanner: scanner, data: data, edits: edits, fitHeight: { [weak self] height in
-            self?.fitContent(height: height)
+        host.rootView = LibrarySettingsView(scanner: scanner, data: data, edits: edits, fitCurrentContent: { [weak self] generation in
+            self?.measureAndFit(generation: generation)
         })
     }
 
@@ -94,14 +99,40 @@ final class LibrarySettingsWindow: NSWindowController, NSWindowDelegate {
             if await data.refresh(), revision == scanner.revision { break }
         }
         guard !Task.isCancelled else { return }
+        measureAndFit(generation: data.generation, animate: false)
+    }
+
+    /// Do not depend on the scroll document delivering a SwiftUI geometry
+    /// callback for a newly published model. AppKit's native document can
+    /// grow while that callback still holds the previous height (macOS 15).
+    /// Measure the same non-scrolling content used by preflight at the real
+    /// current native width for every settled model/width request.
+    private func measureAndFit(generation: UUID, animate: Bool = true) {
+        guard generation == data.generation, data.initialLoaded, !data.isRefreshing, let window else { return }
         let current = window.contentRect(forFrameRect: window.frame).size
         let width = boundedSize(current, available: availableContentSize(for: window)).width
         let measurement = NSHostingController(rootView: LibrarySettingsView(
             scanner: scanner, data: data, edits: edits, measurementOnly: true))
         measurement.view.appearance = window.effectiveAppearance
         let size = measurement.sizeThatFits(in: CGSize(width: width, height: 10_000))
-        fitContent(height: size.height, animate: false)
+        guard generation == data.generation, !data.isRefreshing, size.height.isFinite, size.height > 0 else { return }
+        measuredGeneration = generation
+        measuredWidth = width
+        fitContent(height: size.height, animate: animate)
         window.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        guard let window, window.isVisible, data.initialLoaded, !data.isRefreshing else { return }
+        let width = window.contentRect(forFrameRect: window.frame).width
+        guard abs(width - (measuredWidth ?? 0)) > 0.5 else { return }
+        let generation = data.generation
+        widthFitTask?.cancel()
+        widthFitTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, let self, self.window?.isVisible == true else { return }
+            self.measureAndFit(generation: generation)
+        }
     }
 
     private func availableContentSize(for window: NSWindow) -> CGSize {
@@ -374,9 +405,8 @@ private struct LibrarySettingsView: View {
     @ObservedObject var scanner: LibraryScanActions
     @ObservedObject var data: LibrarySettingsData
     @ObservedObject var edits: LibrarySettingsEdits
-    var fitHeight: ((CGFloat) -> Void)? = nil
+    var fitCurrentContent: ((UUID) -> Void)? = nil
     var measurementOnly = false
-    @State private var measuredHeight: CGFloat = 0
     private var store: LibraryFolderStore { scanner.store }
     private var folders: [LibraryFolderStore.Folder] { data.folders }
     private var visibilityEntries: [LibraryFolderStore.VisibilityEntry] { data.visibilityEntries }
@@ -393,8 +423,14 @@ private struct LibrarySettingsView: View {
 
     private struct FitRequest: Equatable {
         let generation: UUID
-        let height: CGFloat
         let ready: Bool
+        let counts: [Int64: Int]
+        let counting: Set<Int64>
+        let suggestions: [URL]
+        let scanning: Bool
+        let paused: Bool
+        let summary: String?
+        let busy: Bool
     }
 
     var body: some View {
@@ -402,11 +438,12 @@ private struct LibrarySettingsView: View {
             settingsContent.frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
         } else {
-            let request = FitRequest(generation: data.generation, height: measuredHeight, ready: data.initialLoaded && !data.isRefreshing)
+            let request = FitRequest(generation: data.generation, ready: data.initialLoaded && !data.isRefreshing,
+                                     counts: counts, counting: counting, suggestions: suggestions,
+                                     scanning: scanner.isScanning, paused: scanner.isPaused, summary: scanner.summary, busy: busy)
             ScrollView {
                 settingsContent
                     .fixedSize(horizontal: false, vertical: true)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measuredHeight = $0 }
             }
             .scrollBounceBehavior(.basedOnSize)
             .task {
@@ -416,10 +453,10 @@ private struct LibrarySettingsView: View {
                 }
             }
             .task(id: request) {
-                guard request.ready, request.height > 0 else { return }
+                guard request.ready else { return }
                 try? await Task.sleep(for: .milliseconds(120))
                 guard !Task.isCancelled, data.generation == request.generation, !data.isRefreshing else { return }
-                fitHeight?(request.height)
+                fitCurrentContent?(request.generation)
             }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
                 guard let window = note.object as? NSWindow,
