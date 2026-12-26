@@ -570,6 +570,7 @@ struct LibraryEmbeddedSettingsPane: View {
     @State private var pendingRemoval: LibraryFolderStore.Folder?
     @State private var dropTarget = false
     @AppStorage(LibraryStartLocation.defaultsKey) private var startLocation = LibraryStartLocation.library
+    @AppStorage(PlaybackOpeningPresentation.defaultsKey) private var openVideosInFullscreen = false
     @AppStorage(LibraryPlaybackRequest.folderPlaylistDefaultsKey) private var automaticFolderPlaylists = false
     private var busy: Bool { edits.isBusy || scanner.isAutoDeleteExecuting }
 
@@ -679,11 +680,23 @@ struct LibraryEmbeddedSettingsPane: View {
             }
             separator
             paddedRow {
+                Toggle(isOn: $openVideosInFullscreen) {
+                    Text("Open videos in fullscreen").librarySettingsText(.settingLabel)
+                }
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .libraryActionCursor()
+                .disabled(busy)
+                .help("Open newly selected videos in fullscreen. Playlist changes retain the current view.")
+            }
+            separator
+            paddedRow {
                 Toggle(isOn: $automaticFolderPlaylists) {
                     Text("Automatic folder playlists").librarySettingsText(.settingLabel)
                 }
                     .toggleStyle(.switch)
                     .controlSize(.mini)
+                    .libraryActionCursor()
                     .disabled(busy)
                     .help("Play neighboring files when opening a movie or other video from the Library. TV series always follow episode order.")
             }
@@ -1151,6 +1164,7 @@ struct LibraryAutoDeleteMasterControls: View {
             }
             .toggleStyle(.switch)
             .controlSize(.mini)
+            .libraryActionCursor()
             .disabled(controlsDisabled)
             .accessibilityLabel("Enable Auto-delete after watching")
 

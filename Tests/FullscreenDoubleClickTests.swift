@@ -6,6 +6,48 @@ import XCTest
 @testable import Vidp
 
 final class FullscreenDoubleClickTests: XCTestCase {
+    func testFullscreenOpeningVisibilityRejectsStaleTimeouts() {
+        var gate = FullscreenOpeningVisibilityGate()
+        XCTAssertFalse(gate.isHidden)
+        let first = gate.begin()
+        XCTAssertTrue(gate.isHidden)
+        let second = gate.begin()
+        XCTAssertFalse(gate.isCurrent(first))
+        XCTAssertTrue(gate.isCurrent(second))
+        XCTAssertTrue(gate.finish())
+        XCTAssertFalse(gate.isCurrent(second))
+        XCTAssertFalse(gate.isHidden)
+        XCTAssertFalse(gate.finish())
+    }
+
+    func testPlaybackOpenPresentationOnlyAppliesOncePerExplicitOpen() {
+        var preference = PlaybackOpeningPresentation()
+        preference.begin(fullscreen: true, advancingPlaylist: false)
+        XCTAssertTrue(preference.takeToggle(isFullscreen: false, isPiPActive: false))
+        XCTAssertFalse(preference.takeToggle(isFullscreen: false, isPiPActive: false))
+        preference.begin(fullscreen: true, advancingPlaylist: false)
+        XCTAssertFalse(preference.takeToggle(isFullscreen: true, isPiPActive: false))
+        preference.begin(fullscreen: false, advancingPlaylist: false)
+        XCTAssertTrue(preference.takeToggle(isFullscreen: true, isPiPActive: false))
+        preference.begin(fullscreen: false, advancingPlaylist: false)
+        XCTAssertFalse(preference.takeToggle(isFullscreen: false, isPiPActive: false))
+    }
+
+    func testPlaybackOpenPresentationPreservesViewAcrossQueueAndCancellation() {
+        var preference = PlaybackOpeningPresentation()
+        preference.begin(fullscreen: true, advancingPlaylist: false)
+        preference.begin(fullscreen: true, advancingPlaylist: true)
+        XCTAssertFalse(preference.takeToggle(isFullscreen: false, isPiPActive: false))
+        preference.begin(fullscreen: false, advancingPlaylist: true)
+        XCTAssertFalse(preference.takeToggle(isFullscreen: true, isPiPActive: false))
+        preference.begin(fullscreen: true, advancingPlaylist: false)
+        preference.cancel()
+        XCTAssertFalse(preference.takeToggle(isFullscreen: false, isPiPActive: false))
+        preference.begin(fullscreen: true, advancingPlaylist: false)
+        XCTAssertFalse(preference.takeToggle(isFullscreen: false, isPiPActive: true))
+        XCTAssertFalse(preference.takeToggle(isFullscreen: false, isPiPActive: false))
+    }
+
     @MainActor
     func testOnlyAnUnmodifiedDoubleClickOnVideoTogglesFullscreen() throws {
         _ = NSApplication.shared
