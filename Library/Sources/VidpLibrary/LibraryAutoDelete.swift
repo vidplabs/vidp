@@ -232,10 +232,20 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         }
     }
     mutating func suppressRequest(_ request: Pending, positionClock: Double?) {
-        let e = request.eligibility
-        suppressions.removeAll { $0.ruleID == e.ruleID && $0.proof.matchesSuppressedVersion(e.proof) }
-        suppressions.append(.init(ruleID: e.ruleID, proof: e.proof, positionClock: positionClock))
-        pending.removeAll { $0.id == request.id }
+        // Cancel/replay withdraws every nonexecuting request targeting the
+        // same physical indexed version, even if an older build queued it
+        // more than once with different path or parent proofs. An uncertain
+        // interrupted unlink marker remains until it is explicitly canceled.
+        let matches = pending.filter {
+            $0.id == request.id || (!$0.executing && $0.eligibility.proof.matchesSuppressedVersion(request.eligibility.proof))
+        }
+        for match in matches {
+            let e = match.eligibility
+            suppressions.removeAll { $0.ruleID == e.ruleID && $0.proof.matchesSuppressedVersion(e.proof) }
+            suppressions.append(.init(ruleID: e.ruleID, proof: e.proof, positionClock: positionClock))
+        }
+        let ids = Set(matches.map(\.id))
+        pending.removeAll { ids.contains($0.id) }
     }
     mutating func forgetDeleted(mediaIDs: Set<Int64>, removedShows: Set<Int64>) {
         for rule in rules.filter({ rule in

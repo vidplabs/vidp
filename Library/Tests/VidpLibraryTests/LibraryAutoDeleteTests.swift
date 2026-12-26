@@ -150,6 +150,59 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: moved.path))
     }
 
+    func testRecreatedEpisodeDirectoryCannotCreateSecondPendingForSamePhysicalVersion() async throws {
+        let (_, db, store, files) = try await fixture((1...3).map { "QA Show/Season 01/QA Show S01E0\($0).mkv" })
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        try await mark(store, files, at: completion)
+        let original = try XCTUnwrap(try state(db).pending.first { $0.eligibility.episode == 1 })
+        let season = files[0].deletingLastPathComponent()
+        let moved = season.deletingLastPathComponent().appendingPathComponent("Temporary Season")
+        try FileManager.default.moveItem(at: season, to: moved)
+        try FileManager.default.createDirectory(at: season, withIntermediateDirectories: true)
+        for file in files {
+            try FileManager.default.moveItem(at: moved.appendingPathComponent(file.lastPathComponent), to: file)
+        }
+        try FileManager.default.removeItem(at: moved)
+        _ = try await store.scan()
+        let fresh = try await candidate(store, files[0])
+        XCTAssertEqual(fresh.proof.mediaID, original.eligibility.proof.mediaID)
+        XCTAssertEqual(fresh.proof.identity, original.eligibility.proof.identity)
+        XCTAssertNotEqual(fresh.proof.parentIdentity, original.eligibility.proof.parentIdentity)
+        _ = try await store.recomputeAutoDelete(now: completion.addingTimeInterval(100))
+        let pending = try state(db).pending.filter { $0.eligibility.proof.mediaID == fresh.proof.mediaID }
+        XCTAssertEqual(pending.map(\.id), [original.id], "No second request or fresh authorization for a changed parent directory")
+        XCTAssertTrue(pending.allSatisfy(\.blocked))
+        // Simulate the exact two requests persisted by the old implementation.
+        let duplicate = LibraryAutoDeleteState.Pending(id: UUID().uuidString,
+            eligibility: .init(ruleID: original.eligibility.ruleID, proof: fresh.proof,
+                               season: fresh.season, episode: fresh.episode, title: fresh.title, eligibleAt: completion.addingTimeInterval(100)),
+            due: completion.addingTimeInterval(3700))
+        let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        try await database.pool.write { db in
+            var state = try LibraryAutoDeleteState.load(db)
+            state.pending.append(duplicate)
+            try state.save(db)
+        }
+        _ = try await store.recomputeAutoDelete(now: completion.addingTimeInterval(150))
+        let both = try state(db).pending.filter { $0.eligibility.proof.mediaID == fresh.proof.mediaID }
+        XCTAssertEqual(Set(both.map(\.id)), Set([original.id, duplicate.id]))
+        XCTAssertTrue(both.allSatisfy(\.blocked), "Legacy duplicates never authorize an unlink")
+        try await store.cancelAutoDelete(original.id)
+        XCTAssertFalse(try state(db).pending.contains { $0.eligibility.proof.mediaID == fresh.proof.mediaID }, "Cancel must remove both rows atomically")
+        let others = try state(db).pending.filter { $0.eligibility.proof.mediaID != fresh.proof.mediaID }
+        XCTAssertEqual(others.count, 1, "Independent E2 request remains")
+        // A prior cancel may already have written suppression while leaving the
+        // second row pending. Reconciliation must remove it before execution.
+        try await database.pool.write { db in
+            var state = try LibraryAutoDeleteState.load(db)
+            state.pending.append(duplicate)
+            try state.save(db)
+        }
+        _ = try await store.recomputeAutoDelete(now: completion.addingTimeInterval(200))
+        XCTAssertFalse(try state(db).pending.contains { $0.eligibility.proof.mediaID == fresh.proof.mediaID })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].path))
+    }
+
     func testRenamedMovieCanExplicitlyReenrollWithFreshDeadline() async throws {
         let (root, db, store, files) = try await fixture(["QA Movie (2024).mkv"])
         let old = try await candidate(store, files[0])

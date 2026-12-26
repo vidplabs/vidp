@@ -996,10 +996,23 @@ public actor LibraryFolderStore {
         var retained: [LibraryAutoDeleteState.Pending] = []
         for var request in state.pending {
             if request.executing { retained.append(request); continue }
+            // A previous build may have left a second request after Cancel.
+            // The durable suppression wins over any still-pending duplicate.
+            if state.suppressions.contains(where: { $0.ruleID == request.eligibility.ruleID
+                && $0.proof.matchesSuppressedVersion(request.eligibility.proof) }) { continue }
             if eligible.contains(where: { matches(request.eligibility, $0) }) {
                 if request.detail == "Waiting for the original file or prerequisite episodes to return." {
                     request.detail = nil; request.blocked = false
                 }
+                retained.append(request)
+            } else if eligible.contains(where: {
+                $0.ruleID == request.eligibility.ruleID && $0.proof.matchesSuppressedVersion(request.eligibility.proof)
+            }) {
+                // Same physical version but different strict unlink proof:
+                // preserve the original held request, never authorize a new
+                // one merely because its directory or mount changed.
+                request.detail = "File location or identity changed; cancel this request."
+                request.blocked = true
                 retained.append(request)
             } else if potential[request.eligibility.ruleID]?.contains(request.eligibility.proof.mediaID) == true,
                       try autoDeleteIndexMatches(request.eligibility.proof) {
@@ -1010,9 +1023,20 @@ public actor LibraryFolderStore {
                 retained.append(request)
             }
         }
+        // Defensive recovery for databases with legacy duplicate requests.
+        // Keep their IDs cancelable, but hold every nonexecuting duplicate;
+        // do not choose one of them as permission to unlink.
+        for index in retained.indices where !retained[index].executing {
+            let request = retained[index]
+            if retained.contains(where: { $0.id != request.id
+                && $0.eligibility.proof.matchesSuppressedVersion(request.eligibility.proof) }) {
+                retained[index].blocked = true
+                retained[index].detail = "Multiple requests for this file; cancel pending deletion."
+            }
+        }
         state.pending = retained
         for entry in eligible {
-            guard !state.pending.contains(where: { matches($0.eligibility, entry) }),
+            guard !state.pending.contains(where: { $0.eligibility.proof.matchesSuppressedVersion(entry.proof) }),
                   !state.suppressions.contains(where: { $0.ruleID == entry.ruleID && $0.proof.matchesSuppressedVersion(entry.proof) }),
                   let rule = state.rules.first(where: { $0.id == entry.ruleID }) else { continue }
             state.pending.append(.init(id: UUID().uuidString, eligibility: entry,
