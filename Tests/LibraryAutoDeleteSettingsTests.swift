@@ -169,7 +169,7 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         let notScheduled = try XCTUnwrap(midplay.first)
         XCTAssertEqual(midplay.count, 1)
         XCTAssertTrue(notScheduled.isRule)
-        XCTAssertEqual(notScheduled.detail, "Not scheduled · Deletes this exact file 24 hours after it is watched and eligible")
+        XCTAssertEqual(notScheduled.detail, "Not scheduled · Deletes 24 hours after it is watched and eligible")
         let unscheduledGroup = try XCTUnwrap(LibraryAutoDeleteSettingsSection.groupedEntries(midplay).first)
         XCTAssertEqual(unscheduledGroup.actionEntries, [notScheduled])
         XCTAssertEqual(LibraryAutoDeleteSettingsSection.actionTitle(for: notScheduled), "Disable rule")
@@ -188,7 +188,7 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         let rule = try XCTUnwrap(entries.first(where: { $0.isRule }))
         let pending = try XCTUnwrap(entries.first(where: { !$0.isRule }))
         XCTAssertNotEqual(rule.id, pending.id)
-        XCTAssertEqual(rule.detail, "This exact file")
+        XCTAssertEqual(rule.detail, "", "The exact path and actual pending deadline identify the scheduled movie")
         let expectedDue = eligibilityTime.addingTimeInterval(86_400).formatted(date: .abbreviated, time: .shortened)
         XCTAssertEqual(pending.detail, "Due \(expectedDue) · waits until playback and scanning are idle")
         let groups = LibraryAutoDeleteSettingsSection.groupedEntries(entries)
@@ -199,14 +199,16 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         XCTAssertNil(groups.first?.pendingTitle(for: pending), "Movie title is shown only once; its due status stays under the rule")
         XCTAssertEqual(groups.first?.actionEntries, [pending], "A queued movie has exactly one Cancel pending action")
         XCTAssertFalse(try XCTUnwrap(groups.first).showsRuleAction)
+        XCTAssertEqual(groups.first?.combinedMoviePending, pending, "Movie pending action shares the complete centered title/path row")
 
         let activeGeneration = fixture.data.generation
         _ = await fixture.data.refresh()
         let activeHeight = try await fixture.awaitDocument(after: activeGeneration, folders: folderIDs,
             autoDeleteIDs: Set(entries.map(\.id)), masterEnabled: true) {
-            $0 > unscheduledHeight
+            $0 > baselineHeight + 48 && abs($0 - unscheduledHeight) <= 24
         }
-        XCTAssertGreaterThan(activeHeight, unscheduledHeight, "The actual due status grows the native movie row")
+        XCTAssertLessThanOrEqual(abs(activeHeight - unscheduledHeight), 24,
+            "The pending status replaces the rule status in one compact native movie row")
         try fixture.scrollAndCapture("settings-movie-pending.png", fraction: 0.5)
         XCTAssertEqual(fixture.window.frame, hostFrame, "Auto-delete settings cannot resize the main host")
 
@@ -216,8 +218,8 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         }
         XCTAssertEqual(LibraryAutoDeleteSettingsSection.actionTitle(for: rule), "Disable rule")
         XCTAssertEqual(LibraryAutoDeleteSettingsSection.actionTitle(for: pending), "Cancel pending")
-        XCTAssertEqual(LibraryAutoDeleteSettingsSection.actionAccessibilityLabel(for: rule), "Disable rule for \(rule.title)")
-        XCTAssertEqual(LibraryAutoDeleteSettingsSection.actionAccessibilityLabel(for: pending), "Cancel pending and disable auto-delete for \(pending.title)")
+        XCTAssertEqual(LibraryAutoDeleteSettingsSection.actionAccessibilityLabel(for: rule), "Disable rule for \(rule.title), \((movie.standardizedFileURL.resolvingSymlinksInPath().path as NSString).abbreviatingWithTildeInPath)")
+        XCTAssertEqual(LibraryAutoDeleteSettingsSection.actionAccessibilityLabel(for: pending), "Cancel pending and disable auto-delete for \(pending.title), \((movie.standardizedFileURL.resolvingSymlinksInPath().path as NSString).abbreviatingWithTildeInPath)")
         management.cancelEntry(pending)
         management.cancelEntry(rule)
         XCTAssertEqual(routed, [pending.id], "Hidden movie-rule action cannot route a second action")
@@ -261,7 +263,7 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         let singleGroup = try XCTUnwrap(LibraryAutoDeleteSettingsSection.groupedEntries(onlyRule).first)
         XCTAssertEqual(singleGroup.actionEntries, [single])
         XCTAssertTrue(singleGroup.showsRuleAction)
-        XCTAssertEqual(single.detail, "Not scheduled · Deletes this exact file 48 hours after it is watched and eligible")
+        XCTAssertEqual(single.detail, "Not scheduled · Deletes 48 hours after it is watched and eligible")
         try await scanner.cancelAutoDelete(single.id)
         let afterRule = try await store.autoDeleteEntries()
         XCTAssertTrue(afterRule.isEmpty)
@@ -323,6 +325,11 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
             try await store.enableAutoDelete(XCTUnwrap(candidate))
         }
         let unscheduledEntries = try await store.autoDeleteEntries()
+        let unscheduledMovies = unscheduledEntries.filter { !$0.isSeries }
+        XCTAssertEqual(unscheduledMovies.count, 2)
+        XCTAssertEqual(Set(unscheduledMovies.compactMap(\.moviePath)), Set(files.prefix(2).map { $0.standardizedFileURL.resolvingSymlinksInPath().path }))
+        XCTAssertEqual(Set(unscheduledMovies.compactMap(LibraryAutoDeleteSettingsSection.movieLocation)).count, 2)
+        XCTAssertEqual(Set(unscheduledMovies.map(LibraryAutoDeleteSettingsSection.actionAccessibilityLabel)).count, 2)
         let unscheduledSeries = try XCTUnwrap(unscheduledEntries.first { $0.isSeries })
         XCTAssertTrue(unscheduledSeries.isRule)
         XCTAssertEqual(unscheduledSeries.detail, "No episodes scheduled · 24-hour delay starts once watched and eligible · Retain 1 completed episode")
@@ -337,21 +344,28 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         XCTAssertEqual(movies.count, 2)
         XCTAssertEqual(movies[0].rule?.title, movies[1].rule?.title)
         XCTAssertNotEqual(movies[0].id, movies[1].id, "Identical display titles are not identity")
+        XCTAssertEqual(Set(movies.compactMap { $0.rule?.moviePath }), Set(files.prefix(2).map { $0.standardizedFileURL.resolvingSymlinksInPath().path }))
+        XCTAssertEqual(Set(movies.flatMap(\.pending).map(LibraryAutoDeleteSettingsSection.actionAccessibilityLabel)).count, 2)
         for movie in movies {
             XCTAssertEqual(movie.pending.count, 1)
             XCTAssertEqual(movie.actionEntries, movie.pending)
             let pending = try XCTUnwrap(movie.pending.first)
             XCTAssertNil(movie.pendingTitle(for: pending))
             XCTAssertEqual(pending.ruleID, movie.id)
+            XCTAssertEqual(pending.moviePath, movie.rule?.moviePath)
+            XCTAssertEqual(LibraryAutoDeleteSettingsSection.movieLocation(for: pending),
+                           movie.rule.flatMap(LibraryAutoDeleteSettingsSection.movieLocation))
             XCTAssertTrue(pending.detail.contains("Due"))
         }
         let series = try XCTUnwrap(groups.first { $0.pending.contains { $0.episodeLabel != nil } })
         XCTAssertEqual(series.pending.count, 2)
         XCTAssertEqual(series.pending.compactMap { series.pendingTitle(for: $0) },
                        ["Season 1 · Episode 1", "Season 1 · Episode 2"])
-        XCTAssertTrue(series.pending.allSatisfy { $0.ruleID == series.id })
+        XCTAssertTrue(series.pending.allSatisfy { $0.ruleID == series.id && $0.moviePath == nil })
+        XCTAssertNil(unscheduledSeries.moviePath)
         XCTAssertEqual(series.actionEntries, [try XCTUnwrap(series.rule)] + series.pending)
         XCTAssertTrue(series.showsRuleAction)
+        XCTAssertNil(series.combinedMoviePending, "Series pending actions remain nested independent episode rows")
         XCTAssertEqual(series.rule?.detail, "Future requests: 24-hour delay starts once watched and eligible · Retain 1 completed episode")
         let due = eligibility.addingTimeInterval(86_400).formatted(date: .abbreviated, time: .shortened)
         XCTAssertTrue(series.pending.allSatisfy { $0.detail == "Due \(due) · waits until playback and scanning are idle" })

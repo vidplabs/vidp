@@ -17,6 +17,8 @@ public struct LibraryAutoDeleteEntry: Identifiable, Sendable, Equatable {
     public let isSeries: Bool
     /// Present for an individual pending episode of a series only.
     public let episodeLabel: String?
+    /// Recorded exact movie file path, retained even while unavailable.
+    public let moviePath: String?
 }
 
 /// Master opt-in never opts an individual Library title in. Both defaults
@@ -63,6 +65,15 @@ struct LibraryAutoDeleteProof: Codable, Equatable, Sendable {
         mediaID = row.id; folderID = row.folderID; path = file.url.path; relativePath = row.relativePath
         folderPath = row.folderPath; volume = row.volume; size = row.size; mtime = row.mtime
         fingerprint = row.fingerprint; resourceID = row.resourceID; identity = file.identity; parentIdentity = file.parentIdentity
+    }
+
+    /// Cancel/replay is a decision about one indexed physical version, not its
+    /// pathname. A rename must not silently restore consent. This comparison
+    /// is only for suppressions; deletion still requires the full proof.
+    func matchesSuppressedVersion(_ other: Self) -> Bool {
+        mediaID == other.mediaID && identity == other.identity && volume == other.volume
+            && fingerprint != nil && fingerprint == other.fingerprint
+            && resourceID == other.resourceID
     }
 }
 
@@ -197,7 +208,7 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
     }
     mutating func suppressRequest(_ request: Pending, positionClock: Double?) {
         let e = request.eligibility
-        suppressions.removeAll { $0.ruleID == e.ruleID && $0.proof == e.proof }
+        suppressions.removeAll { $0.ruleID == e.ruleID && $0.proof.matchesSuppressedVersion(e.proof) }
         suppressions.append(.init(ruleID: e.ruleID, proof: e.proof, positionClock: positionClock))
         pending.removeAll { $0.id == request.id }
     }
@@ -223,13 +234,14 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
             } else if isScheduled {
                 // The pending row owns its actual deadline or hold reason;
                 // changing global defaults must not misdescribe that deadline.
-                detail = "This exact file"
+                detail = ""
             } else {
                 // Unwatched, unavailable, changed identity, or replay
                 // suppression all legitimately leave a rule unscheduled.
-                detail = "Not scheduled · Deletes this exact file \(delay) after it is watched and eligible"
+                detail = "Not scheduled · Deletes \(delay) after it is watched and eligible"
             }
-            return LibraryAutoDeleteEntry(id: rule.id, title: rule.scope.title, detail: detail, isRule: true, ruleID: rule.id, isSeries: rule.scope.isSeries, episodeLabel: nil)
+            return LibraryAutoDeleteEntry(id: rule.id, title: rule.scope.title, detail: detail, isRule: true, ruleID: rule.id, isSeries: rule.scope.isSeries, episodeLabel: nil,
+                                          moviePath: rule.movieProof?.path)
         }
         let pendingRows = pending.map { p in
             let status = p.executing ? "Previous deletion may have been interrupted; verify the file and cancel this request."
@@ -239,7 +251,8 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
                 episodeLabel = "Season \(season) · Episode \(episode)"
             } else { episodeLabel = nil }
             return LibraryAutoDeleteEntry(id: p.id, title: p.eligibility.title, detail: status, isRule: false,
-                                          ruleID: p.eligibility.ruleID, isSeries: p.eligibility.season != nil, episodeLabel: episodeLabel)
+                                          ruleID: p.eligibility.ruleID, isSeries: p.eligibility.season != nil, episodeLabel: episodeLabel,
+                                          moviePath: p.eligibility.season == nil ? p.eligibility.proof.path : nil)
         }
         return ruleRows + pendingRows
     }

@@ -1153,6 +1153,13 @@ struct LibraryAutoDeleteSettingsSection: View {
             return rule.isSeries || pending.isEmpty
         }
 
+        /// A movie has just one pending request. Its one action centers
+        /// alongside the entire movie row, not a separate due-only row.
+        var combinedMoviePending: LibraryAutoDeleteEntry? {
+            guard rule?.isSeries == false, pending.count == 1 else { return nil }
+            return pending.first
+        }
+
         var actionEntries: [LibraryAutoDeleteEntry] {
             (showsRuleAction ? rule.map { [$0] } ?? [] : []) + pending
         }
@@ -1179,11 +1186,17 @@ struct LibraryAutoDeleteSettingsSection: View {
         entry.isRule ? "Disable rule" : "Cancel pending"
     }
 
+    static func movieLocation(for entry: LibraryAutoDeleteEntry) -> String? {
+        guard !entry.isSeries, let path = entry.moviePath else { return nil }
+        return (path as NSString).abbreviatingWithTildeInPath
+    }
+
     static func actionAccessibilityLabel(for entry: LibraryAutoDeleteEntry) -> String {
+        let subject = [entry.title, movieLocation(for: entry)].compactMap { $0 }.joined(separator: ", ")
         if !entry.isRule && !entry.isSeries {
-            return "Cancel pending and disable auto-delete for \(entry.title)"
+            return "Cancel pending and disable auto-delete for \(subject)"
         }
-        return "\(actionTitle(for: entry)) for \(entry.title)"
+        return "\(actionTitle(for: entry)) for \(subject)"
     }
 
     @MainActor
@@ -1213,12 +1226,16 @@ struct LibraryAutoDeleteSettingsSection: View {
 
                 LibrarySettingsSeparatedRows(items: Self.groupedEntries(entries)) { group in
                     VStack(alignment: .leading, spacing: 6) {
-                        if let rule = group.rule {
-                            entryRow(rule, title: rule.title, showAction: group.showsRuleAction)
-                        }
-                        ForEach(group.pending) { pending in
-                            entryRow(pending, title: group.pendingTitle(for: pending))
-                                .padding(.leading, group.rule != nil && pending.episodeLabel != nil ? 12 : 0)
+                        if let rule = group.rule, let pending = group.combinedMoviePending {
+                            entryRow(rule, title: rule.title, combinedPending: pending)
+                        } else {
+                            if let rule = group.rule {
+                                entryRow(rule, title: rule.title, showAction: group.showsRuleAction)
+                            }
+                            ForEach(group.pending) { pending in
+                                entryRow(pending, title: group.pendingTitle(for: pending))
+                                    .padding(.leading, group.rule != nil && pending.episodeLabel != nil ? 12 : 0)
+                            }
                         }
                     }
                     .padding(.horizontal, LibrarySettingsLayout.folderRowHorizontalInset)
@@ -1230,8 +1247,10 @@ struct LibraryAutoDeleteSettingsSection: View {
         }
     }
 
-    private func entryRow(_ entry: LibraryAutoDeleteEntry, title: String?, showAction: Bool = true) -> some View {
-        HStack(alignment: .center, spacing: 8) {
+    private func entryRow(_ entry: LibraryAutoDeleteEntry, title: String?, showAction: Bool = true,
+                          combinedPending: LibraryAutoDeleteEntry? = nil) -> some View {
+        let action = combinedPending ?? entry
+        return HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 3) {
                 if let title {
                     Text(title)
@@ -1240,6 +1259,15 @@ struct LibraryAutoDeleteSettingsSection: View {
                         .truncationMode(.middle)
                         .help(entry.title)
                 }
+                // The rule header owns a movie's exact location; the pending
+                // row only repeats it when no parent header is available.
+                if title != nil, let location = Self.movieLocation(for: entry) {
+                    Text(location)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(location)
+                }
                 if !entry.detail.isEmpty {
                     Text(entry.detail)
                         .font(.system(size: 12))
@@ -1247,13 +1275,20 @@ struct LibraryAutoDeleteSettingsSection: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .help(entry.detail)
                 }
+                if let pending = combinedPending, !pending.detail.isEmpty {
+                    Text(pending.detail)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(pending.detail)
+                }
             }
             Spacer(minLength: 8)
             if showAction {
-                Button(Self.actionTitle(for: entry)) { cancelEntry(entry) }
+                Button(Self.actionTitle(for: action)) { cancelEntry(action) }
                     .librarySettingsIntrinsicControl()
                     .disabled(isBusy || loadFailed)
-                    .accessibilityLabel(Self.actionAccessibilityLabel(for: entry))
+                    .accessibilityLabel(Self.actionAccessibilityLabel(for: action))
             }
         }
     }

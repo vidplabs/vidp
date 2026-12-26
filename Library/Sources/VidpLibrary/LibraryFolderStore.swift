@@ -819,7 +819,18 @@ public actor LibraryFolderStore {
         try pool().write { db in
             var state = try LibraryAutoDeleteState.load(db)
             guard state.configuration.enabled, state.configurationGeneration == candidate.configurationGeneration,
-                  state.scopeGeneration(candidate.scope) == candidate.scopeGeneration, !state.rules.contains(where: { $0.scope == candidate.scope }) else { throw LibraryDiskActionError.changed }
+                  state.scopeGeneration(candidate.scope) == candidate.scopeGeneration else { throw LibraryDiskActionError.changed }
+            if let movieID = candidate.scope.movieID {
+                // Explicit opt-in to the currently revalidated exact file may
+                // replace stale rules for this indexed movie. Never migrate
+                // the old request or deadline, nor silently replace another
+                // distinct media ID on a same-title movie.
+                let stale = state.rules.filter { $0.scope.movieID == movieID }
+                guard stale.allSatisfy({ $0.movieProof != current.proof }) else { throw LibraryDiskActionError.changed }
+                for rule in stale { state.disable(rule.id) }
+            } else {
+                guard !state.rules.contains(where: { $0.scope == candidate.scope }) else { throw LibraryDiskActionError.changed }
+            }
             state.advanceScopeGeneration(candidate.scope)
             state.rules.append(.init(id: UUID().uuidString, scope: current.scope, movieProof: current.isSeries ? nil : current.proof,
                                      delayHours: state.configuration.delayHours, gap: state.configuration.retainedEpisodes))
@@ -1002,7 +1013,7 @@ public actor LibraryFolderStore {
         state.pending = retained
         for entry in eligible {
             guard !state.pending.contains(where: { matches($0.eligibility, entry) }),
-                  !state.suppressions.contains(where: { $0.ruleID == entry.ruleID && $0.proof == entry.proof }),
+                  !state.suppressions.contains(where: { $0.ruleID == entry.ruleID && $0.proof.matchesSuppressedVersion(entry.proof) }),
                   let rule = state.rules.first(where: { $0.id == entry.ruleID }) else { continue }
             state.pending.append(.init(id: UUID().uuidString, eligibility: entry,
                 due: now.addingTimeInterval(Double(rule.delayHours) * 3600)))
