@@ -73,7 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var pipDismissal = PiPNativeDismissal()
     private var pipVideo: NSViewController?
     private var savedWindowSize: NSSize?
-    private var deferredLibraryReturn: UUID?
+    private var deferredLibraryReturn = LibraryFullscreenReturnGate()
     private var hasShownWindow = false
     private var currentVideoAspectRatio: CGFloat?
     private let applicationPath = URL(fileURLWithPath: "/Applications/vidp.app")
@@ -1160,17 +1160,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                 // Hide the transition: AppKit restores the pre-fullscreen frame
                 // before windowDidExitFullScreen resizes, flashing the wrong size.
                 window.alphaValue = 0
-                let transition = UUID()
-                deferredLibraryReturn = transition
+                let transition = deferredLibraryReturn.begin()
                 window.toggleFullScreen(nil)
                 // Native fullscreen can fail silently. A bounded fallback
                 // restores the Library toolbar and the window's visibility.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                    guard let self, self.deferredLibraryReturn == transition else { return }
-                    if !self.window.styleMask.contains(.fullScreen) {
-                        if self.currentFilePath == nil { self.restoreDeferredLibrarySize() }
-                        self.homepageView.setLibraryFullscreenToolbarSuppressed(false)
+                    guard let self, self.deferredLibraryReturn.isCurrent(transition) else { return }
+                    let isFullscreen = self.window.styleMask.contains(.fullScreen)
+                    if isFullscreen {
+                        self.resumeTrackingFullscreenSpace()
+                    } else if self.currentFilePath == nil {
+                        self.restoreDeferredLibrarySize()
                     }
+                    self.homepageView.setLibraryFullscreenToolbarSuppressed(isFullscreen)
                     self.finishDeferredLibraryReturn()
                 }
             }
@@ -1225,11 +1227,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func finishDeferredLibraryReturn() {
-        deferredLibraryReturn = nil
         let needsLayout = homepageView.hasDeferredLibraryToolbar
         homepageView.finishDeferredLibraryToolbar()
         if needsLayout { homepageView.layoutSubtreeIfNeeded() }
         window.alphaValue = 1
+        deferredLibraryReturn.finish()
     }
 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
@@ -1239,6 +1241,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     // Takes NSWindow, not Notification, or AppKit never calls it — and a mismatch
     // only warns. Kept in the class body so that warning stays the signal.
     func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        // AppKit may report a failed exit while the native animation is
+        // still proceeding to didExit. In that interval the fullscreen bit
+        // can already be clear, but the window has not regained Library size.
+        // A pending Library return must wait for didExit or its watchdog.
+        guard deferredLibraryReturn.maySettleOnFailure else { return }
         let isFullscreen = window.styleMask.contains(.fullScreen)
         if isFullscreen { resumeTrackingFullscreenSpace() }
         homepageView.setLibraryFullscreenToolbarSuppressed(isFullscreen)
@@ -1252,7 +1259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     func windowDidBecomeKey(_ notification: Notification) {
         // A key callback can precede completion of the native fullscreen
         // animation. Keep the toolbar and window hidden until it completes.
-        guard window.alphaValue < 1, deferredLibraryReturn == nil else { return }
+        guard window.alphaValue < 1, deferredLibraryReturn.maySettleOnFailure else { return }
         window.alphaValue = 1
     }
 
@@ -1721,4 +1728,21 @@ final class PlaybackMenu: NSMenu {
         }
         return super.performKeyEquivalent(with: event)
     }
+}
+
+/// The native failure and key callbacks are not evidence of a completed
+/// fullscreen-to-Library transition. Keep its token through restoration and
+/// layout; a stale watchdog cannot settle a later transition.
+struct LibraryFullscreenReturnGate {
+    private var token: UUID?
+    var maySettleOnFailure: Bool { token == nil }
+
+    mutating func begin() -> UUID {
+        let next = UUID()
+        token = next
+        return next
+    }
+
+    func isCurrent(_ candidate: UUID) -> Bool { token == candidate }
+    mutating func finish() { token = nil }
 }

@@ -52,6 +52,60 @@ final class LibraryWindowShellTests: XCTestCase {
     }
 
     @MainActor
+    func testPrematureFullscreenFailureAndKeyCallbacksKeepLibraryReturnDeferred() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scanner = LibraryScanActions(store: LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite")))
+        let shell = LibraryWindowShellView(playerContainer: NSView(), scanner: scanner, startLocation: .library) { _ in }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1220, height: 720),
+                              styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = shell
+        let toolbar = try XCTUnwrap(window.toolbar)
+        let librarySize = window.frame.size
+        shell.setPlaybackActive(true)
+        shell.setLibraryFullscreenToolbarSuppressed(true)
+        // Native exit has already restored the old video-sized frame and
+        // cleared its fullscreen style, but didExit has not arrived.
+        window.setContentSize(NSSize(width: 1361, height: 766))
+        shell.setPlaybackActive(false, deferLibraryToolbar: true)
+        window.alphaValue = 0
+        var gate = LibraryFullscreenReturnGate()
+        let pending = gate.begin()
+        XCTAssertFalse(window.styleMask.contains(.fullScreen))
+        XCTAssertFalse(gate.maySettleOnFailure)
+        XCTAssertTrue(gate.isCurrent(pending))
+        // Neither the early failure nor a reentrant key callback can release
+        // the deferred toolbar or the hidden native window.
+        for _ in 0..<2 {
+            XCTAssertFalse(gate.maySettleOnFailure)
+            XCTAssertNil(window.toolbar)
+            XCTAssertEqual(window.alphaValue, 0)
+            XCTAssertTrue(shell.hasDeferredLibraryToolbar)
+        }
+        // Only didExit restores the Library geometry before toolbar/layout.
+        window.setContentSize(librarySize)
+        shell.setLibraryFullscreenToolbarSuppressed(false)
+        shell.finishDeferredLibraryToolbar()
+        shell.layoutSubtreeIfNeeded()
+        XCTAssertFalse(gate.maySettleOnFailure, "Keep the guard active during native layout")
+        XCTAssertTrue(window.toolbar === toolbar)
+        XCTAssertEqual(window.frame.size, librarySize)
+        window.alphaValue = 1
+        gate.finish()
+        XCTAssertTrue(gate.maySettleOnFailure)
+        XCTAssertFalse(gate.isCurrent(pending), "Completed return invalidates its watchdog")
+
+        let later = gate.begin()
+        XCTAssertFalse(gate.isCurrent(pending), "Older watchdog cannot settle another return")
+        XCTAssertTrue(gate.isCurrent(later))
+        gate.finish()
+        XCTAssertFalse(gate.isCurrent(later))
+    }
+
+    @MainActor
     func testFolderRemovalPublishesRefreshWithoutRescan() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let folder = root.appendingPathComponent("Videos")
