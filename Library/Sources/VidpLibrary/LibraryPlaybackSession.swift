@@ -55,11 +55,14 @@ public final class LibraryPlaybackSession: @unchecked Sendable {
         }
     }
 
-    public func savePosition(path: String, position: Double, duration: Double) {
+    public func savePosition(path: String, position: Double, duration: Double,
+                             autoDeleteChange: (@Sendable () -> Void)? = nil) {
         guard path.hasPrefix("/") else { return }
         perform { store in
             let binding = try self.binding(for: path, in: store)
-            try store.savePosition(for: path, position: position, duration: duration, binding: binding)
+            let changed = try store.savePosition(for: path, position: position, duration: duration, binding: binding,
+                                                 trackAutoDeleteChange: autoDeleteChange != nil)
+            if changed { autoDeleteChange?() }
         }
     }
 

@@ -757,7 +757,11 @@ public actor LibraryFolderStore {
     public func autoDeleteCandidate(path: String) throws -> LibraryAutoDeleteCandidate? {
         guard !scanActive else { return nil }
         let state = try pool().read { try LibraryAutoDeleteState.load($0) }
-        guard state.configuration.enabled else { return nil }
+        return try autoDeleteCandidate(path: path, state: state)
+    }
+
+    private func autoDeleteCandidate(path: String, state: LibraryAutoDeleteState) throws -> LibraryAutoDeleteCandidate? {
+        guard !scanActive, state.configuration.enabled else { return nil }
         let canonical = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
         let rows = try pool().read { db in
             try Row.fetchAll(db, sql: """
@@ -896,11 +900,11 @@ public actor LibraryFolderStore {
         try Double.fetchOne(db, sql: "SELECT position_updated_at FROM playback_state WHERE media_file_id = ?", arguments: [id])
     }
 
-    private func autoDeleteEligible(_ rule: LibraryAutoDeleteState.Rule, now: Date) throws -> [LibraryAutoDeleteState.Eligibility] {
+    private func autoDeleteEligible(_ rule: LibraryAutoDeleteState.Rule, state: LibraryAutoDeleteState, now: Date) throws -> [LibraryAutoDeleteState.Eligibility] {
         let rows = try autoDeleteIndexedState(rule.scope)
         func proof(_ row: AutoDeleteIndexedState) throws -> LibraryAutoDeleteState.Eligibility? {
             guard row.watched, row.available, let path = row.path,
-                  let current = try autoDeleteCandidate(path: path), current.proof.mediaID == row.id,
+                  let current = try autoDeleteCandidate(path: path, state: state), current.proof.mediaID == row.id,
                   current.scope == rule.scope, current.ruleID == rule.id,
                   rule.scope.isSeries || current.proof == rule.movieProof else { return nil }
             return .init(ruleID: rule.id, proof: current.proof, season: current.season, episode: current.episode,
@@ -974,7 +978,7 @@ public actor LibraryFolderStore {
         var state = try pool().read { try LibraryAutoDeleteState.load($0) }
         guard state.configuration.enabled, !state.rules.isEmpty else { return false }
         let previous = state
-        let eligible = try state.rules.flatMap { try autoDeleteEligible($0, now: now) }
+        let eligible = try state.rules.flatMap { try autoDeleteEligible($0, state: state, now: now) }
         // Only a fresh canonical watched/position write can release an exact
         // replay/Cancel suppression. Track preferences never advance this clock.
         state.suppressions = try pool().read { db in
@@ -1141,7 +1145,7 @@ public actor LibraryFolderStore {
         // Last canonical eligibility recheck after physical proof and before
         // committing the execution marker. The app's idle/flush gate excludes
         // fresh playback writes, and the store actor serializes Library edits.
-        guard try autoDeleteEligible(rule, now: now).contains(where: { $0.proof == proof }) else {
+        guard try autoDeleteEligible(rule, state: state, now: now).contains(where: { $0.proof == proof }) else {
             state.pending.remove(at: index)
             let saved = try pool().write { db -> Bool in
                 guard try LibraryAutoDeleteState.load(db) == expectedState else { return false }

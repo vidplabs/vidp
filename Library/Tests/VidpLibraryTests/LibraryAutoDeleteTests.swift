@@ -230,6 +230,48 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: newFile.path))
     }
 
+    func testUnchangedCheckpointsSkipPhysicalEligibilityButTransitionsAndSuppressionReleaseRefresh() async throws {
+        let count = 48
+        let (_, db, store, files) = try await fixture((1...count).map { "QA Show/Season 01/QA Show S01E\(String(format: "%02d", $0)).mkv" })
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        try await mark(store, files, at: completion)
+        let observations = AutoDeleteVolumeCounter()
+        let measuredStore = LibraryFolderStore(databaseURL: db, volumeUUID: { url in
+            observations.increment()
+            return try url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+        })
+        let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        let playback = LibraryPlaybackStore(pool: database.pool)
+        let path = files[0].resolvingSymlinksInPath().path
+        let start = ContinuousClock.now
+        for i in 1...5 {
+            let changed = try playback.savePosition(for: path, position: 950 + Double(i), duration: 1000,
+                                                   now: completion.addingTimeInterval(Double(i)), trackAutoDeleteChange: true)
+            XCTAssertFalse(changed)
+            if changed { _ = try await measuredStore.recomputeAutoDelete(now: completion.addingTimeInterval(Double(i))) }
+        }
+        print("AUTO DELETE optimized: \(observations.count) physical validations for 5 unchanged watched checkpoints / \(count) episodes; elapsed \(start.duration(to: .now))")
+        XCTAssertEqual(observations.count, 0)
+        let pending = try XCTUnwrap(try state(db).pending.first { $0.eligibility.episode == 1 })
+        try await measuredStore.cancelAutoDelete(pending.id)
+        XCTAssertTrue(try playback.savePosition(for: path, position: 960, duration: 1000,
+                                               now: completion.addingTimeInterval(10), trackAutoDeleteChange: true),
+                      "Fresh checkpoint releases persisted suppression even when watched remains true")
+        _ = try await measuredStore.recomputeAutoDelete(now: completion.addingTimeInterval(10))
+        XCTAssertEqual(observations.count, count)
+        XCTAssertTrue(try state(db).pending.contains { $0.eligibility.episode == 1 && $0.id != pending.id })
+        XCTAssertFalse(try playback.savePosition(for: path, position: 970, duration: 1000,
+                                                now: completion.addingTimeInterval(11), trackAutoDeleteChange: true))
+        XCTAssertTrue(try playback.savePosition(for: path, position: 100, duration: 1000,
+                                               now: completion.addingTimeInterval(12), trackAutoDeleteChange: true))
+        _ = try await measuredStore.recomputeAutoDelete(now: completion.addingTimeInterval(12))
+        XCTAssertTrue(try state(db).pending.isEmpty)
+        XCTAssertTrue(try playback.savePosition(for: path, position: 950, duration: 1000,
+                                               now: completion.addingTimeInterval(13), trackAutoDeleteChange: true))
+        _ = try await measuredStore.recomputeAutoDelete(now: completion.addingTimeInterval(13))
+        XCTAssertEqual(try state(db).pending.count, count - 1)
+    }
+
     func testMasterDefaultOffAndAlreadyWatchedEnrollmentStartsFreshDelay() async throws {
         let (_, db, store, files) = try await fixture(["QA Movie (2024).mkv"], master: false)
         let config = try await store.autoDeleteConfiguration(); XCTAssertEqual(config, .init())
@@ -456,4 +498,12 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertTrue(files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
     }
 
+}
+
+
+private final class AutoDeleteVolumeCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+    func increment() { lock.lock(); defer { lock.unlock() }; value += 1 }
 }

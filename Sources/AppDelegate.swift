@@ -1293,14 +1293,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         guard let position = reachedEnd ? duration : playerView?.doubleProperty("time-pos"),
               position.isFinite, position >= 0 else { return }
         savedQueuePositions[path] = min(position, duration)
-        playbackLibrary.savePosition(path: path, position: position, duration: duration)
-        // Use the canonical saved watched flag, not a separate playback
-        // percentage/EOF tracker. Reconcile only after the storage queue has
-        // committed this checkpoint; the store owns all eligibility checks.
-        if autoDeleteCandidate?.enabled == true {
-            playbackLibrary.flush { [weak self] in
-                Task { @MainActor in await self?.libraryScanner.refreshAutoDeleteEligibility() }
-            }
+        // Notify only after an actual committed canonical watched transition
+        // or a checkpoint releasing a persisted replay/cancel suppression.
+        // Unchanged periodic progress does not revalidate the whole Library.
+        playbackLibrary.savePosition(path: path, position: position, duration: duration) { [weak self] in
+            Task { @MainActor in await self?.libraryScanner.refreshAutoDeleteEligibility() }
         }
     }
 

@@ -159,6 +159,37 @@ struct LibraryScopedScanFeedback: Equatable {
     let phase: Phase
 }
 
+/// Coalesce a burst of durable playback checkpoints into one in-flight
+/// reconciliation and, if a new checkpoint arrives during it, a trailing pass.
+/// All callers await the shared drain so idle disk work cannot outrun a refresh.
+@MainActor
+final class LibraryAutoDeleteReconciliation {
+    private let operation: @MainActor () async -> Void
+    private var dirty = false
+    private var inFlight: Task<Void, Never>?
+
+    init(operation: @escaping @MainActor () async -> Void) {
+        self.operation = operation
+    }
+
+    func request() async {
+        dirty = true
+        if let inFlight {
+            await inFlight.value
+            return
+        }
+        let task = Task { @MainActor in
+            while dirty {
+                dirty = false
+                await operation()
+            }
+            inFlight = nil
+        }
+        inFlight = task
+        await task.value
+    }
+}
+
 @MainActor
 final class LibraryScanActions: ObservableObject {
     let store: LibraryFolderStore
@@ -214,6 +245,11 @@ final class LibraryScanActions: ObservableObject {
             if queuedAll {
                 queuedAll = false
                 scan()
+            } else {
+                // Reconciliation deliberately defers while the store scans.
+                // Retry after the entire queued scan sequence so a watched
+                // checkpoint committed during scanning is never lost.
+                await refreshAutoDeleteEligibility()
             }
         }
     }
@@ -273,10 +309,15 @@ final class LibraryScanActions: ObservableObject {
         scan()
     }
 
-    func refreshAutoDeleteEligibility() async {
+    private lazy var autoDeleteReconciliation = LibraryAutoDeleteReconciliation { [weak self] in
+        guard let self else { return }
         do {
-            if try await store.recomputeAutoDelete() { publishLibraryItemChange() }
+            if try await self.store.recomputeAutoDelete() { self.publishLibraryItemChange() }
         } catch { NSLog("vidp: Auto-delete watched reconciliation deferred (\(type(of: error)))") }
+    }
+
+    func refreshAutoDeleteEligibility() async {
+        await autoDeleteReconciliation.request()
     }
 
     /// Refresh shelves after the final checkpoint, without rescanning any folders.

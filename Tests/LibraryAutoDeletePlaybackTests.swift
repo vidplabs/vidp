@@ -46,12 +46,14 @@ final class LibraryAutoDeletePlaybackTests: XCTestCase {
             playback.beginPlayback(path: file.path) { continuation.resume(returning: $0) }
         }
 
-        func checkpoint(_ position: Double) async {
-            playback.savePosition(path: file.path, position: position, duration: 1200)
+        func checkpoint(_ position: Double, expectChange: Bool) async {
+            let notification = AutoDeleteCheckpointNotification()
+            playback.savePosition(path: file.path, position: position, duration: 1200) { notification.record() }
             await withCheckedContinuation { continuation in playback.flush { continuation.resume() } }
-            await scanner.refreshAutoDeleteEligibility()
+            XCTAssertEqual(notification.count, expectChange ? 1 : 0)
+            if notification.count > 0 { await scanner.refreshAutoDeleteEligibility() }
         }
-        await checkpoint(100)
+        await checkpoint(100, expectChange: false)
         let early = try await store.indexedVideos()
         XCTAssertFalse(try XCTUnwrap(early.first).isWatched)
         let before = try await store.autoDeleteEntries()
@@ -59,7 +61,7 @@ final class LibraryAutoDeletePlaybackTests: XCTestCase {
 
         // 170 seconds remain and only ~86% is played. The existing watched
         // rule marks it watched; Auto-delete must not add EOF/90% coverage.
-        await checkpoint(1030)
+        await checkpoint(1030, expectChange: true)
         let credits = try await store.indexedVideos()
         XCTAssertTrue(try XCTUnwrap(credits.first).isWatched)
         let pending = try await store.autoDeleteEntries()
@@ -67,8 +69,10 @@ final class LibraryAutoDeletePlaybackTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
         let scheduledRevision = scanner.revision
         XCTAssertGreaterThan(scheduledRevision, 0)
+        await checkpoint(1040, expectChange: false)
+        XCTAssertEqual(scanner.revision, scheduledRevision)
 
-        await checkpoint(250)
+        await checkpoint(250, expectChange: true)
         let replay = try await store.indexedVideos()
         XCTAssertFalse(try XCTUnwrap(replay.first).isWatched)
         let canceled = try await store.autoDeleteEntries()
@@ -77,4 +81,12 @@ final class LibraryAutoDeletePlaybackTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
     }
 
+}
+
+
+private final class AutoDeleteCheckpointNotification: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+    func record() { lock.lock(); defer { lock.unlock() }; value += 1 }
 }
