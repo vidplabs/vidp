@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private let playbackLibrary = LibraryPlaybackSession()
     private var savedQueuePositions: [String: Double] = [:]
     private var playbackLoad = UUID()
+    private var currentLibraryMetadata: ParsedMedia?
     private var resumeGate = PlaybackResumeGate()
     private var applyingSavedSeek = false
     private var chosenTracks: Set<LibraryPlaybackSession.Track> = []
@@ -1202,6 +1203,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     private func resetPlaybackLoad(startOver: Bool = false) {
         playbackLoad = UUID()
+        currentLibraryMetadata = nil
         resumeGate = PlaybackResumeGate(startOver: startOver)
         applyingSavedSeek = false
         chosenTracks.removeAll()
@@ -1236,7 +1238,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         // Playback proceeds immediately. Never apply a stale resume if storage
         // is slow, a newer file has opened, or the viewer already sought.
         let deadline = DispatchTime.now() + 1
-        playbackLibrary.beginPlayback(path: path) { [weak self] states in
+        playbackLibrary.beginPlayback(path: path, metadata: { [weak self] media in
+            guard let self, let media, self.playbackLoad == load, self.loadedQueuePath == path,
+                  self.currentFilePath == path, self.playerView.actualPlaybackPath == path else { return }
+            // Only the active loaded item can replace the existing filename
+            // fallback. Reuse the existing capsule/geometry and controls.
+            self.currentLibraryMetadata = media
+            let filename = (path as NSString).lastPathComponent
+            self.hudOverlay.setMediaMetadata(media, fallbackTitle: (filename as NSString).deletingPathExtension)
+            self.updateNowPlayingInfo()
+        }) { [weak self] states in
             guard let self, self.playbackLoad == load, self.loadedQueuePath == path,
                   self.playerView.actualPlaybackPath == path else { return }
             let state = states?[path]
@@ -1369,17 +1380,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     private func updateNowPlayingInfo() {
         guard let playerView, let path = currentFilePath else { return }
-        let title = MediaNameParser.parse(filename: URL(fileURLWithPath: path).lastPathComponent).prettyTitle()
-        var info: [String: Any] = [
-            MPMediaItemPropertyTitle: title,
-            MPNowPlayingInfoPropertyPlaybackRate: isPaused ? 0.0 : 1.0,
-        ]
-        if let elapsed = playerView.doubleProperty("time-pos") {
-            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
-        }
-        if let duration = playerView.doubleProperty("duration") {
-            info[MPMediaItemPropertyPlaybackDuration] = duration
-        }
+        let info = PlayerNowPlayingInfo.make(path: path, library: currentLibraryMetadata,
+            isPaused: isPaused, elapsed: playerView.doubleProperty("time-pos"),
+            duration: playerView.doubleProperty("duration"))
         let center = MPNowPlayingInfoCenter.default()
         center.nowPlayingInfo = info
         center.playbackState = isPaused ? .paused : .playing

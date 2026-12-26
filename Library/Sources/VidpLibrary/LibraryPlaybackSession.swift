@@ -37,20 +37,28 @@ public final class LibraryPlaybackSession: @unchecked Sendable {
         }
     }
 
-    public func beginPlayback(path: String, completion: @escaping ([String: LibraryPlaybackState]?) -> Void) {
+    public func beginPlayback(path: String, metadata: ((ParsedMedia?) -> Void)? = nil,
+                              completion: @escaping ([String: LibraryPlaybackState]?) -> Void) {
         queue.async {
             self.activePlayback = nil
             guard path.hasPrefix("/") else {
-                DispatchQueue.main.async { completion([:]) }
+                DispatchQueue.main.async { completion([:]); metadata?(nil) }
                 return
             }
             do {
-                let (binding, state) = try self.open().bindPlayback(for: path)
+                let opened = try self.open()
+                let (binding, state) = try opened.bindPlayback(for: path, captureMetadataIdentity: metadata != nil)
                 self.activePlayback = binding
+                // Deliver resume/track state before the separate presentation
+                // lookup, so even a slow metadata read cannot delay restoration.
                 DispatchQueue.main.async { completion(state.map { [path: $0] } ?? [:]) }
+                if let metadata {
+                    let resolved = try? opened.playerMetadata(for: binding)
+                    DispatchQueue.main.async { metadata(resolved) }
+                }
             } catch {
                 NSLog("vidp: Library playback binding unavailable (%@)", String(describing: type(of: error)))
-                DispatchQueue.main.async { completion(nil) }
+                DispatchQueue.main.async { completion(nil); metadata?(nil) }
             }
         }
     }

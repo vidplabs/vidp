@@ -300,6 +300,7 @@ struct LibraryPlaybackStore {
         let id: Int64
         let fingerprint: Data?
         let token: String
+        let metadataObservation: LibraryScanWalk.PlaybackObservation?
     }
 
     /// Non-content hash of the canonical path, used only to invalidate
@@ -317,9 +318,13 @@ struct LibraryPlaybackStore {
         return revision
     }
 
-    func bindPlayback(for path: String) throws -> (Binding, State?) {
+    func bindPlayback(for path: String, captureMetadataIdentity: Bool = false) throws -> (Binding, State?) {
         let revision = try pool.write { try Self.nextObservationRevision(in: $0) }
-        let fingerprint = LibraryScanWalk.playbackFingerprint(at: path)
+        // Reuse the existing bounded file observation when the player needs
+        // indexed metadata. If identity cannot be proven, preserve the normal
+        // playback binding behavior and let the HUD keep its filename title.
+        let observation = captureMetadataIdentity ? LibraryScanWalk.stablePlaybackObservation(at: path) : nil
+        let fingerprint = observation?.fingerprint ?? LibraryScanWalk.playbackFingerprint(at: path)
         return try pool.write { db in
             if let deletedAt = try Int64.fetchOne(db, sql: "SELECT revision FROM permanent_removal_path_epoch WHERE path_hash = ?",
                                                     arguments: [Self.permanentRemovalPathKey(path)]),
@@ -347,8 +352,53 @@ struct LibraryPlaybackStore {
                       audioTrackID: $0["aid"], subtitleTrackID: $0["sid"])
             }
             let token = try Self.playbackToken(for: id, in: db)
-            return (Binding(path: path, id: id, fingerprint: fingerprint, token: token), state)
+            return (Binding(path: path, id: id, fingerprint: fingerprint, token: token,
+                            metadataObservation: observation), state)
         }
+    }
+
+    /// Resolve the same registered item that owns this playback binding.
+    /// Read only existing Library fields; no parser, scan or metadata writes.
+    /// A replaced, unavailable, excluded or standalone file remains on the
+    /// existing filename-based HUD behavior.
+    func playerMetadata(for binding: Binding) throws -> ParsedMedia? {
+        guard let observation = binding.metadataObservation,
+              observation.stillCurrent(at: binding.path) else { return nil }
+        let metadata: ParsedMedia? = try pool.read { db in
+            guard let row = try Row.fetchOne(db, sql: """
+                SELECT i.kind, i.title, i.year, i.season_number, i.episode_number,
+                       s.title AS show_title, s.year AS show_year,
+                       m.size, m.mtime, m.file_resource_id
+                FROM media_playback_binding b
+                JOIN media_file m ON m.id = b.media_file_id
+                JOIN library_folder f ON f.id = m.folder_id
+                JOIN item i ON i.id = m.item_id
+                LEFT JOIN show s ON s.id = i.show_id
+                WHERE b.token = ? AND m.fingerprint = ?
+                  AND (rtrim(f.last_known_path, '/') || '/' || m.rel_path) = ?
+                  AND f.enabled = 1 AND m.state = 'present' AND m.user_ignored = 0
+                  AND i.user_hidden = 0 AND coalesce(s.user_hidden, 0) = 0
+                """, arguments: [binding.token, observation.fingerprint, observation.canonicalPath]),
+                (row["size"] as Int64?) == observation.identity.size,
+                let modified: Double = row["mtime"], observation.mtime == modified,
+                (row["file_resource_id"] as Data?).map({ $0 == observation.resourceID }) != false
+            else { return nil }
+            let title: String = row["title"]
+            let kind: String = row["kind"]
+            guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            if kind == "episode" {
+                guard let show: String = row["show_title"],
+                      !show.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                let showYear: Int? = row["show_year"], itemYear: Int? = row["year"]
+                // Library uses the show title when no named episode exists.
+                return ParsedMedia(title: show, year: showYear ?? itemYear,
+                                   season: row["season_number"], episode: row["episode_number"],
+                                   episodeTitle: title == show ? nil : title)
+            }
+            guard kind == "movie" || kind == "other" else { return nil }
+            return ParsedMedia(title: title, year: row["year"], season: nil, episode: nil)
+        }
+        return observation.stillCurrent(at: binding.path) ? metadata : nil
     }
 
     private static func playbackToken(for id: Int64, in db: Database) throws -> String {
