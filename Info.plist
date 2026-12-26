@@ -40,27 +40,27 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.22.0</string>
+	<string>0.23.0</string>
 	<key>CFBundleVersion</key>
-	<string>0.22.0</string>
+	<string>0.23.0</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Vidp can find videos in Desktop when you add it to your Library.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Vidp can find videos in Documents folders you add to your Library.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Vidp can find videos in Downloads when you add it to your Library.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2026 Md Mostafijur Rahman</string>
-	<key>NSDesktopFolderUsageDescription</key>
-	<string>Vidp can find videos in Desktop when you add it to your Library.</string>
-	<key>NSDownloadsFolderUsageDescription</key>
-	<string>Vidp can find videos in Downloads when you add it to your Library.</string>
-	<key>NSRemovableVolumesUsageDescription</key>
-	<string>Vidp can find videos on removable drives you add to your Library.</string>
 	<key>NSNetworkVolumesUsageDescription</key>
 	<string>Vidp can find videos in network folders you add to your Library.</string>
-	<key>NSDocumentsFolderUsageDescription</key>
-	<string>Vidp can find videos in Documents folders you add to your Library.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Vidp can find videos on removable drives you add to your Library.</string>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<key>SUFeedURL</key>
