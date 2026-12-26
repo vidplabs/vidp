@@ -46,24 +46,13 @@ struct LibrarySidebar: View {
         let isAvailable: Bool
     }
 
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.displayScale) private var displayScale
     @Binding var selected: LibraryDestination?
     let folders: [Folder]
     let needsReviewCount: Int
     var canAddFolder = true
     let addFolder: () -> Void
 
-    var body: some View {
-        if #available(macOS 26, *) {
-            // Replace the system title-bar inset for the list only.
-            sidebarList
-                .safeAreaPadding(.top, 50)
-                .ignoresSafeArea(edges: .top)
-        } else {
-            sidebarList
-        }
-    }
+    var body: some View { sidebarList }
 
     private var sidebarList: some View {
         List(selection: $selected) {
@@ -105,9 +94,6 @@ struct LibrarySidebar: View {
                     .font(.system(size: 16))
                     .foregroundStyle(.primary)
                     .frame(width: 28, height: 28)
-                    .background {
-                        if selected == .settings { RoundedRectangle(cornerRadius: 8).fill(scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.10)) }
-                    }
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -119,8 +105,7 @@ struct LibrarySidebar: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(.bar)
-        .overlay(alignment: .top) { Rectangle().fill(LibraryV2Theme.hairline(scheme)).frame(height: 1 / max(1, displayScale)).allowsHitTesting(false) }
+        .overlay(alignment: .top) { Divider().allowsHitTesting(false) }
     }
 
     @ViewBuilder
