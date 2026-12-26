@@ -637,7 +637,7 @@ private struct LibraryShellContent: View {
                     .padding(.horizontal, contentInset)
             } else if let folder {
                 VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
-                    folderHeader(folder, itemCount: displayed.count)
+                    folderHeader(folder, inventory: .init(sizes: displayed.map(\.fileSize)))
                         .padding(.horizontal, contentInset)
                     if let feedback = folderScanVisit.feedback(for: folder.id, current: scanner.scopedFeedback) {
                         scanBanner(for: folder, feedback: feedback)
@@ -764,17 +764,17 @@ private struct LibraryShellContent: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    private func folderHeader(_ folder: LibraryFolderStore.Folder, itemCount: Int) -> some View {
+    private func folderHeader(_ folder: LibraryFolderStore.Folder, inventory: LibraryFolderStore.VideoInventory) -> some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: LibrarySpacing.controlGap) {
-                folderHeading(folder, itemCount: itemCount)
+                folderHeading(folder, inventory: inventory)
                     .fixedSize(horizontal: true, vertical: true)
                 Spacer(minLength: 0)
                 folderControls(folder)
                     .fixedSize(horizontal: true, vertical: false)
             }
             VStack(alignment: .leading, spacing: LibrarySpacing.controlGap) {
-                folderHeading(folder, itemCount: itemCount)
+                folderHeading(folder, inventory: inventory)
                 HStack {
                     Spacer(minLength: 0)
                     folderControls(folder)
@@ -783,7 +783,7 @@ private struct LibraryShellContent: View {
         }
     }
 
-    private func folderHeading(_ folder: LibraryFolderStore.Folder, itemCount: Int) -> some View {
+    private func folderHeading(_ folder: LibraryFolderStore.Folder, inventory: LibraryFolderStore.VideoInventory) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(folder.name)
                 .font(LibraryHeadingTypography.tabFont)
@@ -793,7 +793,7 @@ private struct LibraryShellContent: View {
                 .truncationMode(.tail)
                 .help(folder.name)
                 .accessibilityAddTraits(.isHeader)
-            Text(LibraryV2BrowsePresentation.folderSummary(itemCount: itemCount, hint: folder.hint))
+            Text(LibraryV2BrowsePresentation.folderSummary(itemCount: inventory.count, totalBytes: inventory.totalBytes, hint: folder.hint))
                 .font(.system(size: 12))
                 .monospacedDigit()
                 .foregroundStyle(LibraryV2Theme.secondary(colorScheme))
@@ -1673,8 +1673,27 @@ enum LibraryV2BrowsePresentation {
     static func offlineTitle(folderName: String) -> String { "“\(folderName)” Is Unavailable" }
     static func matchCount(_ count: Int) -> String { "\(count) \(count == 1 ? "match" : "matches")" }
 
-    static func folderSummary(itemCount: Int, hint: LibraryFolderStore.Hint) -> String {
-        "\(itemCount) \(itemCount == 1 ? "item" : "items") · \(hint.title)"
+    static func sizeLabel(_ totalBytes: Int64?) -> String? {
+        totalBytes.flatMap { $0 >= 0 ? ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) : nil }
+    }
+
+    static func folderSummary(itemCount: Int, totalBytes: Int64? = nil, hint: LibraryFolderStore.Hint) -> String {
+        var fields = ["\(itemCount) \(itemCount == 1 ? "item" : "items")"]
+        if let size = sizeLabel(totalBytes) { fields.append(size) }
+        fields.append(hint.title)
+        return fields.joined(separator: " · ")
+    }
+
+    static func settingsFolderSummary(_ inventory: LibraryFolderStore.VideoInventory) -> String {
+        ["\(inventory.count) \(inventory.count == 1 ? "video" : "videos")", sizeLabel(inventory.totalBytes)]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    static func scanSummary(_ report: LibraryFolderStore.ScanReport) -> String {
+        var fields = ["\(report.indexedFiles) videos checked"]
+        if let size = sizeLabel(report.indexedBytes) { fields.append(size) }
+        if report.unavailableFolders > 0 { fields.append("\(report.unavailableFolders) offline") }
+        return fields.joined(separator: " · ")
     }
 
     static func matches(query: String, title: String, showTitle: String?, relativePath: String, folderName: String?) -> Bool {

@@ -15,6 +15,39 @@ final class LibraryFolderStoreTests: XCTestCase {
         return (root, folder)
     }
 
+    func testIndexedFolderInventoryAndScanBytesMatchVisibleFiles() async throws {
+        let (root, folder) = try fixture()
+        let nested = folder.appendingPathComponent("Subfolder")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let first = folder.appendingPathComponent("QA Alpha (2024).mkv")
+        let second = nested.appendingPathComponent("QA Beta (2024).mkv")
+        try Data(repeating: 0x31, count: 1_100_001).write(to: first)
+        try Data(repeating: 0x32, count: 2_200_002).write(to: second)
+        try Data(repeating: 0x33, count: 500).write(to: folder.appendingPathComponent("notes.txt"))
+        let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("db.sqlite"))
+        try await store.add(folder); try await store.add(nested)
+        let report = try await store.scan()
+        XCTAssertEqual(report.indexedFiles, 2)
+        XCTAssertEqual(report.indexedBytes, 3_300_003, "Overlapping roots are counted once in scan summary")
+        let videos = try await store.indexedVideos()
+        let inventory = try await store.folderVideoInventories()
+        for (folderID, rows) in Dictionary(grouping: videos, by: \.folderID) {
+            XCTAssertEqual(inventory[folderID], .init(sizes: rows.map(\.fileSize)))
+        }
+        try FileManager.default.removeItem(at: first)
+        let rescanned = try await store.scan()
+        XCTAssertEqual(rescanned.indexedFiles, 1)
+        XCTAssertEqual(rescanned.indexedBytes, 2_200_002)
+        let after = try await store.indexedVideos()
+        let sizes = try await store.folderVideoInventories()
+        for (folderID, rows) in Dictionary(grouping: after, by: \.folderID) {
+            XCTAssertEqual(sizes[folderID], .init(sizes: rows.map(\.fileSize)))
+        }
+        XCTAssertEqual(LibraryFolderStore.VideoInventory(sizes: []).totalBytes, 0)
+        XCTAssertNil(LibraryFolderStore.VideoInventory(sizes: [nil, 100]).totalBytes)
+        XCTAssertNil(LibraryFolderStore.VideoInventory(sizes: [Int64.max, 1]).totalBytes)
+    }
+
     func testFolderPersistsAcrossRenameAndKeepsHintWithoutDuplicate() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("db.sqlite")

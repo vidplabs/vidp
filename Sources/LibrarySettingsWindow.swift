@@ -229,9 +229,7 @@ final class LibraryScanActions: ObservableObject {
             let phase: LibraryScopedScanFeedback.Phase
             do {
                 let result = try await store.scan(id, control: handle)
-                let message = result.unavailableFolders > 0
-                    ? "\(result.indexedFiles) videos checked · \(result.unavailableFolders) offline"
-                    : "\(result.indexedFiles) videos checked"
+                let message = LibraryV2BrowsePresentation.scanSummary(result)
                 summary = message
                 phase = result.unavailableFolders > 0 ? .failed(message) : .completed(message)
             } catch {
@@ -371,7 +369,7 @@ final class LibrarySettingsData: ObservableObject {
     @Published private(set) var visibilityLoaded = false
     @Published private(set) var visibilityLoadFailed = false
     @Published private(set) var suggestions: [URL] = []
-    @Published private(set) var counts: [Int64: Int] = [:]
+    @Published private(set) var inventories: [Int64: LibraryFolderStore.VideoInventory] = [:]
     @Published private(set) var counting: Set<Int64> = []
     @Published private(set) var generation = UUID()
     @Published private(set) var initialLoaded = false
@@ -400,20 +398,21 @@ final class LibrarySettingsData: ObservableObject {
             guard generation == token else { return false }
             folders = latest
             let available = latest.filter(\.isAvailable)
-            counts.removeAll()
+            inventories.removeAll()
             counting = Set(available.map(\.id))
             countTask = Task {
-                for folder in available {
-                    guard !Task.isCancelled, token == generation else { return }
-                    let count = try? await store.videoCount(for: folder.id)
-                    guard !Task.isCancelled, token == generation else { return }
-                    counting.remove(folder.id)
-                    counts[folder.id] = count
+                let indexed = try? await store.folderVideoInventories()
+                guard !Task.isCancelled, token == generation else { return }
+                counting.removeAll()
+                if let indexed {
+                    inventories = Dictionary(uniqueKeysWithValues: available.map {
+                        ($0.id, indexed[$0.id] ?? .init(sizes: []))
+                    })
                 }
             }
         } catch {
             guard generation == token else { return false }
-            counts.removeAll()
+            inventories.removeAll()
             counting.removeAll()
             errorMessage = error.localizedDescription
         }
@@ -518,7 +517,7 @@ struct LibraryEmbeddedSettingsPane: View {
     private var classificationOverrides: [LibraryFolderStore.ClassificationOverride] { data.classificationOverrides }
     private var visibilityLoaded: Bool { data.visibilityLoaded }
     private var visibilityLoadFailed: Bool { data.visibilityLoadFailed }
-    private var counts: [Int64: Int] { data.counts }
+    private var inventories: [Int64: LibraryFolderStore.VideoInventory] { data.inventories }
     private var counting: Set<Int64> { data.counting }
     @State private var pendingRemoval: LibraryFolderStore.Folder?
     @State private var dropTarget = false
@@ -975,8 +974,8 @@ struct LibraryEmbeddedSettingsPane: View {
 
     private func status(for folder: LibraryFolderStore.Folder) -> String? {
         guard folder.isAvailable else { return "Offline" }
-        if let count = counts[folder.id] {
-            return "\(count) \(count == 1 ? "video" : "videos")"
+        if let inventory = inventories[folder.id] {
+            return LibraryV2BrowsePresentation.settingsFolderSummary(inventory)
         }
         if counting.contains(folder.id) { return "Counting videos…" }
         return nil
