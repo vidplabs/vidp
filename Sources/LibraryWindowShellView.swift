@@ -427,10 +427,12 @@ private struct LibraryShellContent: View {
                 detailContent
                     .background {
                         LibrarySwipeNavigation(canGoBack: navigation.canGoBack, canGoForward: navigation.canGoForward) { direction in
+                            let previous = navigation.destination
                             switch direction {
                             case .back: navigation.goBack()
                             case .forward: navigation.goForward()
                             }
+                            if navigation.destination != previous { clearDestinationContext() }
                         }
                     }
                     // Modern chrome and artwork stay full-bleed. Classic
@@ -536,7 +538,7 @@ private struct LibraryShellContent: View {
                 LibraryNativeWindowBackdrop()
                 LibraryHomeView(videos: videos, hasFolders: !folders.isEmpty, canAddFolder: canAddFolder,
                                 heroHeight: $heroHeight, scrollOffset: $homeOffset,
-                                play: play, addFolder: chooseFolder, openPoster: openPoster, openInfo: openInfo, loadTracks: loadTracks, openDestination: selectDestination,
+                                play: play, addFolder: chooseFolder, openPoster: openPoster, openInfo: openInfo, loadTracks: loadTracks, openDestination: openHomeSection,
                                 updateContinueWatching: updateContinueWatching, markPortraitWatched: markPortraitWatched,
                                 fileInfo: heroFileInfo, canPlay: canPlay, isScanning: scanner.isScanning,
                                 allFoldersOffline: !folders.isEmpty && folders.allSatisfy { !$0.isAvailable },
@@ -547,14 +549,18 @@ private struct LibraryShellContent: View {
                         LibraryV2Theme.canvas(colorScheme).ignoresSafeArea(.container, edges: .top)
                     }
             } else if navigation.destination == .recentlyAdded {
-                LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openPoster: openPoster,
-                                         markPortraitWatched: markPortraitWatched, loadTracks: loadTracks, titleFilter: titleFilter, filterField: AnyView(titleFilterField),
-                                         emptyLibraryAction: folders.isEmpty ? AnyView(Button("Add Folder", systemImage: "plus", action: chooseFolder)
-                                            .libraryActionCursor().disabled(!canAddFolder)) : nil,
-                                         allShowVideos: indexedRows.members)
-                    .background {
-                        LibraryV2Theme.canvas(colorScheme).ignoresSafeArea(.container, edges: .top)
-                    }
+                LibraryBrowseLayout(spacing: LibraryV2BrowsePresentation.headerGap(for: .recentlyAdded)) {
+                    contextualActions.padding(.horizontal, contentInset)
+                } content: {
+                    LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openPoster: openPoster,
+                                             markPortraitWatched: markPortraitWatched, loadTracks: loadTracks, titleFilter: titleFilter,
+                                             emptyLibraryAction: folders.isEmpty ? AnyView(Button("Add Folder", systemImage: "plus", action: chooseFolder)
+                                                .libraryActionCursor().disabled(!canAddFolder)) : nil,
+                                             allShowVideos: indexedRows.members)
+                }
+                .background {
+                    LibraryV2Theme.canvas(colorScheme).ignoresSafeArea(.container, edges: .top)
+                }
             } else {
                 nonHomeContent
                     .background {
@@ -581,7 +587,9 @@ private struct LibraryShellContent: View {
             .safeAreaInset(edge: .top, spacing: 0) {
                 HStack(spacing: 8) {
                     Text("Settings")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(LibraryHeadingTypography.tabFont)
+                        .tracking(LibraryHeadingTypography.tabTracking)
+                        .foregroundStyle(LibraryHeadingTypography.color)
                         .accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 0)
                     if scanner.isScanning {
@@ -597,7 +605,9 @@ private struct LibraryShellContent: View {
                     }
                 }
                 .padding(.horizontal, inset)
-                .frame(height: 52)
+                .frame(height: LibrarySpacing.compactControlHeight)
+                .padding(.top, LibraryEmbeddedSettingsLayout.headerTopInset)
+                .padding(.bottom, LibraryEmbeddedSettingsLayout.firstSectionGap)
                 .background { LibraryV2Theme.canvas(colorScheme) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -605,6 +615,7 @@ private struct LibraryShellContent: View {
 
     private var browseSectionTitle: String? {
         switch navigation.destination {
+        case .recentlyAdded: "Recently Added"
         case .movies: "Movies"
         case .tvShows: "TV Shows"
         case .otherVideos: "Other Videos"
@@ -634,7 +645,7 @@ private struct LibraryShellContent: View {
                     }
                 }
             } else if navigation.destination == .genres && selectedGenre == nil && !genreNames.isEmpty {
-                browseHeading("Genres")
+                browseHeading("Genres", isTabTitle: true)
                     .padding(.horizontal, contentInset)
             } else {
                 contextualActions
@@ -727,9 +738,9 @@ private struct LibraryShellContent: View {
         VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("Search")
-                    .font(.system(size: 16, weight: .semibold))
-                    .tracking(-0.16)
-                    .foregroundStyle(LibraryV2Theme.primary(colorScheme))
+                    .font(LibraryHeadingTypography.tabFont)
+                    .tracking(LibraryHeadingTypography.tabTracking)
+                    .foregroundStyle(LibraryHeadingTypography.color)
                     .accessibilityAddTraits(.isHeader)
                 if !searchQuery.isEmpty {
                     Text(LibraryV2BrowsePresentation.matchCount(matchCount))
@@ -742,11 +753,11 @@ private struct LibraryShellContent: View {
         }
     }
 
-    private func browseHeading(_ title: String) -> some View {
+    private func browseHeading(_ title: String, isTabTitle: Bool = false) -> some View {
         Text(title)
-            .font(.system(size: 18, weight: .semibold))
-            .tracking(-0.18)
-            .foregroundStyle(LibraryV2Theme.primary(colorScheme))
+            .font(isTabTitle ? LibraryHeadingTypography.tabFont : LibraryHeadingTypography.sectionFont)
+            .tracking(isTabTitle ? LibraryHeadingTypography.tabTracking : LibraryHeadingTypography.sectionTracking)
+            .foregroundStyle(LibraryHeadingTypography.color)
             .lineLimit(1)
             .truncationMode(.tail)
             .help(title)
@@ -775,9 +786,9 @@ private struct LibraryShellContent: View {
     private func folderHeading(_ folder: LibraryFolderStore.Folder, itemCount: Int) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(folder.name)
-                .font(.system(size: 16, weight: .semibold))
-                .tracking(-0.16)
-                .foregroundStyle(LibraryV2Theme.primary(colorScheme))
+                .font(LibraryHeadingTypography.tabFont)
+                .tracking(LibraryHeadingTypography.tabTracking)
+                .foregroundStyle(LibraryHeadingTypography.color)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .help(folder.name)
@@ -977,12 +988,22 @@ private struct LibraryShellContent: View {
 
     private func selectDestination(_ destination: LibraryDestination) {
         guard destination != navigation.destination else { return }
+        clearDestinationContext()
+        navigation.select(destination)
+    }
+
+    private func openHomeSection(_ destination: LibraryDestination) {
+        let previous = navigation.destination
+        navigation.openHomeSection(destination)
+        if navigation.destination != previous { clearDestinationContext() }
+    }
+
+    private func clearDestinationContext() {
         selectedGenre = nil
         focusedItem = nil
         titleFilter.clear()
         titleFilterFocused = false
         homeOffset = 0
-        navigation.select(destination)
     }
 
     private var contextualActions: some View {
@@ -1011,14 +1032,14 @@ private struct LibraryShellContent: View {
                     .libraryActionCursor()
                     .accessibilityLabel("Back to genres")
             }
-            browseHeading(selectedGenre ?? browseSectionTitle ?? "Videos")
+            browseHeading(selectedGenre ?? browseSectionTitle ?? "Videos", isTabTitle: true)
         }
     }
 
     private var browseContextControls: some View {
         HStack(spacing: LibrarySpacing.controlGap) {
             if showsTitleFilter { titleFilterField }
-            if !displayedVideos.isEmpty || showsTitleFilter { sortMenu }
+            if navigation.destination != .recentlyAdded && (!displayedVideos.isEmpty || showsTitleFilter) { sortMenu }
         }
     }
 
@@ -1737,7 +1758,7 @@ struct LibraryBrowseScroll<Content: View>: View {
 
 /// A persistent sibling header covers the native scroll's promoted titlebar
 /// area. Its native editors must outlive the empty/results content branch.
-/// Home, Recently Added and details use their own layouts.
+/// Home and details use their own artwork-backed layouts.
 struct LibraryBrowseLayout<Header: View, Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     let spacing: CGFloat

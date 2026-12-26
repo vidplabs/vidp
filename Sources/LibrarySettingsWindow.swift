@@ -12,7 +12,10 @@ enum LibraryEmbeddedSettingsLayout {
     static let horizontalInset: CGFloat = 40
     static let compactInset: CGFloat = 24
     static let verticalInset: CGFloat = 24
-    static let sectionGap: CGFloat = 28
+    static let headerTopInset = LibraryV2BrowsePresentation.topInset
+    static let firstSectionGap = LibraryV2BrowsePresentation.headerGap(for: .settings)
+    static let headerHeight = headerTopInset + LibrarySpacing.compactControlHeight + firstSectionGap
+    static let sectionGap: CGFloat = 24
     static let headingGap: CGFloat = 10
     static let rowHorizontalInset: CGFloat = 16
     static let rowVerticalInset: CGFloat = 12
@@ -23,7 +26,6 @@ enum LibraryEmbeddedSettingsLayout {
     static let folderRowMinimumHeight: CGFloat = 48
     static let folderActionSize: CGFloat = 28
     static let suggestionRowGap: CGFloat = 8
-    static let removeFooterGap: CGFloat = 32
 }
 
 typealias LibrarySettingsLayout = LibraryEmbeddedSettingsLayout
@@ -531,7 +533,7 @@ struct LibraryEmbeddedSettingsPane: View {
                 .accessibilityIdentifier("library-settings-form")
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, contentInset)
-                .padding(.vertical, LibraryEmbeddedSettingsLayout.verticalInset)
+                .padding(.bottom, LibraryEmbeddedSettingsLayout.verticalInset)
         }
         .scrollBounceBehavior(.basedOnSize)
         .background { LibraryV2Theme.canvas(colorScheme) }
@@ -574,32 +576,27 @@ struct LibraryEmbeddedSettingsPane: View {
             if !eligibleSuggestions.isEmpty { suggestedSection }
             autoDeleteSection
             hiddenAndIgnoredSection
-            VStack(alignment: .leading, spacing: LibraryEmbeddedSettingsLayout.sectionGap) {
-                separator
-                appAndSupportSection
+            separator
+            appAndSupportSection
+            separator
+            HStack {
+                Text("Remove Vidp")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(LibraryV2Theme.secondary(colorScheme))
+                Spacer()
+                Button("Remove Vidp…", action: appActions.removeApp)
+                    .librarySettingsIntrinsicControl()
+                    .disabled(!appActions.canManageAppBundle || busy)
             }
-            VStack(alignment: .leading, spacing: LibraryEmbeddedSettingsLayout.removeFooterGap) {
-                separator
-                HStack {
-                    Text("Remove Vidp")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(LibraryV2Theme.secondary(colorScheme))
-                    Spacer()
-                    Button("Remove Vidp…", action: appActions.removeApp)
-                        .librarySettingsIntrinsicControl()
-                        .disabled(!appActions.canManageAppBundle || busy)
-                }
-            }
-            .padding(.top, LibraryEmbeddedSettingsLayout.removeFooterGap - LibraryEmbeddedSettingsLayout.sectionGap)
         }
     }
 
     private func section<Rows: View>(_ title: String, @ViewBuilder rows: () -> Rows) -> some View {
         VStack(alignment: .leading, spacing: LibraryEmbeddedSettingsLayout.headingGap) {
             Text(title)
-                .font(.system(size: 18, weight: .semibold))
-                .tracking(-0.18)
-                .foregroundStyle(LibraryV2Theme.primary(colorScheme))
+                .font(LibraryHeadingTypography.sectionFont)
+                .tracking(LibraryHeadingTypography.sectionTracking)
+                .foregroundStyle(LibraryHeadingTypography.color)
                 .accessibilityAddTraits(.isHeader)
             VStack(alignment: .leading, spacing: 0, content: rows)
                 .frame(maxWidth: .infinity, alignment: .leading)

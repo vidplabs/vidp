@@ -7,6 +7,62 @@ import XCTest
 @testable import Vidp
 
 final class LibraryNavigationTests: XCTestCase {
+    func testHomeShelfPreviewCapsOnlyOverflowAndKeepsOrder() {
+        for count in [0, 1, 5, 9, 10, 11, 100] {
+            let all = Array(0..<count)
+            let preview = LibraryHomeShelfPreview(all)
+            XCTAssertEqual(preview.entries, Array(all.prefix(9)))
+            XCTAssertEqual(preview.showsSeeAll, count > 9)
+            XCTAssertLessThanOrEqual(preview.entries.count + (preview.showsSeeAll ? 1 : 0), 10)
+            XCTAssertEqual(all.count, count, "The destination keeps the full collection")
+        }
+    }
+
+    @MainActor
+    func testHomeSeeAllCardUsesExactPosterFootprintInBothAppearances() throws {
+        for scheme in [ColorScheme.light, .dark] {
+            let controller = NSHostingController(rootView: LibraryHomeSeeAllCard(sectionTitle: "Movies", action: {})
+                .environment(\.colorScheme, scheme))
+            let size = controller.sizeThatFits(in: CGSize(width: 1000, height: 1000))
+            XCTAssertEqual(size.width, LibraryHomeLayout.posterFootprint.width, accuracy: 1)
+            XCTAssertEqual(size.height, LibraryHomeLayout.posterFootprint.height, accuracy: 1)
+            controller.view.frame = CGRect(origin: .zero, size: size)
+            controller.view.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(controller.view.bitmapImageRepForCachingDisplay(in: controller.view.bounds))
+            controller.view.cacheDisplay(in: controller.view.bounds, to: bitmap)
+            let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            XCTAssertGreaterThan(data.count, 100)
+            if let directory = ProcessInfo.processInfo.environment["VIDP_DESIGN_QA_DIR"] {
+                try data.write(to: URL(fileURLWithPath: directory).appendingPathComponent("see-all-\(scheme == .dark ? "dark" : "light").png"))
+            }
+        }
+    }
+
+    @MainActor
+    func testRecentlyAddedPeriodWrapsUsingAvailableWidthWithoutHorizontalShelf() throws {
+        func size(width: CGFloat, count: Int) -> CGSize {
+            let view = LibraryRecentPeriodGrid(title: "This Week") {
+                ForEach(0..<count) { _ in
+                    Color.red.frame(width: LibraryHomeLayout.posterFootprint.width,
+                                    height: LibraryHomeLayout.posterFootprint.height)
+                }
+            }
+            .environment(\.libraryContentInset, 40)
+            let host = NSHostingController(rootView: view)
+            return host.sizeThatFits(in: CGSize(width: width, height: 10_000))
+        }
+        // Five posters fit at 1000 points, three at 640. The same 11
+        // entries must expand vertically rather than create a horizontal row.
+        let wideOne = size(width: 1000, count: 5)
+        let wideTwo = size(width: 1000, count: 10)
+        let wideThree = size(width: 1000, count: 11)
+        let narrow = size(width: 640, count: 11)
+        let row = LibraryHomeLayout.posterFootprint.height + LibrarySpacing.cardGap
+        XCTAssertEqual(wideTwo.height - wideOne.height, row, accuracy: 1)
+        XCTAssertEqual(wideThree.height - wideTwo.height, row, accuracy: 1)
+        XCTAssertEqual(narrow.height - wideThree.height, row, accuracy: 1)
+    }
+
     func testPageSwipeRequiresCompletedHorizontalGesture() {
         var swipe = LibraryPageSwipe()
         swipe.begin(allowed: true)
@@ -225,6 +281,43 @@ final class LibraryNavigationTests: XCTestCase {
     func testCardTypePillsAreOnlyForPotentiallyMixedSections() {
         for section: LibraryDestination in [.movies, .tvShows, .otherVideos] { XCTAssertFalse(section.showsCardType) }
         for section: LibraryDestination in [.home, .recentlyAdded, .search, .genres, .folder(1), .needsReview] { XCTAssertTrue(section.showsCardType) }
+    }
+
+    func testHomeShelfLinksParticipateInHistoryWithoutChangingSidebarRules() {
+        for destination in [LibraryDestination.recentlyAdded, .movies, .tvShows, .otherVideos] {
+            var navigation = LibraryNavigation()
+            navigation.openHomeSection(destination)
+            XCTAssertEqual(navigation.destination, destination)
+            XCTAssertTrue(navigation.canGoBack)
+            navigation.openDetail(.video(7))
+            navigation.goBack()
+            XCTAssertEqual(navigation.destination, destination)
+            XCTAssertNil(navigation.detail)
+            navigation.goBack()
+            XCTAssertEqual(navigation.destination, .home)
+            XCTAssertFalse(navigation.canGoBack)
+            XCTAssertTrue(navigation.canGoForward)
+            navigation.goForward()
+            XCTAssertEqual(navigation.destination, destination)
+            XCTAssertNil(navigation.detail)
+            navigation.goForward()
+            XCTAssertEqual(navigation.detail, .video(7))
+            navigation.select(.settings)
+            XCTAssertFalse(navigation.canGoBack)
+            XCTAssertFalse(navigation.canGoForward)
+        }
+    }
+
+    func testOpeningAnotherHomeShelfAfterBackDiscardsForwardHistory() {
+        var navigation = LibraryNavigation()
+        navigation.openHomeSection(.movies)
+        navigation.goBack()
+        navigation.openHomeSection(.tvShows)
+        XCTAssertFalse(navigation.canGoForward)
+        navigation.goBack()
+        XCTAssertEqual(navigation.destination, .home)
+        navigation.resetToHome()
+        XCTAssertFalse(navigation.canGoForward)
     }
 
     func testSidebarSelectionDoesNotCreateHistory() {

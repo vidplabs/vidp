@@ -22,6 +22,17 @@ enum LibraryV2Theme {
     static func focus(_ scheme: ColorScheme) -> Color { (scheme == .dark ? Color.white.opacity(0.85) : .black.opacity(0.75)) }
 }
 
+/// Library hierarchy: compact tab chrome and consistent content sections.
+enum LibraryHeadingTypography {
+    static let tabSize: CGFloat = 16
+    static let sectionSize: CGFloat = 18
+    static var tabFont: Font { .system(size: tabSize, weight: .semibold) }
+    static var sectionFont: Font { .system(size: sectionSize, weight: .semibold) }
+    static var tabTracking: CGFloat { -tabSize * 0.01 }
+    static var sectionTracking: CGFloat { -sectionSize * 0.01 }
+    static var color: Color { .primary }
+}
+
 /// Text-only artwork has a deterministic, title-based five-tone palette.
 /// There is no remote artwork provider and the fallback is not a fake poster.
 struct LibraryPosterStyle: Equatable {
