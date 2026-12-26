@@ -52,8 +52,23 @@ private final class LibraryHomeNavigationRequest: ObservableObject {
 
 /// Prevent a new file-open from racing a user-confirmed disk mutation.
 @MainActor
-private final class LibraryDiskActionGate: ObservableObject {
-    @Published var isActive = false
+final class LibraryDiskActionGate: ObservableObject {
+    @Published var isActive = false {
+        didSet { if isActive { invalidatePlaybackRequests() } }
+    }
+    private var playbackGeneration = UUID()
+
+    func beginPlaybackRequest() -> UUID? {
+        guard !isActive else { return nil }
+        invalidatePlaybackRequests()
+        return playbackGeneration
+    }
+
+    func invalidatePlaybackRequests() { playbackGeneration = UUID() }
+
+    func isCurrentPlaybackRequest(_ generation: UUID) -> Bool {
+        !isActive && playbackGeneration == generation
+    }
 }
 
 @MainActor
@@ -129,6 +144,7 @@ final class LibraryWindowShellView: NSView {
 
     func setPlaybackActive(_ active: Bool, deferLibraryToolbar: Bool = false) {
         let wasPlaying = isPlaybackActive
+        if active { diskActionGate.invalidatePlaybackRequests() }
         if active && !wasPlaying && !library.isHidden { libraryResponder = window?.firstResponder }
         isPlaybackActive = active
         hasDeferredLibraryToolbar = !active && deferLibraryToolbar
@@ -235,7 +251,7 @@ private struct LibraryShellContent: View {
     @State private var folders: [LibraryFolderStore.Folder] = []
     @State private var indexedRows = LibraryItemRows()
     @State private var refreshGeneration = UUID()
-    @State private var playbackRequestGeneration = UUID()
+    @State private var playbackRequestTask: Task<Void, Never>?
     @State private var query = ""
     @State private var titleFilter = LibraryTitleFilter()
     @State private var titleFilterFocused = false
@@ -1324,17 +1340,20 @@ private struct LibraryShellContent: View {
     }
 
     private func play(_ video: LibraryFolderStore.IndexedVideo, startOver: Bool) {
-        guard !diskActionInFlight else { return }
-        let generation = UUID()
-        playbackRequestGeneration = generation
-        Task {
+        guard let generation = diskActionGate.beginPlaybackRequest() else { return }
+        playbackRequestTask?.cancel()
+        let automaticFolderPlaylists = UserDefaults.standard.bool(forKey: LibraryPlaybackRequest.folderPlaylistDefaultsKey)
+        playbackRequestTask = Task {
             do {
                 let current = try await scanner.store.folders()
                 let rows = try await scanner.store.indexedVideos()
-                guard generation == playbackRequestGeneration, !diskActionInFlight else { return }
-                guard let request = LibraryPlaybackRequest.make(selectedID: video.id, rows: rows,
-                    folders: current, startOver: startOver,
-                    automaticFolderPlaylists: UserDefaults.standard.bool(forKey: LibraryPlaybackRequest.folderPlaylistDefaultsKey)) else {
+                guard !Task.isCancelled, diskActionGate.isCurrentPlaybackRequest(generation) else { return }
+                let request = await LibraryPlaybackRequest.make(selectedID: video.id, rows: rows,
+                    folders: current, startOver: startOver, automaticFolderPlaylists: automaticFolderPlaylists)
+                // A slow mounted volume may have delayed this request while
+                // another play or disk mutation began. Never open stale results.
+                guard !Task.isCancelled, diskActionGate.isCurrentPlaybackRequest(generation) else { return }
+                guard let request else {
                     if current.contains(where: { $0.id == video.folderID && $0.isAvailable }) {
                         scanner.scan(video.folderID)
                     } else { await refresh() }
@@ -1343,7 +1362,10 @@ private struct LibraryShellContent: View {
                 if let openLibraryPlayback { openLibraryPlayback(request) }
                 else if startOver { openFromBeginning(request.path) }
                 else { openFiles([request.path]) }
-            } catch { errorMessage = error.localizedDescription }
+            } catch {
+                guard !Task.isCancelled, diskActionGate.isCurrentPlaybackRequest(generation) else { return }
+                errorMessage = error.localizedDescription
+            }
         }
     }
 

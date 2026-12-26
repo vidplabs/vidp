@@ -199,6 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         hudOverlay.onQueueSelection = { [weak self] path in
             guard let self, let item = self.currentQueueSnapshot()?.items.first(where: { $0.path == path && !$0.isPlaying })
             else { return }
+            guard self.libraryPlaybackMode != .series || HUDPlaylistSource.isFile(path) else { return }
             if self.open(path: path, advancingPlaylist: true) { self.pendingPlaylistFeedback = item }
         }
         playerContainer.addSubview(hudOverlay)
@@ -1514,7 +1515,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private func adjacentFiles() -> ([String], Int)? {
         guard libraryPlaybackMode != .single, let currentFilePath else { return nil }
         let sources = explicitPlaylist ?? [.folder((currentFilePath as NSString).deletingLastPathComponent)]
-        let paths = HUDPlaylistSource.paths(from: sources, extensions: vidExts, retaining: currentFilePath)
+        let paths = libraryPlaybackMode == .series
+            ? HUDPlaylistSource.prevalidatedFilePaths(from: sources)
+            : HUDPlaylistSource.paths(from: sources, extensions: vidExts, retaining: currentFilePath)
         let currentKey = HUDQueueSnapshot.pathIdentity(currentFilePath)
         guard let index = paths.firstIndex(where: { HUDQueueSnapshot.pathIdentity($0) == currentKey }) else { return nil }
         return (paths, index)

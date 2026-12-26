@@ -33,18 +33,25 @@ final class LibraryPlaybackRequestTests: XCTestCase {
         }
         let movieRow = try row(movie)
         XCTAssertEqual(movieRow.kind, "movie")
-        let single = try XCTUnwrap(LibraryPlaybackRequest.make(selectedID: movieRow.id, rows: rows, folders: folders))
+        let singleRequest = await LibraryPlaybackRequest.make(selectedID: movieRow.id, rows: rows, folders: folders)
+        let single = try XCTUnwrap(singleRequest)
         XCTAssertEqual(single.mode, .single)
         XCTAssertEqual(single.orderedPaths, [movie.path])
         XCTAssertEqual(HUDPlaylistSource.paths(from: try XCTUnwrap(single.sources), extensions: ["mkv"]), [movie.path])
-        let optIn = try XCTUnwrap(LibraryPlaybackRequest.make(selectedID: movieRow.id, rows: rows, folders: folders,
-                                                               automaticFolderPlaylists: true))
+        let optInRequest = await LibraryPlaybackRequest.make(selectedID: movieRow.id, rows: rows, folders: folders,
+                                                               automaticFolderPlaylists: true)
+        let optIn = try XCTUnwrap(optInRequest)
         XCTAssertEqual(optIn.mode, .folder)
         XCTAssertNil(optIn.sources)
         let episode = try row(e2Copy)
         XCTAssertEqual(episode.kind, "episode")
-        let request = try XCTUnwrap(LibraryPlaybackRequest.make(selectedID: episode.id, rows: rows, folders: folders,
-                                                                startOver: true, automaticFolderPlaylists: true))
+        let seriesRequest = await LibraryPlaybackRequest.make(selectedID: episode.id, rows: rows, folders: folders,
+                                                                startOver: true, automaticFolderPlaylists: true,
+                                                                isRegularFile: { url in
+            XCTAssertFalse(Thread.isMainThread, "Each episode's filesystem validation must be off the main thread")
+            return (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+        })
+        let request = try XCTUnwrap(seriesRequest)
         XCTAssertEqual(request.mode, .series)
         XCTAssertTrue(request.startOver)
         XCTAssertEqual(request.path, e2Copy.path)
@@ -52,13 +59,38 @@ final class LibraryPlaybackRequestTests: XCTestCase {
         let snapshot = HUDQueueSnapshot(paths: request.orderedPaths, currentPath: request.path)
         XCTAssertEqual(snapshot.items.map(\.status), [.earlier, .playing, .upcoming])
         try FileManager.default.removeItem(at: e3)
-        let missing = try XCTUnwrap(LibraryPlaybackRequest.make(selectedID: episode.id, rows: rows, folders: folders))
+        let missingRequest = await LibraryPlaybackRequest.make(selectedID: episode.id, rows: rows, folders: folders)
+        let missing = try XCTUnwrap(missingRequest)
         XCTAssertEqual(missing.orderedPaths, [e1.path, e2Copy.path])
-        XCTAssertNil(LibraryPlaybackRequest.make(selectedID: movieRow.id, rows: rows, folders: []))
+        // A refresh reuses the verified session snapshot without a physical
+        // lookup; a vanished candidate is rejected on actual navigation.
+        XCTAssertEqual(HUDPlaylistSource.prevalidatedFilePaths(from: try XCTUnwrap(request.sources)),
+                       [e1.path, e2Copy.path, e3.path])
+        XCTAssertFalse(HUDPlaylistSource.isFile(e3.path))
+        let unavailable = await LibraryPlaybackRequest.make(selectedID: movieRow.id, rows: rows, folders: [])
+        XCTAssertNil(unavailable)
         // Explicit multi-file Open remains a separate flow.
         let selection = HUDPlaylistSource.resolveSelection([anotherMovie.path, movie.path])
         XCTAssertEqual(HUDPlaylistSource.paths(from: try XCTUnwrap(selection.explicit), extensions: ["mkv"]),
                        [anotherMovie.path, movie.path])
+    }
+
+    @MainActor
+    func testPlaybackRequestGenerationRejectsNewPlaybackAndCompletedDiskActions() throws {
+        let gate = LibraryDiskActionGate()
+        let first = try XCTUnwrap(gate.beginPlaybackRequest())
+        XCTAssertTrue(gate.isCurrentPlaybackRequest(first))
+        let newest = try XCTUnwrap(gate.beginPlaybackRequest())
+        XCTAssertFalse(gate.isCurrentPlaybackRequest(first))
+        XCTAssertTrue(gate.isCurrentPlaybackRequest(newest))
+        gate.isActive = true
+        XCTAssertFalse(gate.isCurrentPlaybackRequest(newest))
+        XCTAssertNil(gate.beginPlaybackRequest())
+        gate.isActive = false
+        XCTAssertFalse(gate.isCurrentPlaybackRequest(newest), "Completed disk actions must not allow stale queue results")
+        let next = try XCTUnwrap(gate.beginPlaybackRequest())
+        gate.invalidatePlaybackRequests()
+        XCTAssertFalse(gate.isCurrentPlaybackRequest(next), "External playback must supersede a slow Library request")
     }
 
     @MainActor

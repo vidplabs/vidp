@@ -6,8 +6,8 @@ import VidpLibrary
 
 /// Library playback is deliberately distinct from opening files or folders
 /// directly. A single movie must never accidentally inherit its parent folder.
-struct LibraryPlaybackRequest {
-    enum Mode: Equatable {
+struct LibraryPlaybackRequest: Sendable {
+    enum Mode: Equatable, Sendable {
         case single, series, folder
     }
 
@@ -23,17 +23,30 @@ struct LibraryPlaybackRequest {
 
     static func make(selectedID: Int64, rows: [LibraryFolderStore.IndexedVideo],
                      folders: [LibraryFolderStore.Folder], startOver: Bool = false,
-                     automaticFolderPlaylists: Bool = false) -> Self? {
+                     automaticFolderPlaylists: Bool = false,
+                     isRegularFile: @escaping @Sendable (URL) -> Bool = {
+                         (try? $0.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+                     }) async -> Self? {
+        let worker = Task.detached(priority: .userInitiated) {
+            build(selectedID: selectedID, rows: rows, folders: folders, startOver: startOver,
+                  automaticFolderPlaylists: automaticFolderPlaylists, isRegularFile: isRegularFile)
+        }
+        return await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+    }
+
+    private static func build(selectedID: Int64, rows: [LibraryFolderStore.IndexedVideo],
+                              folders: [LibraryFolderStore.Folder], startOver: Bool,
+                              automaticFolderPlaylists: Bool, isRegularFile: @Sendable (URL) -> Bool) -> Self? {
         let available = Dictionary(uniqueKeysWithValues: folders.filter(\.isAvailable).map { ($0.id, $0) })
         func playablePath(_ video: LibraryFolderStore.IndexedVideo) -> String? {
             let components = video.relativePath.split(separator: "/", omittingEmptySubsequences: false)
-            guard video.isOnline, !video.isMissing, let folder = available[video.folderID],
+            guard !Task.isCancelled, video.isOnline, !video.isMissing, let folder = available[video.folderID],
                   !components.isEmpty,
                   components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
             let base = URL(fileURLWithPath: folder.path, isDirectory: true).resolvingSymlinksInPath()
             let file = base.appendingPathComponent(video.relativePath).resolvingSymlinksInPath()
             guard file.path.hasPrefix(base.path == "/" ? "/" : base.path + "/"),
-                  (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return nil }
+                  isRegularFile(file) else { return nil }
             return file.path
         }
         guard let selected = rows.first(where: { $0.id == selectedID }),
@@ -62,6 +75,7 @@ struct LibraryPlaybackRequest {
         var seen = Set<EpisodeKey>()
         var ordered: [String] = []
         for episode in episodes {
+            guard !Task.isCancelled else { return nil }
             let episodeKey = key(episode)
             guard !seen.contains(episodeKey) else { continue }
             if episodeKey == selectedKey {
@@ -72,6 +86,7 @@ struct LibraryPlaybackRequest {
                 seen.insert(episodeKey)
             }
         }
+        guard !Task.isCancelled else { return nil }
         return Self(path: path, mode: .series, orderedPaths: ordered, startOver: startOver)
     }
 }
