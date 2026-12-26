@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var waitingForPlaybackFlush = false
     private var pendingFilePaths: [String] = []
     private var explicitPlaylist: [HUDPlaylistSource]?
+    private var libraryPlaybackMode: LibraryPlaybackRequest.Mode?
     private var reopenQueueAfterLoad = false
     private var pendingPlaylistFeedback: HUDQueueSnapshot.Item?
     private let queueProgress = HUDQueueProgress()
@@ -131,6 +132,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         homepageView = LibraryWindowShellView(playerContainer: playerContainer, scanner: libraryScanner,
                                                openFromBeginning: { [weak self] path in
                                                    _ = self?.open(path: path, startOver: true)
+                                               },
+                                               openLibraryPlayback: { [weak self] request in
+                                                   guard let self, self.homepageView?.isPlaybackActive != true else { return }
+                                                   _ = self.open(path: request.path, replacingPlaylist: request.sources,
+                                                                 libraryMode: request.mode, startOver: request.startOver)
                                                },
                                                flushPlaybackBeforeDiskAction: { [weak self] in
                                                    guard let self else { return }
@@ -403,12 +409,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
 
         center.nextTrackCommand.addTarget { [weak self] _ in
-            self?.playerView.nextTrack()
+            guard let self else { return .commandFailed }
+            guard self.libraryPlaybackMode != .single else { return .noSuchContent }
+            self.playerView.nextTrack()
             return .success
         }
 
         center.previousTrackCommand.addTarget { [weak self] _ in
-            self?.playerView.prevTrack()
+            guard let self else { return .commandFailed }
+            guard self.libraryPlaybackMode != .single else { return .noSuchContent }
+            self.playerView.prevTrack()
             return .success
         }
 
@@ -849,6 +859,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             guard Self.settingsAllowPlaybackShortcut(menuItem, settingsOpen: isSettingsOpen) else {
                 return false
             }
+            if libraryPlaybackMode == .single,
+               [#selector(playNext), #selector(playPrev), #selector(togglePlaylistFromMenu)].contains(menuItem.action) { return false }
             return hudOverlay?.isFileLoaded ?? false
         default:
             return true
@@ -1016,6 +1028,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     @discardableResult
     private func open(path suppliedPath: String, advancingPlaylist: Bool = false,
                       replacingPlaylist: [HUDPlaylistSource]? = nil,
+                      libraryMode: LibraryPlaybackRequest.Mode? = nil,
                       startOver: Bool = false) -> Bool {
         // A user-confirmed Library disk action owns the files until completion.
         guard homepageView?.isDiskActionActive != true else { NSSound.beep(); return false }
@@ -1045,7 +1058,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                 ? (window.contentView?.bounds.size ?? Self.homepageContentSize)
                 : Self.homepageContentSize
         }
-        if !advancingPlaylist { explicitPlaylist = replacingPlaylist }
+        if !advancingPlaylist {
+            explicitPlaylist = replacingPlaylist
+            libraryPlaybackMode = libraryMode
+        }
+        hudOverlay.playlistAvailable = libraryPlaybackMode != .single
         reopenQueueAfterLoad = advancingPlaylist && (hudOverlay?.isQueueOpen == true || reopenQueueAfterLoad)
         hudVideoClick.cancel()
         hudOverlay?.setFileLoaded(false)
@@ -1065,6 +1082,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
         pendingPlaylistFeedback = nil
         currentFilePath = path
+        updateRemoteQueueCommands()
         homepageView.setPlaybackActive(true)
         if advancingPlaylist { playerView.unpause() }
         playerView.load(path: path)
@@ -1087,6 +1105,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         hudOverlay.setFileLoaded(false)
         currentFilePath = nil
         explicitPlaylist = nil
+        libraryPlaybackMode = nil
+        updateRemoteQueueCommands()
         reopenQueueAfterLoad = false
         let needsFullscreenExit = window.styleMask.contains(.fullScreen) && savedWindowSize != nil
         homepageView.setPlaybackActive(false, deferLibraryToolbar: needsFullscreenExit)
@@ -1451,6 +1471,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         playAdjacent(offset: -1)
     }
 
+    private func updateRemoteQueueCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        if libraryPlaybackMode == .single {
+            center.nextTrackCommand.isEnabled = false
+            center.previousTrackCommand.isEnabled = false
+        } else {
+            // Preserve existing external and opt-in folder queue behavior.
+            center.nextTrackCommand.isEnabled = true
+            center.previousTrackCommand.isEnabled = true
+        }
+    }
+
     func playerHasNext() -> Bool {
         guard let (files, idx) = adjacentFiles() else { return false }
         return files.indices.contains(idx + 1)
@@ -1480,7 +1512,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func adjacentFiles() -> ([String], Int)? {
-        guard let currentFilePath else { return nil }
+        guard libraryPlaybackMode != .single, let currentFilePath else { return nil }
         let sources = explicitPlaylist ?? [.folder((currentFilePath as NSString).deletingLastPathComponent)]
         let paths = HUDPlaylistSource.paths(from: sources, extensions: vidExts, retaining: currentFilePath)
         let currentKey = HUDQueueSnapshot.pathIdentity(currentFilePath)
@@ -1489,7 +1521,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func currentQueueSnapshot() -> HUDQueueSnapshot? {
-        guard let currentFilePath else { return nil }
+        guard libraryPlaybackMode != .single, let currentFilePath else { return nil }
         let paths = adjacentFiles()?.0 ?? [currentFilePath]
         return HUDQueueSnapshot(paths: paths, currentPath: currentFilePath,
                                 progress: queueProgress.fractions, savedPositions: savedQueuePositions)

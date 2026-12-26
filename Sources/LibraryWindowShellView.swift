@@ -85,6 +85,7 @@ final class LibraryWindowShellView: NSView {
          initialSearchQuery: String = "",
          browseChromePolicy: LibraryBrowseChromePolicy = .system,
          openFromBeginning: @escaping (String) -> Void = { _ in },
+         openLibraryPlayback: ((LibraryPlaybackRequest) -> Void)? = nil,
          flushPlaybackBeforeDiskAction: @escaping () async -> Void = {},
          clearPermanentQueueHistory: @escaping ([String]) -> Void = { _ in },
          openFiles: @escaping ([String]) -> Void) {
@@ -98,6 +99,7 @@ final class LibraryWindowShellView: NSView {
                                                               initialDestination: initialDestination, initialSearchQuery: initialSearchQuery,
                                                               browseChromePolicy: browseChromePolicy,
                                                               openFromBeginning: openFromBeginning,
+                                                              openLibraryPlayback: openLibraryPlayback,
                                                               diskActionGate: diskActionGate,
                                                               diskMutationAllowed: { playerContainer.isHidden },
                                                               flushPlaybackBeforeDiskAction: flushPlaybackBeforeDiskAction,
@@ -227,11 +229,13 @@ private struct LibraryShellContent: View {
     @ObservedObject var homeRequest: LibraryHomeNavigationRequest
     let openFiles: ([String]) -> Void
     let openFromBeginning: (String) -> Void
+    let openLibraryPlayback: ((LibraryPlaybackRequest) -> Void)?
     let browseChromePolicy: LibraryBrowseChromePolicy
     @State private var navigation = LibraryNavigation()
     @State private var folders: [LibraryFolderStore.Folder] = []
     @State private var indexedRows = LibraryItemRows()
     @State private var refreshGeneration = UUID()
+    @State private var playbackRequestGeneration = UUID()
     @State private var query = ""
     @State private var titleFilter = LibraryTitleFilter()
     @State private var titleFilterFocused = false
@@ -274,6 +278,7 @@ private struct LibraryShellContent: View {
          initialDestination: LibraryDestination = .home, initialSearchQuery: String = "",
          browseChromePolicy: LibraryBrowseChromePolicy = .system,
          openFromBeginning: @escaping (String) -> Void = { _ in },
+         openLibraryPlayback: ((LibraryPlaybackRequest) -> Void)? = nil,
          diskActionGate: LibraryDiskActionGate,
          diskMutationAllowed: @escaping () -> Bool = { true },
          flushPlaybackBeforeDiskAction: @escaping () async -> Void = {},
@@ -285,6 +290,7 @@ private struct LibraryShellContent: View {
         self.clearPermanentQueueHistory = clearPermanentQueueHistory
         self.browseChromePolicy = browseChromePolicy
         self.openFromBeginning = openFromBeginning
+        self.openLibraryPlayback = openLibraryPlayback
         self.homeRequest = homeRequest
         self.openFiles = openFiles
         var initial = LibraryNavigation()
@@ -1319,25 +1325,24 @@ private struct LibraryShellContent: View {
 
     private func play(_ video: LibraryFolderStore.IndexedVideo, startOver: Bool) {
         guard !diskActionInFlight else { return }
-        let components = video.relativePath.split(separator: "/", omittingEmptySubsequences: false)
-        guard video.isOnline, !components.isEmpty,
-              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return }
+        let generation = UUID()
+        playbackRequestGeneration = generation
         Task {
             do {
                 let current = try await scanner.store.folders()
-                guard let folder = current.first(where: { $0.id == video.folderID && $0.isAvailable }) else {
-                    await refresh()
+                let rows = try await scanner.store.indexedVideos()
+                guard generation == playbackRequestGeneration, !diskActionInFlight else { return }
+                guard let request = LibraryPlaybackRequest.make(selectedID: video.id, rows: rows,
+                    folders: current, startOver: startOver,
+                    automaticFolderPlaylists: UserDefaults.standard.bool(forKey: LibraryPlaybackRequest.folderPlaylistDefaultsKey)) else {
+                    if current.contains(where: { $0.id == video.folderID && $0.isAvailable }) {
+                        scanner.scan(video.folderID)
+                    } else { await refresh() }
                     return
                 }
-                let base = URL(fileURLWithPath: folder.path, isDirectory: true).resolvingSymlinksInPath()
-                let file = base.appendingPathComponent(video.relativePath).resolvingSymlinksInPath()
-                guard file.path.hasPrefix(base.path == "/" ? "/" : base.path + "/") else { return }
-                guard (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else {
-                    scanner.scan(folder.id)
-                    return
-                }
-                if startOver { openFromBeginning(file.path) }
-                else { openFiles([file.path]) }
+                if let openLibraryPlayback { openLibraryPlayback(request) }
+                else if startOver { openFromBeginning(request.path) }
+                else { openFiles([request.path]) }
             } catch { errorMessage = error.localizedDescription }
         }
     }
