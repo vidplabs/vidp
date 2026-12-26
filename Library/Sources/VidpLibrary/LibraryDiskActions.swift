@@ -83,7 +83,7 @@ struct LibraryDiskIndexEntry: Sendable, Equatable {
     let resourceID: Data?
 }
 
-struct LibraryDiskNodeIdentity: Sendable, Equatable {
+struct LibraryDiskNodeIdentity: Sendable, Equatable, Codable {
     let device: Int32
     let inode: UInt64
     let birthSeconds: Int
@@ -97,7 +97,7 @@ struct LibraryDiskNodeIdentity: Sendable, Equatable {
     }
 }
 
-struct LibraryDiskFileIdentity: Sendable, Equatable {
+struct LibraryDiskFileIdentity: Sendable, Equatable, Codable {
     let node: LibraryDiskNodeIdentity
     let size: Int64
     let modifiedSeconds: Int

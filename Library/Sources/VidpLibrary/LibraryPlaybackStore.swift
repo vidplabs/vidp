@@ -209,15 +209,20 @@ struct LibraryPlaybackStore {
         }
     }
 
-    func savePosition(for path: String, position: Double, duration: Double, now: Date = Date(), binding: Binding? = nil) throws {
-        guard path.hasPrefix("/"), position.isFinite, position >= 0, duration.isFinite, duration > 0 else { return }
+    /// Return whether a committed checkpoint needs auto-delete reconciliation.
+    /// Ordinary progress writes must not trigger another filesystem eligibility pass.
+    @discardableResult
+    func savePosition(for path: String, position: Double, duration: Double, now: Date = Date(), binding: Binding? = nil,
+                      trackAutoDeleteChange: Bool = false) throws -> Bool {
+        guard path.hasPrefix("/"), position.isFinite, position >= 0, duration.isFinite, duration > 0 else { return false }
         let timestamp = now.timeIntervalSince1970
         let position = min(position, duration)
         let watched = position > 0 && (position / duration >= 0.9 || duration - position < 180)
         let fingerprint = try binding == nil ? fingerprintForNewFile(path) : nil
-        try pool.write { db in
+        return try pool.write { db in
             let id = try binding.map { try Self.mediaID(for: $0, timestamp: timestamp, in: db) }
                 ?? Self.ensureMediaFile(path: path, timestamp: timestamp, fingerprint: fingerprint, in: db)
+            let previouslyWatched = try Bool.fetchOne(db, sql: "SELECT watched FROM playback_state WHERE media_file_id = ?", arguments: [id]) ?? false
             try db.execute(sql: """
                 INSERT INTO playback_state (media_file_id, position, duration, watched, last_played_at,
                     updated_at, position_updated_at)
@@ -227,6 +232,20 @@ struct LibraryPlaybackStore {
                     last_played_at = excluded.last_played_at, updated_at = excluded.updated_at,
                     position_updated_at = excluded.position_updated_at
                 """, arguments: [id, position, duration, watched, timestamp, timestamp, timestamp])
+            if previouslyWatched && !watched {
+                try LibraryFolderStore.invalidateAutoDeleteAfterUnwatch([id], in: db)
+            }
+            guard trackAutoDeleteChange else { return false }
+            if previouslyWatched != watched { return true }
+            // A fresh canonical checkpoint can release cancellation/replay
+            // suppression even when the watched flag stays true. Read the
+            // durable state in this transaction rather than guessing from UI.
+            guard watched else { return false }
+            // A corrupt scheduler record must not roll back playback history.
+            guard let state = try? LibraryAutoDeleteState.load(db) else { return true }
+            return state.configuration.enabled && state.suppressions.contains {
+                $0.proof.mediaID == id && timestamp > ($0.positionClock ?? -.infinity)
+            }
         }
     }
 

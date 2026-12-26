@@ -112,7 +112,7 @@ final class LibraryNavigationTests: XCTestCase {
         for section: LibraryDestination in [.movies, .tvShows, .otherVideos, .recentlyAdded, .needsReview, .folder(1)] {
             XCTAssertTrue(section.supportsTitleFilter)
         }
-        for section: LibraryDestination in [.home, .search, .genres] {
+        for section: LibraryDestination in [.home, .search, .genres, .settings] {
             XCTAssertFalse(section.supportsTitleFilter)
         }
         XCTAssertEqual(LibraryDestination.movies.titleFilterPlaceholder, "Filter movies")
@@ -299,4 +299,27 @@ final class LibraryNavigationTests: XCTestCase {
         XCTAssertFalse(LibraryDestination.librarySections(needsReviewCount: 0).contains(.needsReview))
         XCTAssertTrue(LibraryDestination.librarySections(needsReviewCount: 1).contains(.needsReview))
     }
+    func testSettingsIsTopLevelFooterDestinationAndClearsDetailHistory() {
+        var navigation = LibraryNavigation()
+        navigation.select(.movies)
+        navigation.openDetail(.video(1))
+        navigation.openDetail(.video(2))
+        navigation.goBack()
+        XCTAssertTrue(navigation.canGoForward)
+        navigation.select(.settings)
+        XCTAssertEqual(navigation.destination, .settings)
+        XCTAssertNil(navigation.detail)
+        XCTAssertFalse(navigation.canGoBack)
+        XCTAssertFalse(navigation.canGoForward)
+        XCTAssertFalse(LibraryDestination.settings.supportsTitleFilter)
+        XCTAssertFalse(LibraryDestination.librarySections(needsReviewCount: 1).contains(.settings))
+        navigation.openDetail(.video(3))
+        XCTAssertNil(navigation.detail)
+        navigation.reconcile(folders: [], needsReviewCount: 0)
+        XCTAssertEqual(navigation.destination, .settings)
+        navigation.select(.home)
+        XCTAssertEqual(navigation.destination, .home)
+        XCTAssertFalse(navigation.canGoBack)
+    }
+
 }

@@ -21,6 +21,8 @@ enum LibraryManualClassificationStore {
         let resourceID: Data?
         let kind: String?
         let showID: Int64?
+        let season: Int?
+        let episode: Int?
 
         init(_ row: Row) {
             mediaID = row["id"]; itemID = row["item_id"]; path = row["rel_path"]
@@ -28,11 +30,13 @@ enum LibraryManualClassificationStore {
             state = row["state"]; addedAt = row["added_at"]; size = row["size"]; mtime = row["mtime"]
             fingerprint = row["fingerprint"]; resourceID = row["file_resource_id"]
             kind = row["kind"]; showID = row["show_id"]
+            season = row["season_number"]; episode = row["episode_number"]
         }
 
         func matches(_ video: LibraryFolderStore.IndexedVideo) -> Bool {
             mediaID == video.id && folderID == video.folderID && path == video.relativePath
-                && kind == video.kind && showID == video.showID && addedAt == video.addedAt.timeIntervalSince1970
+                && kind == video.kind && showID == video.showID && season == video.seasonNumber
+                && episode == video.episodeNumber && addedAt == video.addedAt.timeIntervalSince1970
                 && size == video.fileSize && mtime == video.fileModifiedAt && fingerprint == video.fileFingerprint
         }
     }

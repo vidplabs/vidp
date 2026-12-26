@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 enum LibraryDestination: Hashable {
-    case search, home, recentlyAdded, movies, tvShows, otherVideos, genres, needsReview
+    case search, home, recentlyAdded, movies, tvShows, otherVideos, genres, needsReview, settings
     case folder(Int64)
 
     var supportsTitleFilter: Bool {
         switch self {
         case .movies, .tvShows, .otherVideos, .recentlyAdded, .needsReview, .folder: true
-        case .home, .search, .genres: false
+        case .home, .search, .genres, .settings: false
         }
     }
 
@@ -75,7 +75,7 @@ struct LibraryNavigation {
     }
 
     mutating func openDetail(_ target: LibraryDetailDestination) {
-        guard target != detail else { return }
+        guard destination != .settings, target != detail else { return }
         backStack.append(detail)
         detail = target
         forwardStack.removeAll()
