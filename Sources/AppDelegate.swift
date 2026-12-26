@@ -1427,11 +1427,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.autoDeleteWorking = false }
-            // Also reconcile persisted watched changes after next launch,
-            // including changes made while playback was not in the HUD.
-            await self.libraryScanner.refreshAutoDeleteEligibility()
+            // Reconcile persisted eligibility at startup or when it changes,
+            // without waking every enrolled file on an unchanged idle tick.
             // Default-off or no due work must never gate ordinary playback.
-            guard (try? await self.libraryScanner.store.hasDueAutoDelete(reconcile: false)) == true,
+            guard (try? await self.libraryScanner.pollAutoDelete()) == true,
                   self.currentFilePath == nil, !self.libraryScanner.isScanning,
                   !self.waitingForPlaybackFlush, self.homepageView.beginAutomaticDiskAction() else { return }
             self.libraryScanner.setAutoDeleteExecuting(true)

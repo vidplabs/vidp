@@ -328,6 +328,14 @@ final class LibraryScanActions: ObservableObject {
         await autoDeleteReconciliation.request()
     }
 
+    /// Idle timer entry point: only changed eligibility, due work or bounded
+    /// retries need physical checks. Explicit event refreshes remain coalesced.
+    func pollAutoDelete(now: Date = Date()) async throws -> Bool {
+        let result = try await store.pollAutoDelete(now: now)
+        if result.changed { publishLibraryItemChange() }
+        return result.hasDue
+    }
+
     /// Refresh shelves after the final checkpoint, without rescanning any folders.
     func reloadAfterPlayback(using session: LibraryPlaybackSession) {
         session.flush { [weak self] in

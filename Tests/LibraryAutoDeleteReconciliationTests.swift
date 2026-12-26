@@ -62,6 +62,47 @@ final class LibraryAutoDeleteReconciliationTests: XCTestCase {
     }
 
     @MainActor
+    func testIdleTimerEntryPublishesChangedScheduleAndLeavesStableRevision() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("QA Movies")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let movie = folder.appendingPathComponent("QA Movie (2024).mkv")
+        try Data(repeating: 0x47, count: 1_100_000).write(to: movie)
+        let db = root.appendingPathComponent("Library.sqlite")
+        let store = LibraryFolderStore(databaseURL: db)
+        try await store.add(folder)
+        _ = try await store.scan()
+        try await store.setAutoDeleteMasterEnabled(true)
+        let choice = try await store.autoDeleteCandidate(path: movie.path)
+        let candidate = try XCTUnwrap(choice)
+        try await store.enableAutoDelete(candidate)
+        let scanner = LibraryScanActions(store: store)
+        let suite = "vidp-idle-poll-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let playback = LibraryPlaybackSession(defaults: defaults, databaseURL: db)
+        _ = await withCheckedContinuation { continuation in
+            playback.beginPlayback(path: movie.path) { continuation.resume(returning: $0) }
+        }
+        playback.savePosition(path: movie.path, position: 1030, duration: 1200)
+        await withCheckedContinuation { continuation in playback.flush { continuation.resume() } }
+        let now = Date()
+        let due = try await scanner.pollAutoDelete(now: now)
+        XCTAssertFalse(due)
+        XCTAssertGreaterThan(scanner.revision, 0)
+        let scheduledRevision = scanner.revision
+        let entries = try await store.autoDeleteEntries()
+        XCTAssertEqual(entries.filter { !$0.isRule }.count, 1)
+        let stillEarly = try await scanner.pollAutoDelete(now: now.addingTimeInterval(30))
+        XCTAssertFalse(stillEarly)
+        XCTAssertEqual(scanner.revision, scheduledRevision)
+        let dueLater = try await scanner.pollAutoDelete(now: now.addingTimeInterval(24 * 3600 + 1))
+        XCTAssertTrue(dueLater)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: movie.path), "Polling never authorizes physical deletion")
+    }
+
+    @MainActor
     func testPausedScanDefersWatchedReconciliationUntilQueuedFullScanFinishes() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let folder = root.appendingPathComponent("QA Movies")

@@ -46,6 +46,11 @@ public actor LibraryFolderStore {
     private let diskOperations: LibraryDiskOperations
     private var database: LibraryDatabase?
     private var scanActive = false
+    // An in-memory optimization only. Restart always reconciles persisted
+    // rules; no cached state is ever used to authorize a physical unlink.
+    private var lastAutoDeletePollSnapshot: AutoDeletePollSnapshot?
+    private var unscheduledAutoDeleteRetryAt: Date?
+
     // Only actual successful unlinks enter this in-memory retry queue. A
     // later scan retries the exact old identity; it must never purge a newer
     // occupant just because it uses the same filename.
@@ -877,16 +882,51 @@ public actor LibraryFolderStore {
         try pool().read { try LibraryAutoDeleteState.load($0).entries() }
     }
 
-    private struct AutoDeleteIndexedState {
+    private struct AutoDeleteIndexedState: Equatable {
         let id: Int64
         let path: String?
         let season: Int?
         let episode: Int?
         let end: Int?
         let watched: Bool
-        let positionClock: Double?
         let available: Bool
         let registeredVisible: Bool
+        // Detect changed indexed eligibility without reading physical files.
+        let folderID: Int64?
+        let size: Int64?
+        let mtime: Double?
+        let fingerprint: Data?
+        let resourceID: Data?
+        let volume: String?
+        let kind: String?
+        let title: String?
+        let showTitle: String?
+        let localKey: String?
+        let provider: String?
+        let providerID: String?
+    }
+
+    private struct AutoDeletePollSnapshot: Equatable {
+        let state: LibraryAutoDeleteState
+        let rows: [[AutoDeleteIndexedState]]
+        let releasableSuppression: Bool
+    }
+
+    private func autoDeletePollSnapshot() throws -> AutoDeletePollSnapshot {
+        try pool().read { db in
+            let state = try LibraryAutoDeleteState.load(db)
+            guard state.configuration.enabled, !state.rules.isEmpty else {
+                return .init(state: state, rows: [], releasableSuppression: false)
+            }
+            let rows = try state.rules.map { try Self.autoDeleteIndexedState($0.scope, in: db) }
+            let released = try state.suppressions.contains { suppression in
+                guard let row = try Row.fetchOne(db, sql: "SELECT watched, position_updated_at FROM playback_state WHERE media_file_id = ?",
+                                                 arguments: [suppression.proof.mediaID]) else { return true }
+                let watched: Bool = row["watched"], clock: Double? = row["position_updated_at"]
+                return !watched || (clock.map { $0 > (suppression.positionClock ?? -.infinity) } ?? false)
+            }
+            return .init(state: state, rows: rows, releasableSuppression: released)
+        }
     }
 
     /// Include missing, hidden, ignored, unregistered and duplicate episode
@@ -900,19 +940,24 @@ public actor LibraryFolderStore {
         guard let id = scope.showID ?? scope.movieID else { return [] }
         return try Row.fetchAll(db, sql: """
             SELECT m.id, m.rel_path, f.last_known_path, i.season_number, i.episode_number, i.episode_end,
-                coalesce(p.watched, 0) AS watched, p.position_updated_at,
+                coalesce(p.watched, 0) AS watched,
+                m.folder_id, m.size, m.mtime, m.fingerprint, m.file_resource_id, f.volume_uuid,
+                i.kind, i.title, s.title AS show_title, s.local_group_key, s.provider, s.provider_id,
                 (coalesce(f.enabled, 0) = 1 AND m.state = 'present' AND m.user_ignored = 0
                   AND i.user_hidden = 0 AND coalesce(s.user_hidden, 0) = 0 AND m.fingerprint IS NOT NULL) AS available,
                 (coalesce(f.enabled, 0) = 1 AND m.state IN ('present','offline','missing') AND m.user_ignored = 0
                   AND i.user_hidden = 0 AND coalesce(s.user_hidden, 0) = 0) AS registered_visible
             FROM media_file m LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
             LEFT JOIN library_folder f ON f.id = m.folder_id LEFT JOIN playback_state p ON p.media_file_id = m.id
-            WHERE \(predicate)
+            WHERE \(predicate) ORDER BY m.id
             """, arguments: [id]).map { row in
                 let root: String? = row["last_known_path"], relative: String = row["rel_path"]
-                return AutoDeleteIndexedState(id: row["id"], path: root.map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent(relative).path },
+                return AutoDeleteIndexedState(id: row["id"], path: root.map { ($0 == "/" ? "/" : $0 + "/") + relative },
                     season: row["season_number"], episode: row["episode_number"], end: row["episode_end"], watched: row["watched"],
-                    positionClock: row["position_updated_at"], available: row["available"], registeredVisible: row["registered_visible"])
+                    available: row["available"], registeredVisible: row["registered_visible"],
+                    folderID: row["folder_id"], size: row["size"], mtime: row["mtime"], fingerprint: row["fingerprint"],
+                    resourceID: row["file_resource_id"], volume: row["volume_uuid"], kind: row["kind"], title: row["title"],
+                    showTitle: row["show_title"], localKey: row["local_group_key"], provider: row["provider"], providerID: row["provider_id"])
             }
     }
 
@@ -1026,20 +1071,42 @@ public actor LibraryFolderStore {
         do { state = try LibraryAutoDeleteState.load(db) }
         catch is DecodingError { return } // Undecodable state cannot authorize deletion.
         guard state.configuration.enabled, !state.rules.isEmpty else { return }
-        let shows = try Set(ids.compactMap { id in
-            try Int64.fetchOne(db, sql: """
-                SELECT i.show_id FROM media_file m JOIN item i ON i.id = m.item_id
-                WHERE m.id = ? AND i.kind = 'episode' AND i.show_id IS NOT NULL
-                """, arguments: [id])
-        })
-        let affected = state.rules.filter { rule in
-            rule.scope.showID.map(shows.contains) == true || rule.scope.movieID.map(ids.contains) == true
-        }
+        let affected = try autoDeleteAffectedRules(state, ids: ids, in: db)
         guard !affected.isEmpty else { return }
         try withdrawIneligibleAutoDeleteRequests(&state, affected: affected, in: db)
         state.suppressions.removeAll { ids.contains($0.proof.mediaID) }
         // Reject a physical reconciliation snapshot begun before this
         // transition even if there was not yet a request to withdraw.
+        state.eligibilityInvalidation = UUID()
+        try state.save(db)
+    }
+
+    private static func autoDeleteAffectedRules(_ state: LibraryAutoDeleteState, ids: Set<Int64>,
+                                                showID: Int64? = nil, in db: Database) throws -> [LibraryAutoDeleteState.Rule] {
+        var shows = try Set(ids.compactMap { id in
+            try Int64.fetchOne(db, sql: """
+                SELECT i.show_id FROM media_file m JOIN item i ON i.id = m.item_id
+                WHERE m.id = ? AND i.kind = 'episode' AND i.show_id IS NOT NULL
+                """, arguments: [id])
+        })
+        if let showID { shows.insert(showID) }
+        return state.rules.filter { rule in
+            rule.scope.showID.map(shows.contains) == true || rule.scope.movieID.map(ids.contains) == true
+        }
+    }
+
+    /// Visibility is structural eligibility, not temporary physical absence.
+    /// Invalidate in the same writer transaction as the hide/ignore decision,
+    /// retaining Cancel/replay suppressions and unrelated valid deadlines.
+    private static func invalidateAutoDeleteAfterVisibilityLoss(ids: Set<Int64> = [], showID: Int64? = nil,
+                                                               in db: Database) throws {
+        var state: LibraryAutoDeleteState
+        do { state = try LibraryAutoDeleteState.load(db) }
+        catch is DecodingError { return }
+        guard state.configuration.enabled, !state.rules.isEmpty else { return }
+        let affected = try autoDeleteAffectedRules(state, ids: ids, showID: showID, in: db)
+        guard !affected.isEmpty else { return }
+        try withdrawIneligibleAutoDeleteRequests(&state, affected: affected, in: db)
         state.eligibilityInvalidation = UUID()
         try state.save(db)
     }
@@ -1072,8 +1139,12 @@ public actor LibraryFolderStore {
     /// neither imports, manual watched changes nor new opt-in backdate a due date.
     @discardableResult
     public func recomputeAutoDelete(now: Date = Date()) throws -> Bool {
-        guard !scanActive else { return false }
-        var state = try pool().read { try LibraryAutoDeleteState.load($0) }
+        guard !scanActive else { lastAutoDeletePollSnapshot = nil; return false }
+        // Only a complete, successful pass may mark a snapshot as reconciled.
+        lastAutoDeletePollSnapshot = nil
+        unscheduledAutoDeleteRetryAt = nil
+        let input = try autoDeletePollSnapshot()
+        var state = input.state
         guard state.configuration.enabled, !state.rules.isEmpty else { return false }
         let previous = state
         let eligible = try state.rules.flatMap { try autoDeleteEligible($0, state: state, now: now) }
@@ -1123,6 +1194,11 @@ public actor LibraryFolderStore {
                 if !request.blocked {
                     request.detail = "Waiting for the original file or prerequisite episodes to return."
                     request.blocked = true; request.retryAfter = now.addingTimeInterval(300)
+                } else if request.detail == "Waiting for the original file or prerequisite episodes to return.",
+                          (request.retryAfter ?? .distantPast) <= now {
+                    // Keep a temporarily unavailable hold on a bounded retry
+                    // cadence, not a full physical pass every idle timer tick.
+                    request.retryAfter = now.addingTimeInterval(300)
                 }
                 retained.append(request)
             }
@@ -1146,11 +1222,30 @@ public actor LibraryFolderStore {
             state.pending.append(.init(id: UUID().uuidString, eligibility: entry,
                 due: now.addingTimeInterval(Double(rule.delayHours) * 3600)))
         }
-        guard state != previous else { return false }
-        return try pool().write { db in
-            guard try LibraryAutoDeleteState.load(db) == previous else { return false }
-            try state.save(db); return true
+        let changed = state != previous
+        if changed {
+            let saved = try pool().write { db in
+                guard try LibraryAutoDeleteState.load(db) == previous else { return false }
+                try state.save(db); return true
+            }
+            guard saved else { return false }
         }
+        let final = try autoDeletePollSnapshot()
+        // An independent playback/index writer may have committed mid-pass.
+        // Leave such a snapshot dirty so the next poll cannot miss it.
+        if final.state == state, final.rows == input.rows, !final.releasableSuppression {
+            lastAutoDeletePollSnapshot = final
+            // Structurally eligible but physically unavailable files lacking a
+            // request still need a bounded recovery attempt (e.g. a remount
+            // without a scan). Suppressed and already queued files do not.
+            let unresolved = potential.contains { ruleID, ids in
+                let accounted = Set(state.pending.filter { $0.eligibility.ruleID == ruleID }.map { $0.eligibility.proof.mediaID })
+                    .union(state.suppressions.filter { $0.ruleID == ruleID }.map { $0.proof.mediaID })
+                return !ids.isSubset(of: accounted)
+            }
+            if unresolved { unscheduledAutoDeleteRetryAt = now.addingTimeInterval(300) }
+        }
+        return changed
     }
 
     public func cancelAutoDelete(_ id: String) throws {
@@ -1186,12 +1281,48 @@ public actor LibraryFolderStore {
         }
     }
 
+    public struct AutoDeletePollResult: Sendable {
+        public let changed: Bool
+        public let hasDue: Bool
+    }
+
+    private static func hasDueAutoDelete(_ state: LibraryAutoDeleteState, now: Date) -> Bool {
+        state.configuration.enabled && state.pending.contains {
+            !$0.blocked && !$0.executing && $0.due <= now && ($0.retryAfter ?? .distantPast) <= now
+        }
+    }
+
+    /// The idle timer reads only indexed eligibility, never all media files.
+    /// A due request is a signal to enter the idle disk gate, not permission
+    /// to unlink: processAutoDeleteDue always performs the complete physical
+    /// reconciliation and strict deletion-time validation after playback flush.
+    public func pollAutoDelete(now: Date = Date()) throws -> AutoDeletePollResult {
+        guard !scanActive else { return .init(changed: false, hasDue: false) }
+        let input = try autoDeletePollSnapshot()
+        guard input.state.configuration.enabled, !input.state.rules.isEmpty else {
+            return .init(changed: false, hasDue: false)
+        }
+        if Self.hasDueAutoDelete(input.state, now: now) {
+            return .init(changed: false, hasDue: true)
+        }
+        let heldRetry = input.state.pending.contains {
+            !$0.executing && $0.blocked && $0.detail == "Waiting for the original file or prerequisite episodes to return."
+                && ($0.retryAfter ?? .distantPast) <= now
+        }
+        guard input != lastAutoDeletePollSnapshot || heldRetry
+            || (unscheduledAutoDeleteRetryAt.map { $0 <= now } ?? false) else {
+            return .init(changed: false, hasDue: false)
+        }
+        let changed = try recomputeAutoDelete(now: now)
+        let due = try hasDueAutoDelete(now: now, reconcile: false)
+        return .init(changed: changed, hasDue: due)
+    }
+
     public func hasDueAutoDelete(now: Date = Date(), reconcile: Bool = true) throws -> Bool {
         guard !scanActive else { return false }
-        if reconcile { _ = try recomputeAutoDelete(now: now) }
+        if reconcile { return try pollAutoDelete(now: now).hasDue }
         return try pool().read { db in
-            let state = try LibraryAutoDeleteState.load(db)
-            return state.configuration.enabled && state.pending.contains { !$0.blocked && !$0.executing && $0.due <= now && ($0.retryAfter ?? .distantPast) <= now }
+            Self.hasDueAutoDelete(try LibraryAutoDeleteState.load(db), now: now)
         }
     }
 
@@ -1554,7 +1685,17 @@ public actor LibraryFolderStore {
     @discardableResult
     public func setUserIgnored(mediaID: Int64, ignored: Bool) throws -> Bool {
         try pool().write { db in
-            try LibraryItemVisibilityStore.setIgnored(mediaID: mediaID, ignored: ignored, in: db)
+            if !ignored, try Bool.fetchOne(db, sql: """
+                SELECT m.user_ignored FROM media_file m JOIN library_folder f ON f.id = m.folder_id
+                WHERE m.id = ? AND f.enabled = 1
+                """, arguments: [mediaID]) == true {
+                try Self.invalidateAutoDeleteAfterVisibilityLoss(ids: [mediaID], in: db)
+            }
+            let changed = try LibraryItemVisibilityStore.setIgnored(mediaID: mediaID, ignored: ignored, in: db)
+            if changed && ignored {
+                try Self.invalidateAutoDeleteAfterVisibilityLoss(ids: [mediaID], in: db)
+            }
+            return changed
         }
     }
 
@@ -1595,7 +1736,20 @@ public actor LibraryFolderStore {
     @discardableResult
     public func setLibraryHidden(_ target: ItemActionTarget, hidden: Bool) throws -> Bool {
         try pool().write { db in
-            try LibraryItemVisibilityStore.setHidden(target, hidden: hidden, in: db)
+            let marker: VisibilityEntry.ID?
+            switch target {
+            case .video(let mediaID):
+                marker = try Int64.fetchOne(db, sql: """
+                    SELECT m.item_id FROM media_file m JOIN library_folder f ON f.id = m.folder_id
+                    WHERE m.id = ? AND f.enabled = 1
+                    """, arguments: [mediaID]).map(VisibilityEntry.ID.item)
+            case .show(let showID):
+                marker = .show(showID)
+            }
+            if !hidden, let marker { try Self.invalidateAutoDeleteForHiddenMarker(marker, in: db) }
+            let changed = try LibraryItemVisibilityStore.setHidden(target, hidden: hidden, in: db)
+            if changed && hidden, let marker { try Self.invalidateAutoDeleteForHiddenMarker(marker, in: db) }
+            return changed
         }
     }
 
@@ -1611,7 +1765,25 @@ public actor LibraryFolderStore {
     @discardableResult
     public func restoreLibraryVisibility(_ entry: VisibilityEntry.ID) throws -> Bool {
         try pool().write { db in
-            try LibraryItemVisibilityStore.restore(entry, in: db)
+            try Self.invalidateAutoDeleteForHiddenMarker(entry, in: db)
+            return try LibraryItemVisibilityStore.restore(entry, in: db)
+        }
+    }
+
+    /// Inspect the still-hidden marker before restoring it. This also safely
+    /// retires a stale request persisted by a build predating invalidation.
+    private static func invalidateAutoDeleteForHiddenMarker(_ entry: VisibilityEntry.ID, in db: Database) throws {
+        switch entry {
+        case .file(let id):
+            guard try Bool.fetchOne(db, sql: "SELECT user_ignored FROM media_file WHERE id = ?", arguments: [id]) == true else { return }
+            try invalidateAutoDeleteAfterVisibilityLoss(ids: [id], in: db)
+        case .item(let id):
+            guard try Bool.fetchOne(db, sql: "SELECT user_hidden FROM item WHERE id = ?", arguments: [id]) == true else { return }
+            let ids = try Int64.fetchAll(db, sql: "SELECT id FROM media_file WHERE item_id = ?", arguments: [id])
+            try invalidateAutoDeleteAfterVisibilityLoss(ids: Set(ids), in: db)
+        case .show(let id):
+            guard try Bool.fetchOne(db, sql: "SELECT user_hidden FROM show WHERE id = ?", arguments: [id]) == true else { return }
+            try invalidateAutoDeleteAfterVisibilityLoss(showID: id, in: db)
         }
     }
 
