@@ -9,7 +9,6 @@ import VidpLibrary
 /// The embedded Settings form shares the Library's pane geometry, never
 /// resizes the main window, and remains readable in the compact split view.
 enum LibraryEmbeddedSettingsLayout {
-    static let maximumFormWidth: CGFloat = 760
     static let horizontalInset: CGFloat = 40
     static let compactInset: CGFloat = 24
     static let verticalInset: CGFloat = 24
@@ -471,7 +470,6 @@ struct LibraryEmbeddedSettingsPane: View {
         ScrollView(.vertical) {
             settingsContent
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: LibraryEmbeddedSettingsLayout.maximumFormWidth, alignment: .leading)
                 .accessibilityIdentifier("library-settings-form")
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, contentInset)

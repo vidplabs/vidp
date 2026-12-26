@@ -9,7 +9,6 @@ import VidpLibrary
 
 final class LibraryV2SettingsTests: XCTestCase {
     func testExactEmbeddedSettingsMeasurements() {
-        XCTAssertEqual(LibraryEmbeddedSettingsLayout.maximumFormWidth, 760)
         XCTAssertEqual(LibraryEmbeddedSettingsLayout.horizontalInset, 40)
         XCTAssertEqual(LibraryEmbeddedSettingsLayout.compactInset, 24)
         XCTAssertEqual(LibraryEmbeddedSettingsLayout.verticalInset, 24)
@@ -232,6 +231,42 @@ final class LibraryV2SettingsTests: XCTestCase {
             try fixture.capture("settings-embedded-\(count)-folders.png")
             previousHeight = height
             print("Embedded Settings QA: \(count) folders, viewport \(fixture.view.bounds.size), scroll document height \(height)")
+        }
+    }
+
+    @MainActor
+    func testNativeSettingsFormFillsAvailablePaneWithinExistingMargins() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scanner = LibraryScanActions(store: LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite")))
+        for (width, compact) in [(1000.0, false), (1280.0, false), (530.0, true)] {
+            let fixture = EmbeddedSettingsFixture(scanner: scanner, size: CGSize(width: width, height: 460), compact: compact)
+            defer { fixture.window.close() }
+            fixture.window.appearance = NSAppearance(named: .darkAqua)
+            await fixture.load()
+            _ = try await fixture.awaitDocument(folders: [])
+            try fixture.scrollAndCapture("settings-full-width-\(Int(width)).png", fraction: 0)
+            let bitmap = try XCTUnwrap(fixture.view.bitmapImageRepForCachingDisplay(in: fixture.view.bounds))
+            fixture.view.cacheDisplay(in: fixture.view.bounds, to: bitmap)
+            let scale = CGFloat(bitmap.pixelsWide) / fixture.view.bounds.width
+            let inset = compact ? LibraryEmbeddedSettingsLayout.compactInset : LibraryEmbeddedSettingsLayout.horizontalInset
+            func color(_ x: CGFloat, _ y: CGFloat) throws -> NSColor {
+                try XCTUnwrap(bitmap.colorAt(x: Int(x*scale), y: Int(y*scale))?.usingColorSpace(.deviceRGB))
+            }
+            func distance(_ a: NSColor, _ b: NSColor) -> CGFloat {
+                max(abs(a.redComponent-b.redComponent), abs(a.greenComponent-b.greenComponent), abs(a.blueComponent-b.blueComponent))
+            }
+            // Sample the blank side insets of the first General group, not
+            // text or buttons. Both sides must be the same group surface;
+            // both outer margins must remain the same canvas.
+            let left = try color(inset + 8, 80)
+            let right = try color(width - inset - 8, 80)
+            let marginLeft = try color(inset / 2, 80)
+            let marginRight = try color(width - inset / 2, 80)
+            XCTAssertLessThan(distance(left, right), 0.008, "Group fills entire pane width \(width)")
+            XCTAssertLessThan(distance(marginLeft, marginRight), 0.008, "Outer margins remain equal")
+            XCTAssertGreaterThan(distance(left, marginLeft), 0.012, "Sample detects the actual group surface")
         }
     }
 
