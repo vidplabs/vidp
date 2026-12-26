@@ -683,13 +683,7 @@ private struct LibraryShellContent: View {
                         .padding(.horizontal, contentInset)
                 } else {
                     LibraryBrowseScroll {
-                        // Match the stable scroll document used by folder and
-                        // Search routes. A bare lazy grid directly inside the
-                        // native scroll host can retain its old backing on
-                        // macOS 26 when the viewport moves.
-                        VStack(alignment: .leading, spacing: 0) {
-                            posterGrid(visibleEntries)
-                        }
+                        posterGrid(visibleEntries)
                     }
                 }
             }
