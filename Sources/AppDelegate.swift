@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import AppKit
+import Combine
 import MediaPlayer
 import Sparkle
 import UniformTypeIdentifiers
@@ -20,7 +21,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var homepageView: LibraryWindowShellView!
     private var hudOverlay: HUDOverlayView!
     private let libraryScanner = LibraryScanActions()
-    private lazy var librarySettingsWindow = LibrarySettingsWindow(scanner: libraryScanner)
+    private lazy var librarySettingsActions = LibrarySettingsAppActions(
+        canCheckForUpdates: updaterController?.updater.canCheckForUpdates == true,
+        canManageAppBundle: Bundle.main.bundleIdentifier != nil,
+        version: appVersion, build: appBundleValue("CFBundleVersion"),
+        copyright: appBundleValue("NSHumanReadableCopyright"),
+        makeDefaultPlayer: { [weak self] in self?.makeDefaultPlayer() },
+        checkForUpdates: { [weak self] in self?.checkForUpdates() },
+        showSupport: { [weak self] in self?.showSupportDialog() },
+        showLicences: { [weak self] in self?.showLicences() },
+        showSourceCode: { [weak self] in self?.showSourceCode() },
+        removeApp: { [weak self] in self?.uninstallApp() })
+    private var updaterAvailabilityObservation: NSKeyValueObservation?
     private var isSettingsOpen: Bool { hudOverlay?.isSettingsPopoverOpen == true }
     private var playbackShortcutMonitor: Any?
     private var fullscreenClickMonitor: Any?
@@ -28,6 +40,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var isPaused = true
     private var currentFilePath: String?
     private var positionTimer: Timer?
+    private var autoDeleteTimer: Timer?
+    private var autoDeleteCandidate: LibraryAutoDeleteCandidate?
+    private var autoDeleteWitness: LibraryAutoDeleteOpenWitness?
+    private var autoDeleteTogglePending = false
+    private var autoDeleteCandidateRefresh = UUID()
+    private var autoDeleteWorking = false
+    private var autoDeleteRuleObserver: AnyCancellable?
     private let playbackLibrary = LibraryPlaybackSession()
     private var savedQueuePositions: [String: Double] = [:]
     private var playbackLoad = UUID()
@@ -54,7 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var pipDismissal = PiPNativeDismissal()
     private var pipVideo: NSViewController?
     private var savedWindowSize: NSSize?
-    private var deferredLibraryReturn: UUID?
+    private var deferredLibraryReturn = LibraryFullscreenReturnGate()
     private var hasShownWindow = false
     private var currentVideoAspectRatio: CGFloat?
     private let applicationPath = URL(fileURLWithPath: "/Applications/vidp.app")
@@ -67,16 +86,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
     #endif
 
-    private var appVersion: String? {
-        if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
-            return version
-        }
+    private var appVersion: String? { appBundleValue("CFBundleShortVersionString") }
+
+    private func appBundleValue(_ key: String) -> String? {
+        if let value = Bundle.main.infoDictionary?[key] as? String { return value }
 
         #if SWIFT_PACKAGE
         let plistURL = Self.projectRoot.appendingPathComponent("Info.plist")
         if let data = try? Data(contentsOf: plistURL),
            let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
-            return plist["CFBundleShortVersionString"] as? String
+            return plist[key] as? String
         }
         #endif
 
@@ -128,6 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         )
 
         homepageView = LibraryWindowShellView(playerContainer: playerContainer, scanner: libraryScanner,
+                                               settingsAppActions: librarySettingsActions,
                                                openFromBeginning: { [weak self] path in
                                                    _ = self?.open(path: path, startOver: true)
                                                },
@@ -171,6 +191,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
         hudOverlay.onBack = { [weak self] in self?.closeCurrentVideo() }
         hudOverlay.onSupport = { [weak self] in self?.showSupportDialog() }
+        hudOverlay.onAutoDeleteToggle = { [weak self] in self?.toggleAutoDelete() }
+        // No background service. Due requests are considered only while this
+        // app runs, under its shared idle playback/disk mutation gate.
+        autoDeleteTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            self?.runAutoDeleteIfIdle()
+        }
+        autoDeleteRuleObserver = libraryScanner.$revision.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, let path = self.loadedQueuePath, path == self.currentFilePath else { return }
+                self.refreshAutoDeleteCandidate(path: path, load: self.playbackLoad)
+            }
+        }
         playerView.onSeekRequested = { [weak self] in
             guard let self, !self.applyingSavedSeek else { return }
             self.resumeGate.startUserSeek()
@@ -241,6 +273,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             updaterController = SPUStandardUpdaterController(
                 startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil
             )
+            updaterAvailabilityObservation = updaterController?.updater.observe(\.canCheckForUpdates, options: [.initial, .new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.librarySettingsActions.canCheckForUpdates = self.updaterController?.updater.canCheckForUpdates == true
+                }
+            }
         }
     }
 
@@ -272,9 +310,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let updatesItem = appMenu.addItem(withTitle: "Check for Updates\u{2026}", action: #selector(checkForUpdates), keyEquivalent: "")
         updatesItem.target = self
         updatesItem.image = menuIcon("arrow.triangle.2.circlepath")
-        let supportItem = appMenu.addItem(withTitle: "Buy Me a Coffee\u{2026}", action: #selector(showSupportDialog), keyEquivalent: "")
-        supportItem.target = self
-        supportItem.image = menuIcon("heart")
         appMenu.addItem(.separator())
         let settingsItem = appMenu.addItem(withTitle: "Settings\u{2026}", action: #selector(showSettings), keyEquivalent: ",")
         settingsItem.target = self
@@ -285,9 +320,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let playerItem = appMenu.addItem(withTitle: "Show Player", action: #selector(showLibraryPlayer), keyEquivalent: "")
         playerItem.target = self
         playerItem.image = menuIcon("play.rectangle")
-        let removeItem = appMenu.addItem(withTitle: "Remove Vidp\u{2026}", action: #selector(uninstallApp), keyEquivalent: "")
-        removeItem.target = self
-        removeItem.image = menuIcon("trash")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Vidp", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
@@ -298,8 +330,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         fileMenu.addItem(withTitle: "Open\u{2026}", action: #selector(openDocument), keyEquivalent: "o")
         let rescan = fileMenu.addItem(withTitle: "Rescan Library", action: #selector(rescanLibrary), keyEquivalent: "r")
         rescan.target = self
-        fileMenu.addItem(.separator())
-        fileMenu.addItem(withTitle: "Make Default Player\u{2026}", action: #selector(makeDefaultPlayer), keyEquivalent: "")
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 
@@ -463,20 +493,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
     }
 
-    @objc private func showSettings() {
-        if Self.settingsUsesPlayerPopover(hasCurrentFile: currentFilePath != nil,
-                                           isFileLoaded: hudOverlay?.isFileLoaded == true,
-                                           isMainWindowKey: window != nil && NSApp.keyWindow === window) {
-            hudOverlay.toggleSettingsPopover()
-        } else {
-            showLibrarySettings()
-        }
+    enum SettingsDestination: Equatable { case library, player, unavailable }
+
+    static func settingsDestination(hasCurrentFile: Bool, isFileLoaded: Bool, isPiPActive: Bool) -> SettingsDestination {
+        guard hasCurrentFile else { return .library }
+        // A loaded player owns the HUD Settings. A pending load or PiP must
+        // not be interrupted just to navigate to a settings destination.
+        return isFileLoaded && !isPiPActive ? .player : .unavailable
     }
 
-    /// One Settings command routes to the current playing file's HUD only
-    /// when the actual playback window owns focus.
-    static func settingsUsesPlayerPopover(hasCurrentFile: Bool, isFileLoaded: Bool, isMainWindowKey: Bool) -> Bool {
-        hasCurrentFile && isFileLoaded && isMainWindowKey
+    @objc private func showSettings() {
+        switch Self.settingsDestination(hasCurrentFile: currentFilePath != nil,
+                                        isFileLoaded: hudOverlay?.isFileLoaded == true,
+                                        isPiPActive: isPiPActive) {
+        case .library:
+            showLibrarySettings()
+        case .player:
+            if NSApp.keyWindow !== window { window?.makeKeyAndOrderFront(nil) }
+            hudOverlay.toggleSettingsPopover()
+        case .unavailable:
+            break
+        }
     }
 
     @objc private func libraryVolumeChanged(_ notification: Notification) {
@@ -498,7 +535,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func showLibrarySettings() {
-        librarySettingsWindow.show()
+        guard currentFilePath == nil else { return }
+        homepageView?.showLibrarySettings()
+        window?.makeKeyAndOrderFront(nil)
     }
 
     private func installPlaybackShortcutMonitor() {
@@ -827,6 +866,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
         if menuItem.action == #selector(showSettings) {
             return window != nil && window.attachedSheet == nil && NSApp.modalWindow == nil
+                && Self.settingsDestination(hasCurrentFile: currentFilePath != nil,
+                                            isFileLoaded: hudOverlay?.isFileLoaded == true,
+                                            isPiPActive: isPiPActive) != .unavailable
         }
         if menuItem.action == #selector(toggleMute) {
             menuItem.title = (playerView?.boolProperty("mute") ?? false) ? "Unmute" : "Mute"
@@ -968,19 +1010,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let response = runModalPaused { alert.runModal() }
         switch response {
         case .alertSecondButtonReturn:
-            if let notices = Bundle.main.url(forResource: "LICENSES", withExtension: "md") {
-                NSWorkspace.shared.open(notices)
-            } else if let licenceURL = URL(string: "https://github.com/vidplabs/vidp/blob/main/LICENSES.md") {
-                NSWorkspace.shared.open(licenceURL)
-            }
+            showLicences()
         case .alertThirdButtonReturn:
-            if let sourceURL { NSWorkspace.shared.open(sourceURL) }
+            showSourceCode()
         default:
             break
         }
     }
 
+    private func showLicences() {
+        if let notices = Bundle.main.url(forResource: "LICENSES", withExtension: "md") {
+            NSWorkspace.shared.open(notices)
+        } else if let licenceURL = URL(string: "https://github.com/vidplabs/vidp/blob/main/LICENSES.md") {
+            NSWorkspace.shared.open(licenceURL)
+        }
+    }
+
+    private func showSourceCode() {
+        if let sourceURL = URL(string: "https://github.com/vidplabs/vidp") {
+            NSWorkspace.shared.open(sourceURL)
+        }
+    }
+
     @objc private func checkForUpdates() {
+        guard updaterController?.updater.canCheckForUpdates == true else { return }
         updaterController?.checkForUpdates(nil)
     }
 
@@ -1064,6 +1117,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
         pendingPlaylistFeedback = nil
         currentFilePath = path
+        autoDeleteWitness = LibraryAutoDeleteOpenWitness.capture(path: path)
+        if let witness = autoDeleteWitness {
+            // Withdraw pending deletion immediately on opening this exact
+            // physical version, without requiring the scanner to be idle.
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do { if try await self.libraryScanner.store.autoDeletePlaybackOpened(witness) { self.libraryScanner.publishLibraryItemChange() } }
+                catch { NSLog("vidp: Auto-delete reopen bookkeeping unavailable") }
+            }
+        }
         homepageView.setPlaybackActive(true)
         if advancingPlaylist { playerView.unpause() }
         playerView.load(path: path)
@@ -1097,17 +1160,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                 // Hide the transition: AppKit restores the pre-fullscreen frame
                 // before windowDidExitFullScreen resizes, flashing the wrong size.
                 window.alphaValue = 0
-                let transition = UUID()
-                deferredLibraryReturn = transition
+                let transition = deferredLibraryReturn.begin()
                 window.toggleFullScreen(nil)
                 // Native fullscreen can fail silently. A bounded fallback
                 // restores the Library toolbar and the window's visibility.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                    guard let self, self.deferredLibraryReturn == transition else { return }
-                    if !self.window.styleMask.contains(.fullScreen) {
-                        if self.currentFilePath == nil { self.restoreDeferredLibrarySize() }
-                        self.homepageView.setLibraryFullscreenToolbarSuppressed(false)
+                    guard let self, self.deferredLibraryReturn.isCurrent(transition) else { return }
+                    let isFullscreen = self.window.styleMask.contains(.fullScreen)
+                    if isFullscreen {
+                        self.resumeTrackingFullscreenSpace()
+                    } else if self.currentFilePath == nil {
+                        self.restoreDeferredLibrarySize()
                     }
+                    self.homepageView.setLibraryFullscreenToolbarSuppressed(isFullscreen)
                     self.finishDeferredLibraryReturn()
                 }
             }
@@ -1162,11 +1227,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func finishDeferredLibraryReturn() {
-        deferredLibraryReturn = nil
         let needsLayout = homepageView.hasDeferredLibraryToolbar
         homepageView.finishDeferredLibraryToolbar()
         if needsLayout { homepageView.layoutSubtreeIfNeeded() }
         window.alphaValue = 1
+        deferredLibraryReturn.finish()
     }
 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
@@ -1176,6 +1241,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     // Takes NSWindow, not Notification, or AppKit never calls it — and a mismatch
     // only warns. Kept in the class body so that warning stays the signal.
     func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        // AppKit may report a failed exit while the native animation is
+        // still proceeding to didExit. In that interval the fullscreen bit
+        // can already be clear, but the window has not regained Library size.
+        // A pending Library return must wait for didExit or its watchdog.
+        guard deferredLibraryReturn.maySettleOnFailure else { return }
         let isFullscreen = window.styleMask.contains(.fullScreen)
         if isFullscreen { resumeTrackingFullscreenSpace() }
         homepageView.setLibraryFullscreenToolbarSuppressed(isFullscreen)
@@ -1189,7 +1259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     func windowDidBecomeKey(_ notification: Notification) {
         // A key callback can precede completion of the native fullscreen
         // animation. Keep the toolbar and window hidden until it completes.
-        guard window.alphaValue < 1, deferredLibraryReturn == nil else { return }
+        guard window.alphaValue < 1, deferredLibraryReturn.maySettleOnFailure else { return }
         window.alphaValue = 1
     }
 
@@ -1202,6 +1272,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     private func resetPlaybackLoad(startOver: Bool = false) {
         playbackLoad = UUID()
+        autoDeleteCandidateRefresh = UUID()
+        autoDeleteCandidate = nil
+        autoDeleteWitness = nil
+        hudOverlay?.autoDeleteEnabled = nil
         resumeGate = PlaybackResumeGate(startOver: startOver)
         applyingSavedSeek = false
         chosenTracks.removeAll()
@@ -1219,7 +1293,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         guard let position = reachedEnd ? duration : playerView?.doubleProperty("time-pos"),
               position.isFinite, position >= 0 else { return }
         savedQueuePositions[path] = min(position, duration)
-        playbackLibrary.savePosition(path: path, position: position, duration: duration)
+        // Notify only after an actual committed canonical watched transition
+        // or a checkpoint releasing a persisted replay/cancel suppression.
+        // Unchanged periodic progress does not revalidate the whole Library.
+        playbackLibrary.savePosition(path: path, position: position, duration: duration) { [weak self] in
+            Task { @MainActor in await self?.libraryScanner.refreshAutoDeleteEligibility(afterCheckpoint: true) }
+        }
     }
 
     private func saveTrack(property: String, id: Int) {
@@ -1285,6 +1364,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
     }
 
+    // MARK: - Auto-delete after watching (explicit per-file/series opt-in)
+
+    private func refreshAutoDeleteCandidate(path: String, load: UUID) {
+        guard let witness = autoDeleteWitness else { return }
+        let refresh = UUID()
+        autoDeleteCandidateRefresh = refresh
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let candidate = try? await self.libraryScanner.store.autoDeleteCandidate(path: path)
+            guard self.autoDeleteCandidateRefresh == refresh, self.playbackLoad == load, self.loadedQueuePath == path,
+                  self.playerView.actualPlaybackPath == path else { return }
+            let verified = candidate.flatMap { $0.matches(witness) ? $0 : nil }
+            self.autoDeleteCandidate = verified
+            self.hudOverlay.autoDeleteEnabled = verified?.enabled
+        }
+    }
+
+    private func toggleAutoDelete() {
+        guard !autoDeleteTogglePending, let candidate = autoDeleteCandidate,
+              let path = loadedQueuePath, path == currentFilePath,
+              playerView.actualPlaybackPath == path else { return }
+        let load = playbackLoad
+        autoDeleteTogglePending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.autoDeleteTogglePending = false }
+            do {
+                // The same master-gated, identity-verified store is used by
+                // both playback and detail screens. No per-item modal/pause.
+                if candidate.enabled {
+                    try await self.libraryScanner.store.disableAutoDelete(candidate)
+                } else {
+                    try await self.libraryScanner.store.enableAutoDelete(candidate)
+                }
+                self.libraryScanner.publishLibraryItemChange()
+                guard self.playbackLoad == load, self.loadedQueuePath == path,
+                      self.currentFilePath == path else { return }
+                self.hudOverlay.showStateFeedback(candidate.enabled ? "Auto-delete disabled"
+                    : "Auto-delete enabled for this \(candidate.isSeries ? "series" : "movie")", symbol: "trash")
+                self.refreshAutoDeleteCandidate(path: path, load: load)
+            } catch {
+                NSLog("vidp: Auto-delete operation unavailable: %@", error.localizedDescription)
+                guard self.playbackLoad == load, self.loadedQueuePath == path else { return }
+                self.hudOverlay.showStateFeedback("Auto-delete unavailable", symbol: "exclamationmark.triangle")
+                self.refreshAutoDeleteCandidate(path: path, load: load)
+            }
+        }
+    }
+
+    private func presentAutoDeleteError(_ error: Error) {
+        NSLog("vidp: Auto-delete operation unavailable: %@", error.localizedDescription)
+        // This reports an idle scheduler's actual disk/cleanup warning, not
+        // per-item opt-in. Never interrupt an active playback session.
+        guard currentFilePath == nil, let window, window.isVisible, window.attachedSheet == nil else { return }
+        NSAlert(error: error).beginSheetModal(for: window)
+    }
+
+    private func runAutoDeleteIfIdle() {
+        guard !autoDeleteWorking, !waitingForPlaybackFlush, currentFilePath == nil, !libraryScanner.isScanning else { return }
+        autoDeleteWorking = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.autoDeleteWorking = false }
+            // Reconcile persisted eligibility at startup or when it changes,
+            // without waking every enrolled file on an unchanged idle tick.
+            // Default-off or no due work must never gate ordinary playback.
+            guard (try? await self.libraryScanner.pollAutoDelete()) == true,
+                  self.currentFilePath == nil, !self.libraryScanner.isScanning,
+                  !self.waitingForPlaybackFlush, self.homepageView.beginAutomaticDiskAction() else { return }
+            self.libraryScanner.setAutoDeleteExecuting(true)
+            defer { self.libraryScanner.setAutoDeleteExecuting(false); self.homepageView.endAutomaticDiskAction() }
+            await withCheckedContinuation { continuation in self.playbackLibrary.flush { continuation.resume() } }
+            guard self.currentFilePath == nil, !self.libraryScanner.isScanning, !self.waitingForPlaybackFlush else { return }
+            do {
+                let result = try await self.libraryScanner.store.processAutoDeleteDue()
+                if result.changed {
+                    self.queueProgress.removePermanentlyDeleted(paths: result.deletedPaths)
+                    self.libraryScanner.setAutoDeleteExecuting(false)
+                    self.libraryScanner.publishLibraryItemChange()
+                }
+                if !result.warnings.isEmpty {
+                    self.presentAutoDeleteError(NSError(domain: "Vidp.AutoDelete", code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: result.warnings.joined(separator: "\n")]))
+                }
+            } catch { NSLog("vidp: Auto-delete scheduler deferred (\(type(of: error)))") }
+        }
+    }
+
     private func saveVolume() {
         guard let playerView else { return }
         if let vol = playerView.doubleProperty("volume") {
@@ -1307,6 +1474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         if waitingForPlaybackFlush { return .terminateLater }
         savePosition()
         positionTimer?.invalidate()
+        autoDeleteTimer?.invalidate()
         waitingForPlaybackFlush = true
         let finish: () -> Void = { [weak self, weak sender] in
             guard let self, self.waitingForPlaybackFlush else { return }
@@ -1327,6 +1495,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     func applicationWillTerminate(_ notification: Notification) {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         spaceChangeTimer?.invalidate()
+        autoDeleteTimer?.invalidate()
         if let playbackShortcutMonitor {
             NSEvent.removeMonitor(playbackShortcutMonitor)
             self.playbackShortcutMonitor = nil
@@ -1498,6 +1667,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         lastPlaybackDuration = playerView.doubleProperty("duration")
         restorePlayback(for: path)
         hudOverlay.setFileLoaded(true)
+        refreshAutoDeleteCandidate(path: path, load: playbackLoad)
         hudOverlay.refreshTrackButtons()
         if reopenQueueAfterLoad {
             reopenQueueAfterLoad = false
@@ -1554,4 +1724,21 @@ final class PlaybackMenu: NSMenu {
         }
         return super.performKeyEquivalent(with: event)
     }
+}
+
+/// The native failure and key callbacks are not evidence of a completed
+/// fullscreen-to-Library transition. Keep its token through restoration and
+/// layout; a stale watchdog cannot settle a later transition.
+struct LibraryFullscreenReturnGate {
+    private var token: UUID?
+    var maySettleOnFailure: Bool { token == nil }
+
+    mutating func begin() -> UUID {
+        let next = UUID()
+        token = next
+        return next
+    }
+
+    func isCurrent(_ candidate: UUID) -> Bool { token == candidate }
+    mutating func finish() { token = nil }
 }

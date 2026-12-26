@@ -417,7 +417,9 @@ private struct LibraryContinueWatchingMenu: View {
     var portraitStyle = false
     var onMenuOpen: (Bool) -> Void = { _ in }
     var heroStyle = false
+    var detailHero = false
     @State private var presenter = LibraryNativeItemMenuPresenter()
+    @State private var loadingMenu = false
     @Environment(\.libraryItemActionRouting) private var routing
     @FocusState private var menuFocused: Bool
     @Environment(\.colorScheme) private var scheme
@@ -436,8 +438,23 @@ private struct LibraryContinueWatchingMenu: View {
 
     private var menuButton: some View {
         Button {
+            guard !loadingMenu else { return }
             onMenuOpen(true)
             if let selection, let routing, let context = routing.context(selection) {
+                if detailHero {
+                    loadingMenu = true
+                    Task { @MainActor in
+                        defer { loadingMenu = false; onMenuOpen(false) }
+                        let candidate = await routing.detailAutoDeleteCandidate(selection)
+                        guard let current = routing.context(selection) else { return }
+                        let commands = candidate.map { LibraryItemActionContext.detailHeroCommands(current.commands, isSeries: $0.isSeries, enabled: $0.enabled) } ?? current.commands
+                        presenter.open(commands) { action in
+                            if action == .autoDelete, let candidate { routing.toggleDetailAutoDelete(selection, candidate) }
+                            else { routing.perform(selection, action) }
+                        }
+                    }
+                    return
+                }
                 presenter.open(context.commands) { routing.perform(selection, $0) }
             } else {
                 let legacy: [LibraryItemMenuCommand] = portraitActionTitle.map { [.init(.toggleWatched, $0)] }
@@ -615,11 +632,12 @@ struct LibraryHeroWatchedTarget: Equatable {
 struct LibraryHeroWatchedMenu: View {
     let target: LibraryHeroWatchedTarget
     let markWatched: ([Int64], Bool) -> Void
+    var detailHero = false
 
     var body: some View {
         LibraryContinueWatchingMenu(title: target.title, select: { _ in
             markWatched(target.ids, target.nextWatched)
-        }, portraitActionTitle: target.actionTitle, selection: target.ids.first.map { .video($0) }, heroStyle: true)
+        }, portraitActionTitle: target.actionTitle, selection: target.ids.first.map { .video($0) }, heroStyle: true, detailHero: detailHero)
     }
 }
 
@@ -722,7 +740,7 @@ struct LibraryHeroPlaybackControls: View {
                                                 select: { action in updateContinueWatching(entry.target(for: action), action) },
                                                 selection: LibraryItemSelection(entry), heroStyle: true)
                 } else if let watchedTarget, let markWatched {
-                    LibraryHeroWatchedMenu(target: watchedTarget, markWatched: markWatched)
+                    LibraryHeroWatchedMenu(target: watchedTarget, markWatched: markWatched, detailHero: detailHero)
                 }
             }
         }

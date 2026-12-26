@@ -253,6 +253,105 @@ final class LibraryV2BrowseTests: XCTestCase {
         XCTAssertEqual(hosting.frame.height, expected.height, accuracy: 1)
     }
 
+    @MainActor
+    func testPinnedSearchAndTitleFilterRetainEditorThroughNativeKeystrokes() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("QA Media")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for i in 1...12 {
+            try Data(repeating: UInt8(i), count: 1_100_000 + i).write(to: folder.appendingPathComponent("Alpha Film \(i) (2024).mkv"))
+        }
+        let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite"))
+        try await store.add(folder); _ = try await store.scan()
+        let scanner = LibraryScanActions(store: store)
+        let registered = try await store.folders()
+        let folderID = try XCTUnwrap(registered.first?.id)
+        func fields(_ view: NSView) -> [NSTextField] {
+            (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap { fields($0) }
+        }
+        for chrome: LibraryBrowseChromePolicy in [.system, .classic] {
+            for destination: LibraryDestination in [.search, .movies, .tvShows, .otherVideos, .folder(folderID), .recentlyAdded] {
+                let shell = LibraryWindowShellView(playerContainer: NSView(), scanner: scanner,
+                    initialDestination: destination, browseChromePolicy: chrome) { _ in XCTFail("Typing cannot play") }
+                let window = NSWindow(contentRect: NSRect(origin: .zero, size: LibraryHomeLayout.windowSize),
+                    styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false; window.titleVisibility = .hidden; window.titlebarAppearsTransparent = true
+                window.contentView = shell; window.setContentSize(LibraryHomeLayout.windowSize)
+                window.alphaValue = 0; window.orderBack(nil)
+                defer { window.close() }
+                func settle() async throws { for _ in 0..<5 { shell.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(30)) } }
+                try await settle()
+                let placeholder = destination == .search ? "Search titles, folders, and filenames" : destination.titleFilterPlaceholder
+                func currentField() throws -> NSTextField { try XCTUnwrap(fields(shell).first { $0.isEditable && $0.placeholderString == placeholder }) }
+                let field = try currentField()
+                let chromeView = try XCTUnwrap(window.contentView?.superview)
+                let center = field.convert(NSPoint(x: field.bounds.midX, y: field.bounds.midY), to: chromeView.superview)
+                XCTAssertTrue(chromeView.hitTest(center) === field || chromeView.hitTest(center)?.isDescendant(of: field) == true)
+                XCTAssertTrue(window.makeFirstResponder(field))
+                let startingEditor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+                func sendKey(_ key: String, _ code: UInt16) throws {
+                    let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                        windowNumber: window.windowNumber, context: nil, characters: key, charactersIgnoringModifiers: key,
+                        isARepeat: false, keyCode: code))
+                    window.sendEvent(event)
+                }
+                for (key, code, expected) in [("a", UInt16(0), "a"), ("l", 37, "al"), ("p", 35, "alp"),
+                                              ("x", 7, "alpx"), ("\u{7f}", 51, "alp"), ("\u{7f}", 51, "al"),
+                                              ("\u{7f}", 51, "a"), ("\u{7f}", 51, ""), ("a", 0, "a")] {
+                    try sendKey(key, code)
+                    try await settle()
+                    let current = try currentField()
+                    let editor = current.currentEditor() as? NSTextView
+                    print("Header edit \(destination): expected \(expected), value \(current.stringValue), editing \(editor != nil)")
+                    XCTAssertEqual(current.stringValue, expected)
+                    XCTAssertTrue(current === field, "Query updates must not recreate the pinned header field")
+                    XCTAssertTrue(editor === startingEditor && window.firstResponder === startingEditor, "Actual field editing must survive the results changing")
+                }
+                // Clear X when the visible results are empty. Dispatch a
+                // native click, not a direct assignment to the model.
+                try sendKey("x", 7); try await settle()
+                let filter = try currentField()
+                XCTAssertEqual(filter.stringValue, "ax")
+                let clearPoint: NSPoint
+                if let searchField = filter as? NSSearchField, let cell = searchField.cell as? NSSearchFieldCell {
+                    let rect = cell.cancelButtonRect(forBounds: searchField.bounds)
+                    clearPoint = searchField.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
+                } else {
+                    // Native global field ends immediately before its 12pt
+                    // spacing and the clear icon in the Search capsule.
+                    let rect = filter.convert(filter.bounds, to: nil)
+                    clearPoint = NSPoint(x: rect.maxX + LibrarySpacing.controlGap + 8, y: rect.midY)
+                }
+                func mouseEvent(_ type: NSEvent.EventType, at point: NSPoint) throws -> NSEvent {
+                    try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                        windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+                }
+                let clearHit = try XCTUnwrap(chromeView.hitTest(chromeView.superview?.convert(clearPoint, from: nil) ?? clearPoint))
+                XCTAssertTrue(clearHit === shell || clearHit.isDescendant(of: shell))
+                print("Clear hit \(destination): \(type(of: clearHit)), point \(clearPoint), key window \(window.isKeyWindow)")
+                if let nativeButton = clearHit as? NSButton {
+                    // Native clear target (not the search model) owns the action.
+                    nativeButton.performClick(nil)
+                } else {
+                    // An invisible test window can become key within its own
+                    // process without activating another app or showing UI.
+                    window.makeKey()
+                    try await settle()
+                    print("Global Search offscreen key=\(window.isKeyWindow), AX=\(String(describing: window.accessibilityHitTest(window.convertPoint(toScreen: clearPoint))))")
+                    NSApp.postEvent(try mouseEvent(.leftMouseUp, at: clearPoint), atStart: true)
+                    window.sendEvent(try mouseEvent(.leftMouseDown, at: clearPoint))
+                    window.sendEvent(try mouseEvent(.leftMouseUp, at: clearPoint))
+                }
+                try await settle()
+                XCTAssertEqual(try currentField().stringValue, "", "Clear button must reopen the full result list")
+                XCTAssertTrue(window.makeFirstResponder(try currentField()))
+                try sendKey("a", 0); try await settle()
+                XCTAssertEqual(try currentField().stringValue, "a", "Refocus after clearing must accept native keystrokes")
+            }
+        }
+    }
+
     func testSearchUsesOnlyKnownLocalTitlesPathsAndFolderNames() {
         let origin = "My Local Shows"
         let title = "Pilot"
@@ -285,8 +384,48 @@ final class LibraryV2BrowseTests: XCTestCase {
                                                            relativePath: "A.mkv", folderName: "External Movies"))
     }
 
+    @MainActor
+    func testFolderAndSearchHeadersUseEqualNativeLayoutGaps() throws {
+        for (destination, hasFeedback) in [(LibraryDestination.folder(42), false), (.folder(42), true), (.search, false)] {
+            // This is the actual browse layout used by folder and search routes, with
+            // fixed synthetic blocks in place of the real header/banner/grid.
+            let host = NSHostingView(rootView: LibraryBrowseLayout(spacing: LibraryV2BrowsePresentation.headerGap(for: destination)) {
+                VStack(spacing: LibrarySpacing.headingGap) {
+                    Color.red.frame(height: 20)
+                    if hasFeedback { Color.green.frame(height: 12) }
+                }
+            } content: {
+                Color.blue.frame(height: 20)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }.background(Color.black).environment(\.colorScheme, .dark))
+            host.frame = CGRect(x: 0, y: 0, width: 300, height: 180)
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            var marks: [(first: Int, last: Int)] = []
+            for y in 0..<bitmap.pixelsHigh {
+                guard let color = bitmap.colorAt(x: bitmap.pixelsWide / 2, y: y)?.usingColorSpace(.deviceRGB),
+                      max(color.redComponent, color.greenComponent, color.blueComponent) > 0.5 else { continue }
+                if let last = marks.last, y == last.last + 1 { marks[marks.count - 1].last = y }
+                else { marks.append((y, y)) }
+            }
+            XCTAssertEqual(marks.count, hasFeedback ? 3 : 2)
+            let scale = CGFloat(bitmap.pixelsHigh) / host.bounds.height
+            XCTAssertEqual(CGFloat(try XCTUnwrap(marks.first).first) / scale, 16, accuracy: 1)
+            for (before, after) in zip(marks, marks.dropFirst()) {
+                XCTAssertEqual(CGFloat(after.first - before.last - 1) / scale, 16, accuracy: 1,
+                               "Search and folder headers and the optional scan banner have 16pt native gaps")
+            }
+        }
+    }
+
     func testContractCopyAndKnownCounts() {
         XCTAssertEqual(LibraryV2BrowsePresentation.topInset, 16)
+        XCTAssertEqual(LibraryV2BrowsePresentation.headerGap(for: .folder(42)), 16)
+        XCTAssertEqual(LibraryV2BrowsePresentation.headerGap(for: .folder(43)), 16)
+        XCTAssertEqual(LibraryV2BrowsePresentation.headerGap(for: .search), 16)
+        XCTAssertEqual(LibraryV2BrowsePresentation.headerGap(for: .movies), 16)
+        XCTAssertEqual(LibrarySpacing.sectionGap, 36, "Folder header and scan banner spacing must not change section spacing elsewhere")
         XCTAssertEqual(LibraryV2BrowsePresentation.matchCount(0), "0 matches")
         XCTAssertEqual(LibraryV2BrowsePresentation.matchCount(1), "1 match")
         XCTAssertEqual(LibraryV2BrowsePresentation.matchCount(12), "12 matches")

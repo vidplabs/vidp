@@ -8,23 +8,15 @@ import VidpLibrary
 @testable import Vidp
 
 final class LibraryV2SettingsTests: XCTestCase {
-    func testExactV2SettingsMeasurementsAndScreenClamps() {
-        XCTAssertEqual(LibrarySettingsLayout.width, 570)
-        XCTAssertEqual(LibrarySettingsLayout.minimumWidth, 485)
-        XCTAssertEqual(LibrarySettingsLayout.contentInset, 22)
-        XCTAssertEqual(LibrarySettingsLayout.sectionGap, 18)
-        XCTAssertEqual(LibrarySettingsLayout.folderRowGap, 10)
-        XCTAssertEqual(LibrarySettingsLayout.folderRowHorizontalInset, 14)
-        XCTAssertEqual(LibrarySettingsLayout.folderRowVerticalInset, 10)
-        XCTAssertEqual(LibrarySettingsLayout.folderRowMinimumHeight, 48)
-        XCTAssertEqual(LibrarySettingsLayout.folderActionSize, 28)
-        XCTAssertEqual(LibrarySettingsLayout.suggestionRowGap, 8)
-        XCTAssertEqual(LibrarySettingsLayout.fittingHeight(content: 300, available: 900), 340)
-        XCTAssertEqual(LibrarySettingsLayout.fittingHeight(content: 420.4, available: 900), 421)
-        XCTAssertEqual(LibrarySettingsLayout.fittingHeight(content: 800, available: 900), 640)
-        XCTAssertEqual(LibrarySettingsLayout.fittingHeight(content: 800, available: 500), 500)
-        XCTAssertEqual(LibrarySettingsLayout.fittingHeight(content: 800, available: 300), 300)
-        XCTAssertEqual(LibrarySettingsLayout.initialContentSize(height: 420, available: CGSize(width: 510, height: 700)), CGSize(width: 510, height: 420))
+    func testExactEmbeddedSettingsMeasurements() {
+        XCTAssertEqual(LibraryEmbeddedSettingsLayout.horizontalInset, 40)
+        XCTAssertEqual(LibraryEmbeddedSettingsLayout.compactInset, 24)
+        XCTAssertEqual(LibraryEmbeddedSettingsLayout.verticalInset, 24)
+        XCTAssertEqual(LibraryEmbeddedSettingsLayout.sectionGap, 28)
+        XCTAssertEqual(LibraryEmbeddedSettingsLayout.headingGap, 10)
+        XCTAssertEqual(LibraryEmbeddedSettingsLayout.rowHorizontalInset, 16)
+        XCTAssertEqual(LibraryEmbeddedSettingsLayout.rowVerticalInset, 12)
+        XCTAssertEqual(LibraryEmbeddedSettingsLayout.radius, 12)
     }
 
     @MainActor
@@ -203,202 +195,349 @@ final class LibraryV2SettingsTests: XCTestCase {
     }
 
     @MainActor
-    func testNativeSettingsLoadsAndFitsEmptyOneAndLongFolderLists() async throws {
-        guard let screen = NSScreen.main else { throw XCTSkip("Native sizing requires a display") }
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite"))
-        for count in [0, 1, 16] {
-            let folders = try await store.folders()
-            for index in folders.count..<count {
-                let folder = root.appendingPathComponent("QA Folder \(index + 1)")
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                try await store.add(folder)
-            }
-            let controller = LibrarySettingsWindow(scanner: LibraryScanActions(store: store), suggestedPlaces: {
-                ["QA Downloads", "QA Desktop", "QA Movies"].map { root.appendingPathComponent($0) }
-            })
-            let window = try XCTUnwrap(controller.window)
-            let view = try XCTUnwrap(window.contentView)
-            window.alphaValue = 0
-            await controller.prepareForPresentation()
-            let initialFrame = window.contentRect(forFrameRect: window.frame).size
-            window.orderBack(nil)
-            defer { window.close() }
-            for _ in 0..<30 {
-                try await Task.sleep(for: .milliseconds(40))
-                view.layoutSubtreeIfNeeded()
-            }
-            let available = window.contentRect(forFrameRect: (window.screen ?? screen).visibleFrame).size
-            let cap = min(LibrarySettingsLayout.maximumHeight, available.height)
-            let height = view.bounds.height
-            let measured = try XCTUnwrap(controller.measuredNaturalHeight)
-            XCTAssertEqual(height, LibrarySettingsLayout.fittingHeight(content: measured, available: available.height), accuracy: 1)
-            XCTAssertEqual(height, initialFrame.height, accuracy: 1, "First order uses actual loaded content height")
-
-            XCTAssertEqual(view.bounds.width, min(LibrarySettingsLayout.width, available.width), accuracy: 1)
-            XCTAssertGreaterThanOrEqual(height, min(LibrarySettingsLayout.minimumHeight, cap) - 1)
-            XCTAssertLessThanOrEqual(height, cap + 1)
-            if count == 16 {
-                XCTAssertEqual(height, cap, accuracy: 1)
-            } else if cap > 590 {
-                XCTAssertLessThan(height, cap)
-            }
-
-            if count == 1 { inspectNativeFolderActions(in: view, window: window) }
-            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-            view.cacheDisplay(in: view.bounds, to: bitmap)
-            let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-            XCTAssertGreaterThan(data.count, 1000)
-            if let path = ProcessInfo.processInfo.environment["VIDP_DESIGN_QA_DIR"] {
-                try data.write(to: URL(fileURLWithPath: path).appendingPathComponent("settings-v2-\(count)-folders.png"))
-            }
-            print("V2 Settings QA: \(count) folders, \(view.bounds.width) × \(height), cap \(cap)")
-        }
-    }
-
-    @MainActor
-    func testNativeSettingsRefitsAfterFolderChangesInSameWindow() async throws {
-        guard let screen = NSScreen.main else { throw XCTSkip("Native sizing requires a display") }
+    func testNativeEmbeddedSettingsLoadsEmptyOneAndLongFolderListsInFixedViewport() async throws {
+        guard NSScreen.main != nil else { throw XCTSkip("Native layout requires a display") }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite"))
         let scanner = LibraryScanActions(store: store)
-        let controller = LibrarySettingsWindow(scanner: scanner, suggestedPlaces: { [] })
-        let window = try XCTUnwrap(controller.window)
-        let view = try XCTUnwrap(window.contentView)
-        window.alphaValue = 0
-        window.orderBack(nil)
-        defer { window.close() }
-        func awaitFit(after generation: UUID? = nil, folders: Set<Int64>,
-                      entries: Set<LibraryFolderStore.VisibilityEntry.ID> = [], overrides: Set<String> = [],
-                      width: CGFloat? = nil, heightMatches: (CGFloat) -> Bool = { _ in true }) async throws {
-            // Wait for the actual expected rows, a fresh native measurement
-            // of that generation and the live scroll document. A stale old
-            // height is never sufficient merely because the viewport fits it.
-            let deadline = ContinuousClock.now + .seconds(20)
-            while ContinuousClock.now < deadline {
-                view.layoutSubtreeIfNeeded()
-                let state = controller.visibilityFitState
-                let available = window.contentRect(forFrameRect: (window.screen ?? screen).visibleFrame).size.height
-                if generation.map({ state.generation != $0 }) ?? true,
-                   state.loaded, !state.refreshing, !state.failed, !state.counting,
-                   state.folders == folders, state.entries == entries, state.overrides == overrides,
-                   state.measuredGeneration == state.generation,
-                   let measuredWidth = state.measuredWidth,
-                   abs(measuredWidth - view.bounds.width) <= 1,
-                   width.map({ abs($0 - view.bounds.width) <= 1 }) ?? true,
-                   let natural = controller.measuredNaturalHeight,
-                   let document = scrollView(in: view)?.documentView,
-                   abs(document.bounds.height - natural) <= 1,
-                   heightMatches(natural),
-                   abs(view.bounds.height - LibrarySettingsLayout.fittingHeight(content: natural, available: available)) <= 1 {
-                    print("Settings settled generation \(state.generation), folders \(state.folders.count), entries \(state.entries.count), overrides \(state.overrides.count), natural \(natural), actual \(view.bounds.height)")
-                    return
-                }
-                try await Task.sleep(for: .milliseconds(40))
+        let fixture = EmbeddedSettingsFixture(scanner: scanner, size: CGSize(width: 1000, height: 600), suggestions: {
+            ["QA Downloads", "QA Desktop", "QA Movies"].map { root.appendingPathComponent($0) }
+        })
+        defer { fixture.window.close() }
+        await fixture.load()
+        var previousHeight: CGFloat = 0
+        for count in [0, 1, 16] {
+            let existing = try await store.folders()
+            for index in existing.count..<count {
+                let folder = root.appendingPathComponent("QA Folder \(index + 1)")
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try await store.add(folder)
             }
-            let state = controller.visibilityFitState
-            XCTFail("Settings did not settle: generation \(state.generation), measured \(String(describing: state.measuredGeneration)), previous \(String(describing: generation)), loaded \(state.loaded), refreshing \(state.refreshing), counting \(state.counting), failed \(state.failed), folders \(state.folders) expected \(folders), entries \(state.entries) expected \(entries), overrides \(state.overrides) expected \(overrides), natural \(String(describing: controller.measuredNaturalHeight)), viewport \(view.bounds.size), document \(String(describing: scrollView(in: view)?.documentView?.bounds.size))")
-            throw CocoaError(.featureUnsupported)
+            let ids = Set(try await store.folders().map(\.id))
+            let generation = fixture.data.generation
+            if count > 0 { scanner.publishLibraryItemChange() }
+            let height = try await fixture.awaitDocument(after: count > 0 ? generation : nil, folders: ids) {
+                count == 0 || $0 > previousHeight + 20
+            }
+            XCTAssertGreaterThanOrEqual(height, previousHeight)
+            if count == 16 {
+                let scroll = try XCTUnwrap(fixture.scrollViews.first)
+                XCTAssertGreaterThan(height, scroll.contentView.bounds.height + 100,
+                    "All real folders remain reachable through the single right-pane scroll")
+            }
+            if count == 1 { inspectNativeFolderActions(in: fixture.view, window: fixture.window) }
+            try fixture.capture("settings-embedded-\(count)-folders.png")
+            previousHeight = height
+            print("Embedded Settings QA: \(count) folders, viewport \(fixture.view.bounds.size), scroll document height \(height)")
         }
-        func assertFits() throws {
-            let available = window.contentRect(forFrameRect: (window.screen ?? screen).visibleFrame).size
-            let measured = try XCTUnwrap(controller.measuredNaturalHeight)
-            XCTAssertEqual(view.bounds.height, LibrarySettingsLayout.fittingHeight(content: measured, available: available.height), accuracy: 1)
-            print("Settings fit natural \(measured), actual \(view.bounds.size), frame \(window.frame)")
+    }
+
+    @MainActor
+    func testNativeSettingsFormFillsAvailablePaneWithinExistingMargins() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scanner = LibraryScanActions(store: LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite")))
+        for (width, compact) in [(1000.0, false), (1280.0, false), (530.0, true)] {
+            let fixture = EmbeddedSettingsFixture(scanner: scanner, size: CGSize(width: width, height: 460), compact: compact)
+            defer { fixture.window.close() }
+            fixture.window.appearance = NSAppearance(named: .darkAqua)
+            await fixture.load()
+            _ = try await fixture.awaitDocument(folders: [])
+            try fixture.scrollAndCapture("settings-full-width-\(Int(width)).png", fraction: 0)
+            let bitmap = try XCTUnwrap(fixture.view.bitmapImageRepForCachingDisplay(in: fixture.view.bounds))
+            fixture.view.cacheDisplay(in: fixture.view.bounds, to: bitmap)
+            let scale = CGFloat(bitmap.pixelsWide) / fixture.view.bounds.width
+            let inset = compact ? LibraryEmbeddedSettingsLayout.compactInset : LibraryEmbeddedSettingsLayout.horizontalInset
+            let scroll = try XCTUnwrap(fixture.scrollViews.first)
+            // A legacy non-overlay scrollbar consumes horizontal space. Sample
+            // the actual native clip viewport rather than the host's right edge.
+            let viewport = fixture.view.convert(scroll.contentView.bounds, from: scroll.contentView)
+            func color(_ x: CGFloat, _ y: CGFloat) throws -> NSColor {
+                try XCTUnwrap(bitmap.colorAt(x: Int(x*scale), y: Int(y*scale))?.usingColorSpace(.deviceRGB))
+            }
+            func distance(_ a: NSColor, _ b: NSColor) -> CGFloat {
+                max(abs(a.redComponent-b.redComponent), abs(a.greenComponent-b.greenComponent), abs(a.blueComponent-b.blueComponent))
+            }
+            // Sample the blank side insets of the first General group, not
+            // text or buttons. Both sides must be the same group surface;
+            // both outer margins must remain the same canvas.
+            let left = try color(viewport.minX + inset + 8, 80)
+            let right = try color(viewport.maxX - inset - 8, 80)
+            let marginLeft = try color(viewport.minX + inset / 2, 80)
+            let marginRight = try color(viewport.maxX - inset / 2, 80)
+            XCTAssertLessThan(distance(left, right), 0.008, "Group fills entire pane width \(width)")
+            XCTAssertLessThan(distance(marginLeft, marginRight), 0.008, "Outer margins remain equal")
+            XCTAssertGreaterThan(distance(left, marginLeft), 0.012, "Sample detects the actual group surface")
         }
-        func scrollView(in view: NSView) -> NSScrollView? {
-            if let native = view as? NSScrollView { return native }
-            return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+    }
+
+    @MainActor
+    func testSettingsSeparatedRowsInsertExactlyOnePointBetweenEntries() throws {
+        struct FixtureRow: Identifiable { let id: Int }
+        for count in [1, 2, 3] {
+            let items = (0..<count).map(FixtureRow.init(id:))
+            let host = NSHostingView(rootView: LibrarySettingsSeparatedRows(items: items) { _ in
+                Color(red: 1, green: 0, blue: 0).frame(height: 20)
+            }.frame(width: 200))
+            host.frame.size = host.fittingSize
+            host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(host.fittingSize.height, CGFloat(count * 20 + count - 1), accuracy: 0.5)
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            var redBands = 0, wasRed = false
+            for y in 0..<bitmap.pixelsHigh {
+                let color = try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: y)?.usingColorSpace(.deviceRGB))
+                let red = color.redComponent > 0.7 && color.redComponent - color.greenComponent > 0.4 && color.redComponent - color.blueComponent > 0.4
+                if red && !wasRed { redBands += 1 }
+                wasRed = red
+                if y == 0 || y == bitmap.pixelsHigh - 1 {
+                    XCTAssertTrue(red, "No leading or trailing divider")
+                }
+            }
+            XCTAssertEqual(redBands, count)
         }
-        try await awaitFit(folders: [])
-        try assertFits()
-        let emptyHeight = view.bounds.height
-        let initialTop = window.frame.maxY
+    }
+
+    @MainActor
+    func testNativeEmbeddedSettingsRefreshesAndScrollsWithoutResizingHost() async throws {
+        guard NSScreen.main != nil else { throw XCTSkip("Native layout requires a display") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite"))
+        let scanner = LibraryScanActions(store: store)
+        let suggestion = root.appendingPathComponent("QA Suggested Folder")
+        try FileManager.default.createDirectory(at: suggestion, withIntermediateDirectories: true)
+        let fixture = EmbeddedSettingsFixture(scanner: scanner, suggestions: { [suggestion] },
+            appActions: LibrarySettingsAppActions(canCheckForUpdates: true, canManageAppBundle: true,
+                version: "0.0-test", build: "QA"))
+        defer { fixture.window.close() }
+        await fixture.load()
+        let emptyHeight = try await fixture.awaitDocument(folders: [])
+        let originalFrame = fixture.window.frame
 
         let folder = root.appendingPathComponent(Array(repeating: "SyntheticLongFolder", count: 6).joined(separator: " "))
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        for (index, name) in ["Hidden Example (2024).mkv", "Ignored Example (2024).mkv", "Other Example (2024).mkv"].enumerated() {
+        for (index, name) in ["Hidden Example One (2024).mkv", "Hidden Example Two (2024).mkv", "Ignored Example One (2024).mkv", "Ignored Example Two (2024).mkv", "Other Example One (2024).mkv", "Other Example Two (2024).mkv"].enumerated() {
             try Data(repeating: UInt8(index + 1), count: 1_100_000 + index).write(to: folder.appendingPathComponent(name))
         }
         try await store.add(folder)
         _ = try await store.scan()
         let folderIDs = Set(try await store.folders().map(\.id))
-        let folderGeneration = controller.visibilityFitState.generation
+        let folderGeneration = fixture.data.generation
         scanner.publishLibraryItemChange()
-        try await awaitFit(after: folderGeneration, folders: folderIDs) { $0 > emptyHeight }
-        try assertFits()
-        let oneHeight = view.bounds.height
+        let oneHeight = try await fixture.awaitDocument(after: folderGeneration, folders: folderIDs) { $0 > emptyHeight + 20 }
         XCTAssertGreaterThan(oneHeight, emptyHeight)
-        XCTAssertEqual(window.frame.maxY, initialTop, accuracy: 1)
-        let indexed = try await store.indexedVideos()
-        let hidden = try XCTUnwrap(indexed.first { $0.title.contains("Hidden") })
-        let ignored = try XCTUnwrap(indexed.first { $0.title.contains("Ignored") })
-        let other = try XCTUnwrap(indexed.first { $0.title.contains("Other") })
-        _ = try await store.setLibraryHidden(.video(hidden.id), hidden: true)
-        _ = try await store.setUserIgnored(mediaID: ignored.id, ignored: true)
-        let override = try await store.markNotMovieOrShow(.video(other.id))
-        let overrideID = try XCTUnwrap(override).id
-        let entries = try await store.libraryVisibilityEntries()
-        XCTAssertEqual(entries.count, 2)
-        let visibilityGeneration = controller.visibilityFitState.generation
-        scanner.publishLibraryItemChange()
-        try await awaitFit(after: visibilityGeneration, folders: folderIDs, entries: Set(entries.map(\.id)), overrides: [overrideID]) { $0 > oneHeight }
-        try assertFits()
-        let visibilityHeight = view.bounds.height
-        XCTAssertGreaterThan(visibilityHeight, oneHeight, "Actual Hidden/Ignored/Other rows grow the same panel")
-        let restoreGeneration = controller.visibilityFitState.generation
-        for entry in entries { _ = try await scanner.restoreItemVisibility(entry.id) }
-        _ = try await scanner.resetItemClassification(overrideID)
-        try await awaitFit(after: restoreGeneration, folders: folderIDs) { abs($0 - oneHeight) <= 1 }
-        try assertFits()
-        XCTAssertEqual(view.bounds.height, oneHeight, accuracy: 1)
+        XCTAssertEqual(fixture.window.frame, originalFrame, "Adding folders must change only the scroll document")
 
-        let width = min(530, (window.screen ?? screen).visibleFrame.width)
-        window.setContentSize(CGSize(width: width, height: view.bounds.height))
-        // Resize alone has to remeasure current rows at the actual width,
-        // without needing another scanner or visibility generation.
-        try await awaitFit(folders: folderIDs, width: width)
+        let indexed = try await store.indexedVideos()
+        let hidden = indexed.filter { $0.title.contains("Hidden") }
+        let ignored = indexed.filter { $0.title.contains("Ignored") }
+        let others = indexed.filter { $0.title.contains("Other") }
+        XCTAssertEqual(hidden.count, 2)
+        XCTAssertEqual(ignored.count, 2)
+        XCTAssertEqual(others.count, 2)
+        for item in hidden { _ = try await store.setLibraryHidden(.video(item.id), hidden: true) }
+        for item in ignored { _ = try await store.setUserIgnored(mediaID: item.id, ignored: true) }
+        var overrideIDs = Set<String>()
+        for item in others {
+            let override = try await store.markNotMovieOrShow(.video(item.id))
+            overrideIDs.insert(try XCTUnwrap(override).id)
+        }
+        XCTAssertEqual(overrideIDs.count, 2)
+        let entries = try await store.libraryVisibilityEntries()
+        XCTAssertEqual(entries.count, 4)
+        let visibilityGeneration = fixture.data.generation
+        scanner.publishLibraryItemChange()
+        let visibilityHeight = try await fixture.awaitDocument(after: visibilityGeneration, folders: folderIDs,
+            entries: Set(entries.map(\.id)), overrides: overrideIDs) { $0 > oneHeight + 20 }
+        XCTAssertGreaterThan(visibilityHeight, oneHeight)
+        XCTAssertEqual(fixture.window.frame, originalFrame)
+        // All displayed labels are real native controls at both actual pane
+        // widths. Capture the top, restoration section and App & Support
+        // with enabled synthetic callbacks (never execute any real command).
+        if ProcessInfo.processInfo.environment["VIDP_DESIGN_QA_DIR"] != nil {
+            for (width, compact) in [(1000.0, false), (530.0, true)] {
+                fixture.resize(to: CGSize(width: width, height: 460), compact: compact)
+                _ = try await fixture.awaitDocument(folders: folderIDs, entries: Set(entries.map(\.id)), overrides: overrideIDs)
+                for (fraction, section) in [(0.0, "top"), (0.35, "middle"), (0.52, "restoration-hidden"), (0.66, "restoration-ignored"), (0.78, "restoration-other"), (1.0, "support")] {
+                    try fixture.scrollAndCapture("settings-actions-\(Int(width))-\(section).png", fraction: fraction)
+                }
+            }
+            fixture.resize(to: CGSize(width: 1000, height: 460), compact: false)
+            _ = try await fixture.awaitDocument(folders: folderIDs, entries: Set(entries.map(\.id)), overrides: overrideIDs)
+        }
+        let restoreGeneration = fixture.data.generation
+        for entry in entries { _ = try await scanner.restoreItemVisibility(entry.id) }
+        for overrideID in overrideIDs { _ = try await scanner.resetItemClassification(overrideID) }
+        let restored = try await fixture.awaitDocument(after: restoreGeneration, folders: folderIDs) {
+            abs($0 - oneHeight) <= 3
+        }
+        XCTAssertEqual(restored, oneHeight, accuracy: 3)
+
+        // The shell supplies the actual narrow-pane width and compact tokens.
+        // An explicit host resize is allowed, but Settings itself must not
+        // resize that host or crop its stacked controls.
+        fixture.resize(to: CGSize(width: 530, height: 460), compact: true)
+        let compactHeight = try await fixture.awaitDocument(folders: folderIDs)
+        let compactFrame = fixture.window.frame
         for index in 0..<16 {
             let folder = root.appendingPathComponent("QA folder \(index)")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try await store.add(folder)
         }
         let manyFolderIDs = Set(try await store.folders().map(\.id))
-        let manyGeneration = controller.visibilityFitState.generation
+        let manyGeneration = fixture.data.generation
         scanner.publishLibraryItemChange()
-        try await awaitFit(after: manyGeneration, folders: manyFolderIDs, width: width) { $0 > LibrarySettingsLayout.maximumHeight }
-        try assertFits()
-        let cap = min(LibrarySettingsLayout.maximumHeight, window.contentRect(forFrameRect: (window.screen ?? screen).visibleFrame).height)
-        XCTAssertEqual(view.bounds.height, cap, accuracy: 1)
-        XCTAssertEqual(view.bounds.width, width, accuracy: 1)
-        XCTAssertGreaterThan(try XCTUnwrap(controller.measuredNaturalHeight), cap)
-        let scroll = try XCTUnwrap(scrollView(in: view))
+        let manyHeight = try await fixture.awaitDocument(after: manyGeneration, folders: manyFolderIDs) {
+            $0 > compactHeight + 200
+        }
+        XCTAssertEqual(fixture.window.frame, compactFrame)
+        let scroll = try XCTUnwrap(fixture.scrollViews.first)
         let document = try XCTUnwrap(scroll.documentView)
-        print("Settings capped scroll document \(document.bounds.size), viewport \(scroll.contentView.bounds.size)")
-        XCTAssertGreaterThan(document.bounds.height, scroll.contentView.bounds.height)
-        let minFrame = controller.windowWillResize(window, to: CGSize(width: 10, height: 10))
-        XCTAssertEqual(window.contentRect(forFrameRect: CGRect(origin: .zero, size: minFrame)).size,
-                       CGSize(width: LibrarySettingsLayout.minimumWidth, height: LibrarySettingsLayout.minimumHeight))
+        XCTAssertEqual(document.bounds.height, manyHeight, accuracy: 1)
+        XCTAssertGreaterThan(document.bounds.height, scroll.contentView.bounds.height + 100)
+        try fixture.capture("settings-embedded-narrow-long.png")
 
-        // Reopen after actual hidden data changes; no stale tall frame should
-        // reach native ordering. Preserve manually resized width.
-        window.close()
+        // Remove the folder list in place. The same pane refreshes and the
+        // scroll range contracts while the compact host stays untouched.
         let folders = try await store.folders()
         for folder in folders { try await store.remove(folder.id) }
+        let emptyGeneration = fixture.data.generation
         scanner.publishLibraryItemChange()
-        await controller.prepareForPresentation()
-        let beforeOrder = window.contentRect(forFrameRect: window.frame).size
+        let afterRemoval = try await fixture.awaitDocument(after: emptyGeneration, folders: []) {
+            $0 < manyHeight - 200
+        }
+        XCTAssertLessThan(afterRemoval, manyHeight)
+        XCTAssertEqual(fixture.window.frame, compactFrame)
+    }
+}
+
+/// Offscreen layout fixtures deliberately exercise widths larger than some
+/// hosted CI displays. Prevent AppKit from constraining their requested frames
+/// to the physical screen; never use this subclass for production windows.
+final class SettingsLayoutTestWindow: NSWindow {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+}
+
+/// A native fixture for the embedded right pane, not a production Settings
+/// window. It hosts only synthetic data and never brings a window forward.
+@MainActor
+final class EmbeddedSettingsFixture {
+    let scanner: LibraryScanActions
+    let data: LibrarySettingsData
+    let appActions: LibrarySettingsAppActions
+    let host: NSHostingController<LibraryEmbeddedSettingsPane>
+    let window: NSWindow
+    private let suggestions: (() -> [URL])?
+    private var expectedSize: CGSize
+
+    init(scanner: LibraryScanActions, size: CGSize = CGSize(width: 1000, height: 460),
+         compact: Bool = false, suggestions: (() -> [URL])? = { [] },
+         appActions: LibrarySettingsAppActions? = nil) {
+        self.scanner = scanner
+        self.suggestions = suggestions
+        let appActions = appActions ?? .unavailable
+        self.appActions = appActions
+        expectedSize = size
+        let model = LibrarySettingsData(scanner: scanner, suggestionProvider: suggestions)
+        data = model
+        host = NSHostingController(rootView: LibraryEmbeddedSettingsPane(scanner: scanner, appActions: appActions,
+            contentInset: compact ? LibraryEmbeddedSettingsLayout.compactInset : LibraryEmbeddedSettingsLayout.horizontalInset,
+            compact: compact, suggestedPlaces: suggestions, data: model))
+        host.sizingOptions = []
+        window = SettingsLayoutTestWindow(contentRect: CGRect(origin: .zero, size: size),
+                          styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.contentViewController = host
         window.orderBack(nil)
-        XCTAssertEqual(window.contentRect(forFrameRect: window.frame).size, beforeOrder)
-        try await awaitFit(folders: [], width: width)
-        try assertFits()
-        XCTAssertEqual(view.bounds.width, width, accuracy: 1)
-        XCTAssertEqual(view.bounds.height, beforeOrder.height, accuracy: 1)
-        XCTAssertLessThan(beforeOrder.height, cap - 40)
-        print("Settings reopen pre-order \(beforeOrder), settled \(view.bounds.size)")
+        window.setContentSize(size)
+        view.layoutSubtreeIfNeeded()
+    }
+
+    var view: NSView { host.view }
+
+    var scrollViews: [NSScrollView] {
+        func descendants(_ view: NSView) -> [NSScrollView] {
+            ((view as? NSScrollView).map { [$0] } ?? []) + view.subviews.flatMap(descendants)
+        }
+        return descendants(view)
+    }
+
+    func load() async {
+        data.refreshSuggestions()
+        _ = await data.refresh()
+    }
+
+    func resize(to size: CGSize, compact: Bool) {
+        expectedSize = size
+        host.rootView = LibraryEmbeddedSettingsPane(scanner: scanner, appActions: appActions,
+            contentInset: compact ? LibraryEmbeddedSettingsLayout.compactInset : LibraryEmbeddedSettingsLayout.horizontalInset,
+            compact: compact, suggestedPlaces: suggestions, data: data)
+        window.setContentSize(size)
+        view.layoutSubtreeIfNeeded()
+    }
+
+    /// A fresh generation and its actual scroll document must settle; a
+    /// previously measured height alone is never enough to pass the test.
+    func awaitDocument(after generation: UUID? = nil, folders: Set<Int64>,
+                       entries: Set<LibraryFolderStore.VisibilityEntry.ID> = [], overrides: Set<String> = [],
+                       autoDeleteIDs: Set<String>? = nil, masterEnabled: Bool? = nil,
+                       heightMatches: (CGFloat) -> Bool = { _ in true }) async throws -> CGFloat {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while ContinuousClock.now < deadline {
+            view.layoutSubtreeIfNeeded()
+            if generation.map({ data.generation != $0 }) ?? true,
+               data.initialLoaded, data.visibilityLoaded, !data.isRefreshing, !data.visibilityLoadFailed,
+               data.counting.isEmpty, Set(data.folders.map(\.id)) == folders,
+               Set(data.visibilityEntries.map(\.id)) == entries,
+               Set(data.classificationOverrides.map(\.id)) == overrides,
+               autoDeleteIDs.map({ Set(data.autoDeleteEntries.map(\.id)) == $0 }) ?? true,
+               masterEnabled.map({ data.autoDeleteConfiguration?.enabled == $0 }) ?? true,
+               let scroll = scrollViews.first, let document = scroll.documentView,
+               document.bounds.height > 0, heightMatches(document.bounds.height) {
+                XCTAssertEqual(scrollViews.count, 1, "Settings must have one native vertical scroll document")
+                XCTAssertEqual(view.bounds.width, expectedSize.width, accuracy: 1)
+                XCTAssertEqual(view.bounds.height, expectedSize.height, accuracy: 1)
+                let contentSize = window.contentRect(forFrameRect: window.frame).size
+                XCTAssertEqual(contentSize.width, expectedSize.width, accuracy: 1)
+                XCTAssertEqual(contentSize.height, expectedSize.height, accuracy: 1,
+                               "No Settings generation may resize its containing window")
+                XCTAssertLessThanOrEqual(document.bounds.width, scroll.contentView.bounds.width + 1,
+                                         "The form must not introduce horizontal scrolling")
+                return document.bounds.height
+            }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTFail("Embedded Settings did not settle: generation \(data.generation), expected folders \(folders), actual \(data.folders.map(\.id)), refreshing \(data.isRefreshing), document \(String(describing: scrollViews.first?.documentView?.bounds.size)), viewport \(view.bounds.size)")
+        throw CocoaError(.featureUnsupported)
+    }
+
+    func scrollAndCapture(_ fileName: String, fraction: CGFloat) throws {
+        let scroll = try XCTUnwrap(scrollViews.first)
+        let document = try XCTUnwrap(scroll.documentView)
+        let maximum = max(0, document.bounds.height - scroll.contentView.bounds.height)
+        let y = document.isFlipped ? fraction * maximum : (1 - fraction) * maximum
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: y))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        view.layoutSubtreeIfNeeded()
+        try capture(fileName)
+    }
+
+    func capture(_ fileName: String) throws {
+        view.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        XCTAssertGreaterThan(png.count, 1000)
+        if let path = ProcessInfo.processInfo.environment["VIDP_DESIGN_QA_DIR"] {
+            try png.write(to: URL(fileURLWithPath: path).appendingPathComponent(fileName))
+        }
     }
 }

@@ -35,7 +35,7 @@ enum LibraryItemSelection: Hashable {
 enum LibraryItemMenuAction: Int, CaseIterable, Hashable {
     case play, startOver, removeContinueWatching, toggleWatched, getInfo, copyMetadata, showInFinder
     case notMovieOrShow, removeFromLibrary, ignoreFile
-    case moveToTrash, deletePermanently
+    case moveToTrash, deletePermanently, autoDelete
 }
 
 struct LibraryItemMenuCommand: Identifiable, Equatable {
@@ -43,13 +43,14 @@ struct LibraryItemMenuCommand: Identifiable, Equatable {
     let action: LibraryItemMenuAction?
     let title: String
     let enabled: Bool
+    let checked: Bool?
 
-    init(_ action: LibraryItemMenuAction, _ title: String, enabled: Bool = true) {
-        id = String(action.rawValue); self.action = action; self.title = title; self.enabled = enabled
+    init(_ action: LibraryItemMenuAction, _ title: String, enabled: Bool = true, checked: Bool? = nil) {
+        id = String(action.rawValue); self.action = action; self.title = title; self.enabled = enabled; self.checked = checked
     }
 
     init(divider index: Int) {
-        id = "divider-\(index)"; action = nil; title = ""; enabled = false
+        id = "divider-\(index)"; action = nil; title = ""; enabled = false; checked = nil
     }
 }
 
@@ -210,6 +211,13 @@ struct LibraryItemActionContext {
         return items
     }
 
+    /// Restricted to the existing detail hero ellipsis. The generic menu
+    /// and all card/context menus retain their exact commands.
+    static func detailHeroCommands(_ commands: [LibraryItemMenuCommand], isSeries: Bool, enabled: Bool) -> [LibraryItemMenuCommand] {
+        commands + [.init(divider: 4), .init(.autoDelete,
+            isSeries ? "Auto-delete completed episodes of this series" : "Auto-delete after watching", checked: enabled)]
+    }
+
     private static func components(_ path: String) -> [String]? {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         return !parts.isEmpty && parts.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." } ? parts : nil
@@ -308,6 +316,20 @@ struct LibraryItemActionRouting {
     let context: (LibraryItemSelection) -> LibraryItemActionContext?
     let perform: (LibraryItemSelection, LibraryItemMenuAction) -> Void
     let focus: (LibraryItemSelection, Bool) -> Void
+    let detailAutoDeleteCandidate: (LibraryItemSelection) async -> LibraryAutoDeleteCandidate?
+    let toggleDetailAutoDelete: (LibraryItemSelection, LibraryAutoDeleteCandidate) -> Void
+
+    init(context: @escaping (LibraryItemSelection) -> LibraryItemActionContext?,
+         perform: @escaping (LibraryItemSelection, LibraryItemMenuAction) -> Void,
+         focus: @escaping (LibraryItemSelection, Bool) -> Void,
+         detailAutoDeleteCandidate: @escaping (LibraryItemSelection) async -> LibraryAutoDeleteCandidate? = { _ in nil },
+         toggleDetailAutoDelete: @escaping (LibraryItemSelection, LibraryAutoDeleteCandidate) -> Void = { _, _ in }) {
+        self.context = context
+        self.perform = perform
+        self.focus = focus
+        self.detailAutoDeleteCandidate = detailAutoDeleteCandidate
+        self.toggleDetailAutoDelete = toggleDetailAutoDelete
+    }
 }
 
 private struct LibraryItemActionRoutingKey: EnvironmentKey {
@@ -338,6 +360,7 @@ final class LibraryNativeItemMenuPresenter: NSObject {
             item.target = self
             item.tag = action.rawValue
             item.isEnabled = command.enabled
+            if let checked = command.checked { item.state = checked ? .on : .off }
             menu.addItem(item)
         }
         let size = menu.size

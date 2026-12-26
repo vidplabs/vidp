@@ -52,16 +52,7 @@ struct LibrarySidebar: View {
     var canAddFolder = true
     let addFolder: () -> Void
 
-    var body: some View {
-        if #available(macOS 26, *) {
-            // Replace the system title-bar inset for the list only.
-            sidebarList
-                .safeAreaPadding(.top, 50)
-                .ignoresSafeArea(edges: .top)
-        } else {
-            sidebarList
-        }
-    }
+    var body: some View { sidebarList }
 
     private var sidebarList: some View {
         List(selection: $selected) {
@@ -75,27 +66,58 @@ struct LibrarySidebar: View {
             Section("Folders") {
                 ForEach(folders) { folder in
                     Label(folder.name, systemImage: folder.isAvailable ? "folder" : "externaldrive.badge.xmark")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .libraryActionCursor()
                         .tag(LibraryDestination.folder(folder.id))
                         .accessibilityHint(folder.isAvailable ? "" : "Folder is offline")
                 }
-                Button(action: addFolder) {
-                    Label("Add Folder…", systemImage: "plus")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .selectionDisabled()
-                .disabled(!canAddFolder)
+
             }
         }
         .listStyle(.sidebar)
         .accessibilityLabel("Library sidebar")
+        .safeAreaInset(edge: .bottom, spacing: 0) { footer }
+    }
+
+    // Separate from the scrolling folder rows: both actions remain visible
+    // at the bottom of the native sidebar, even with many folders.
+    private var footer: some View {
+        HStack(spacing: 8) {
+            Button(action: addFolder) {
+                Label("Add Folder…", systemImage: "plus")
+                    .frame(height: 28)
+            }
+            .buttonStyle(.plain)
+            .libraryActionCursor()
+            .disabled(!canAddFolder)
+            Spacer(minLength: 0)
+            Button { selected = .settings } label: {
+                Image(systemName: selected == .settings ? "gearshape.fill" : "gearshape")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.primary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .libraryActionCursor()
+            .accessibilityLabel("Settings")
+            .accessibilityIdentifier("LibrarySettingsGear")
+            .accessibilityAddTraits(selected == .settings ? .isSelected : [])
+            .help("Settings")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .overlay(alignment: .top) { Divider().allowsHitTesting(false) }
     }
 
     @ViewBuilder
     private func row(_ destination: LibraryDestination) -> some View {
         if let label = destination.sidebarLabel {
             Label(label.title, systemImage: label.symbol)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .libraryActionCursor()
                 .badge(destination == .needsReview ? needsReviewCount : 0)
                 .tag(destination)
         }
@@ -128,7 +150,7 @@ extension LibraryDestination {
         case .otherVideos: ("Other Videos", "play.rectangle")
         case .genres: ("Genres", "square.grid.2x2")
         case .needsReview: ("Needs Review", "exclamationmark.circle")
-        case .folder: nil
+        case .folder, .settings: nil
         }
     }
 }

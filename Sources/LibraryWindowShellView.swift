@@ -63,10 +63,19 @@ final class LibraryWindowShellView: NSView {
     private let homeRequest: LibraryHomeNavigationRequest
     private let diskActionGate = LibraryDiskActionGate()
     var isDiskActionActive: Bool { diskActionGate.isActive }
+    /// Share the exact manual-removal gate with the idle auto-delete worker.
+    func beginAutomaticDiskAction() -> Bool {
+        guard !isPlaybackActive, !diskActionGate.isActive else { return false }
+        diskActionGate.isActive = true
+        return true
+    }
+    func endAutomaticDiskAction() { diskActionGate.isActive = false }
     private let openFiles: ([String]) -> Void
     private let openFromBeginning: (String) -> Void
     private var showingIdlePlayer: Bool
     private weak var libraryResponder: NSResponder?
+    private weak var protectedSidebar: NSSplitViewItem?
+    private var sidebarCollapseObservation: NSKeyValueObservation?
     private var previousMinimum: NSSize?
     private var suppressLibraryToolbarForFullscreen = false
     private lazy var libraryToolbar: NSToolbar = {
@@ -84,6 +93,8 @@ final class LibraryWindowShellView: NSView {
          initialDestination: LibraryDestination = .home,
          initialSearchQuery: String = "",
          browseChromePolicy: LibraryBrowseChromePolicy = .system,
+         settingsAppActions: LibrarySettingsAppActions? = nil,
+         settingsSuggestedPlaces: (() -> [URL])? = nil,
          openFromBeginning: @escaping (String) -> Void = { _ in },
          flushPlaybackBeforeDiskAction: @escaping () async -> Void = {},
          clearPermanentQueueHistory: @escaping ([String]) -> Void = { _ in },
@@ -97,6 +108,8 @@ final class LibraryWindowShellView: NSView {
         library = NSHostingView(rootView: LibraryShellContent(scanner: scanner, homeRequest: request, openFiles: openFiles,
                                                               initialDestination: initialDestination, initialSearchQuery: initialSearchQuery,
                                                               browseChromePolicy: browseChromePolicy,
+                                                              settingsAppActions: settingsAppActions,
+                                                              settingsSuggestedPlaces: settingsSuggestedPlaces,
                                                               openFromBeginning: openFromBeginning,
                                                               diskActionGate: diskActionGate,
                                                               diskMutationAllowed: { playerContainer.isHidden },
@@ -165,6 +178,15 @@ final class LibraryWindowShellView: NSView {
         homeRequest.requestDestination(destination)
     }
 
+    /// Settings is a sidebar destination, not a separate window. Reveal it
+    /// from idle Player without silently stopping any actual playback.
+    func showLibrarySettings() {
+        guard !isPlaybackActive else { return }
+        showingIdlePlayer = false
+        updateVisibility()
+        homeRequest.requestDestination(.settings)
+    }
+
     func showIdlePlayer() {
         guard !isPlaybackActive else { return }
         showingIdlePlayer = true
@@ -174,6 +196,41 @@ final class LibraryWindowShellView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         updateVisibility()
+    }
+
+    override func layout() {
+        super.layout()
+        guard !library.isHidden else { return }
+        // SwiftUI owns the native split controller. Keep its Library sidebar
+        // fixed and visible by setting only the supported AppKit item policy.
+        preventLibrarySidebarCollapse(in: library)
+    }
+
+    @discardableResult
+    private func preventLibrarySidebarCollapse(in view: NSView) -> Bool {
+        if let split = view as? NSSplitView,
+           let controller = split.delegate as? NSSplitViewController,
+           controller.splitViewItems.count == 2,
+           let item = controller.splitViewItems.first,
+           item.behavior == .sidebar {
+            if protectedSidebar !== item {
+                protectedSidebar = item
+                // SwiftUI can reapply its default item configuration after
+                // native layout. Reassert the policy after that transaction.
+                sidebarCollapseObservation = item.observe(\.canCollapse, options: [.new]) { [weak self] _, change in
+                    guard change.newValue == true else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, let sidebar = self.protectedSidebar else { return }
+                        if sidebar.canCollapse { sidebar.canCollapse = false }
+                        if sidebar.isCollapsed { sidebar.isCollapsed = false }
+                    }
+                }
+            }
+            if item.canCollapse { item.canCollapse = false }
+            if item.isCollapsed { item.isCollapsed = false }
+            return true
+        }
+        return view.subviews.contains { preventLibrarySidebarCollapse(in: $0) }
     }
 
     private func updateVisibility() {
@@ -246,7 +303,7 @@ private struct LibraryShellContent: View {
     @State private var pendingRemoval: LibraryFolderStore.Folder?
     @State private var folderScanVisit = LibraryFolderScanVisit()
     @State private var errorMessage: String?
-    @StateObject private var edits = LibrarySettingsEdits()
+    @ObservedObject private var edits: LibrarySettingsEdits
     @State private var itemInfoWindow: LibraryItemInfoWindow?
     @State private var openItemInfo: LibraryOpenItemInfo?
     @State private var infoProbeTask: Task<Void, Never>?
@@ -258,6 +315,8 @@ private struct LibraryShellContent: View {
     @State private var lastUndo: ItemUndo?
     @ObservedObject private var diskActionGate: LibraryDiskActionGate
     private var diskActionInFlight: Bool { diskActionGate.isActive }
+    private let settingsAppActions: LibrarySettingsAppActions?
+    private let settingsSuggestedPlaces: (() -> [URL])?
     private let diskMutationAllowed: () -> Bool
     private let flushPlaybackBeforeDiskAction: () async -> Void
     private let clearPermanentQueueHistory: ([String]) -> Void
@@ -273,12 +332,17 @@ private struct LibraryShellContent: View {
     init(scanner: LibraryScanActions, homeRequest: LibraryHomeNavigationRequest, openFiles: @escaping ([String]) -> Void,
          initialDestination: LibraryDestination = .home, initialSearchQuery: String = "",
          browseChromePolicy: LibraryBrowseChromePolicy = .system,
+         settingsAppActions: LibrarySettingsAppActions? = nil,
+         settingsSuggestedPlaces: (() -> [URL])? = nil,
          openFromBeginning: @escaping (String) -> Void = { _ in },
          diskActionGate: LibraryDiskActionGate,
          diskMutationAllowed: @escaping () -> Bool = { true },
          flushPlaybackBeforeDiskAction: @escaping () async -> Void = {},
          clearPermanentQueueHistory: @escaping ([String]) -> Void = { _ in }) {
         self.scanner = scanner
+        self.settingsAppActions = settingsAppActions
+        self.settingsSuggestedPlaces = settingsSuggestedPlaces
+        _edits = ObservedObject(wrappedValue: scanner.settingsEdits)
         self.diskActionGate = diskActionGate
         self.diskMutationAllowed = diskMutationAllowed
         self.flushPlaybackBeforeDiskAction = flushPlaybackBeforeDiskAction
@@ -306,7 +370,7 @@ private struct LibraryShellContent: View {
         return folders.first { $0.id == id }
     }
     private var selectedFolderVisitID: Int64? { navigation.detail == nil ? folder?.id : nil }
-    private var canAddFolder: Bool { !edits.isBusy && !scanner.isScanning }
+    private var canAddFolder: Bool { !edits.isBusy && !scanner.isScanning && !scanner.isAutoDeleteExecuting }
     private var contentInset: CGFloat { LibrarySpacing.contentInset(forWindowWidth: windowWidth) }
     private var genreNames: [String] { Set(videos.flatMap(\.genres)).sorted() }
 
@@ -368,7 +432,7 @@ private struct LibraryShellContent: View {
         .environment(\.libraryItemActionRouting, LibraryItemActionRouting(context: actionContext, perform: performItemAction, focus: { selection, focused in
             if focused { focusedItem = selection }
             else if focusedItem == selection { focusedItem = nil }
-        }))
+        }, detailAutoDeleteCandidate: detailAutoDeleteCandidate, toggleDetailAutoDelete: toggleDetailAutoDelete))
         .background(LibraryItemShortcut { key in
             switch key {
             case "i":
@@ -455,6 +519,11 @@ private struct LibraryShellContent: View {
                                 fileInfo: heroFileInfo, canPlay: canPlay, isScanning: scanner.isScanning,
                                 allFoldersOffline: !folders.isEmpty && folders.allSatisfy { !$0.isAvailable },
                                 allShowVideos: indexedRows.members)
+            } else if navigation.destination == .settings {
+                settingsContent
+                    .background {
+                        LibraryV2Theme.canvas(colorScheme).ignoresSafeArea(.container, edges: .top)
+                    }
             } else if navigation.destination == .recentlyAdded {
                 LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openPoster: openPoster,
                                          markPortraitWatched: markPortraitWatched, loadTracks: loadTracks, titleFilter: titleFilter, filterField: AnyView(titleFilterField),
@@ -480,6 +549,38 @@ private struct LibraryShellContent: View {
         }
     }
 
+    private var settingsContent: some View {
+        let inset: CGFloat = windowWidth < 900 ? 24 : 40
+        return LibraryEmbeddedSettingsPane(scanner: scanner, appActions: settingsAppActions,
+            contentInset: inset, compact: windowWidth < 900, suggestedPlaces: settingsSuggestedPlaces)
+            // Native scrolling owns its content insets. Reserve the header
+            // inside that layout rather than placing a sibling above an
+            // AppKit scroll view that can extend to the title-bar safe area.
+            .safeAreaInset(edge: .top, spacing: 0) {
+                HStack(spacing: 8) {
+                    Text("Settings")
+                        .font(.system(size: 16, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                    if scanner.isScanning {
+                        Button(scanner.isPaused ? "Resume Scan" : "Pause Scan", action: scanner.togglePause)
+                            .librarySettingsIntrinsicControl()
+                            .libraryActionCursor()
+                    } else {
+                        Button("Rescan All") { scanner.scan() }
+                            .librarySettingsIntrinsicControl()
+                            .accessibilityIdentifier("LibrarySettingsRescanAll")
+                            .disabled(!canAddFolder || folders.isEmpty)
+                            .libraryActionCursor()
+                    }
+                }
+                .padding(.horizontal, inset)
+                .frame(height: 52)
+                .background { LibraryV2Theme.canvas(colorScheme) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
     private var browseSectionTitle: String? {
         switch navigation.destination {
         case .movies: "Movies"
@@ -497,11 +598,28 @@ private struct LibraryShellContent: View {
         let displayed = displayedVideos
         let entries = LibraryPosterEntry.grouped(displayed, allVideos: indexedRows.members)
         let visibleEntries = titleFilter.entries(entries, for: navigation.destination)
-        return LibraryBrowseLayout(spacing: navigation.destination == .search || folder != nil ? LibrarySpacing.sectionGap : LibrarySpacing.headingGap) {
+        return LibraryBrowseLayout(spacing: LibraryV2BrowsePresentation.headerGap(for: navigation.destination)) {
             if navigation.destination == .search {
                 searchHeader(matchCount: visibleEntries.count)
                     .padding(.horizontal, contentInset)
-                    .zIndex(1)
+            } else if let folder {
+                VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
+                    folderHeader(folder, itemCount: displayed.count)
+                        .padding(.horizontal, contentInset)
+                    if let feedback = folderScanVisit.feedback(for: folder.id, current: scanner.scopedFeedback) {
+                        scanBanner(for: folder, feedback: feedback)
+                            .padding(.horizontal, contentInset)
+                    }
+                }
+            } else if navigation.destination == .genres && selectedGenre == nil && !genreNames.isEmpty {
+                browseHeading("Genres")
+                    .padding(.horizontal, contentInset)
+            } else {
+                contextualActions
+                    .padding(.horizontal, contentInset)
+            }
+        } content: {
+            if navigation.destination == .search {
                 if searchQuery.isEmpty {
                     if folders.isEmpty {
                         emptyBrowseContent
@@ -533,13 +651,6 @@ private struct LibraryShellContent: View {
                     }
                 }
             } else if let folder {
-                folderHeader(folder, itemCount: displayed.count)
-                    .padding(.horizontal, contentInset)
-                    .zIndex(1)
-                if let feedback = folderScanVisit.feedback(for: folder.id, current: scanner.scopedFeedback) {
-                    scanBanner(for: folder, feedback: feedback)
-                        .padding(.horizontal, contentInset)
-                }
                 if !folder.isAvailable {
                     LibraryV2BrowseEmptyState(title: LibraryV2BrowsePresentation.offlineTitle(folderName: folder.name),
                                                symbol: "externaldrive.badge.xmark",
@@ -560,20 +671,12 @@ private struct LibraryShellContent: View {
                     }
                 }
             } else if navigation.destination == .genres && selectedGenre == nil && !genreNames.isEmpty {
-                browseHeading("Genres")
-                    .padding(.horizontal, contentInset)
                 List(genreNames, id: \.self) { genre in
                     Button(genre) { selectedGenre = genre }.libraryActionCursor()
                 }
                 .scrollContentBackground(.hidden)
                 .contentMargins(.horizontal, contentInset, for: .scrollContent)
             } else {
-                // The native SwiftUI scroll container can extend through the
-                // titlebar even when its artwork starts beneath this header.
-                // Keep the actual native filter and sort controls in front.
-                contextualActions
-                    .padding(.horizontal, contentInset)
-                    .zIndex(1)
                 if visibleEntries.isEmpty {
                     browseEmptyState(hasUnfilteredTitles: !entries.isEmpty)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -969,6 +1072,7 @@ private struct LibraryShellContent: View {
         let filtered = videos.filter { video in
             switch navigation.destination {
             case .home, .recentlyAdded: true
+            case .settings: false
             case .movies: video.kind == "movie"
             case .tvShows: video.kind == "episode"
             case .otherVideos: video.kind == "other"
@@ -996,6 +1100,48 @@ private struct LibraryShellContent: View {
     private func actionContext(_ selection: LibraryItemSelection) -> LibraryItemActionContext? {
         LibraryItemActionContext(selection: selection, rows: indexedRows.action(for: selection, detail: navigation.detail), folders: folders,
                                  diskActionsEnabled: !diskActionInFlight && !scanner.isScanning && diskMutationAllowed(), canPlay: canPlay)
+    }
+
+    /// Scope is proven by the currently displayed detail hero; card, Home,
+    /// and keyboard contexts never acquire an auto-delete action.
+    private func detailAutoDeleteVideo(_ selection: LibraryItemSelection) -> LibraryFolderStore.IndexedVideo? {
+        guard case .video(let id, nil) = selection,
+              let video = detailVideos.first(where: { $0.id == id }), canPlay(video), !scanner.isScanning else { return nil }
+        switch navigation.detail {
+        case .video(let mediaID) where mediaID == id && video.kind == "movie": return video
+        case .series(let showID) where video.showID == showID && video.kind == "episode":
+            let episodes = LibraryPosterEntry.episodes(detailVideos, showID: showID)
+            return LibrarySeriesPage.featuredEpisode(in: episodes, canPlay: canPlay)?.id == id ? video : nil
+        default: return nil
+        }
+    }
+
+    private func detailAutoDeleteCandidate(_ selection: LibraryItemSelection) async -> LibraryAutoDeleteCandidate? {
+        guard let video = detailAutoDeleteVideo(selection), let folder = folders.first(where: { $0.id == video.folderID && $0.isAvailable }) else { return nil }
+        do {
+            let candidate = try await scanner.store.autoDeleteCandidate(for: video, folderPath: folder.path)
+            guard detailAutoDeleteVideo(selection)?.fileFingerprint == video.fileFingerprint else { return nil }
+            return candidate
+        } catch { return nil }
+    }
+
+    private func toggleDetailAutoDelete(_ selection: LibraryItemSelection, _ candidate: LibraryAutoDeleteCandidate) {
+        guard let window = NSApp.keyWindow, window.attachedSheet == nil else { return }
+        edits.enqueue {
+            do {
+                guard let current = await detailAutoDeleteCandidate(selection), current == candidate,
+                      NSApp.keyWindow === window, window.attachedSheet == nil else { throw LibraryDiskActionError.changed }
+                if candidate.enabled {
+                    try await scanner.store.disableAutoDelete(candidate)
+                } else {
+                    try await scanner.store.enableAutoDelete(candidate)
+                }
+                scanner.publishLibraryItemChange()
+                await refresh()
+                showItemToast(candidate.enabled ? "Auto-delete disabled"
+                    : "Auto-delete enabled for this \(candidate.isSeries ? "series" : "movie")")
+            } catch { errorMessage = error.localizedDescription }
+        }
     }
 
     private var keyboardSelection: LibraryItemSelection? {
@@ -1034,6 +1180,7 @@ private struct LibraryShellContent: View {
                             edits.enqueue {
                                 do {
                                     try await scanner.store.setShowWatched(plan)
+                                    scanner.publishLibraryItemChange()
                                     await refresh()
                                 } catch { errorMessage = error.localizedDescription }
                             }
@@ -1097,6 +1244,9 @@ private struct LibraryShellContent: View {
             }
         case .moveToTrash, .deletePermanently:
             beginDiskRemoval(context, action: action == .moveToTrash ? .trash : .permanent)
+        case .autoDelete:
+            // Detail hero uses the captured, physically verified candidate.
+            return
         }
     }
 
@@ -1364,6 +1514,7 @@ private struct LibraryShellContent: View {
         edits.enqueue {
             do {
                 try await scanner.store.updateContinueWatching(video.id, action: action)
+                if action == .markWatched { scanner.publishLibraryItemChange() }
                 await refresh()
             } catch { errorMessage = error.localizedDescription }
         }
@@ -1373,6 +1524,7 @@ private struct LibraryShellContent: View {
         edits.enqueue {
             do {
                 try await scanner.store.setWatched(ids, watched: watched)
+                scanner.publishLibraryItemChange()
                 await refresh()
             } catch { errorMessage = error.localizedDescription }
         }
@@ -1447,6 +1599,9 @@ struct LibraryFolderScanVisit {
 
 enum LibraryV2BrowsePresentation {
     static let topInset: CGFloat = 16
+    static func headerGap(for destination: LibraryDestination) -> CGFloat {
+        LibrarySpacing.headingGap
+    }
     static let searchGuidance = "Try searching by title, folder name, or local filename."
     static let offlineGuidance = "Reconnect the external volume or folder to resume playback."
     static let emptyCategoryGuidance = "Videos matching this category will appear here after scanning."
@@ -1553,27 +1708,40 @@ struct LibraryBrowseScroll<Content: View>: View {
     }
 }
 
-/// Browse content uses the full-height detail surface and a 16-point top inset; callers choose
-/// the section gap or the 16-point title-to-card gap as appropriate.
-struct LibraryBrowseLayout<Content: View>: View {
+/// A persistent sibling header covers the native scroll's promoted titlebar
+/// area. Its native editors must outlive the empty/results content branch.
+/// Home, Recently Added and details use their own layouts.
+struct LibraryBrowseLayout<Header: View, Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
     let spacing: CGFloat
+    let header: Header
     let content: Content
 
-    init(spacing: CGFloat = LibrarySpacing.sectionGap, @ViewBuilder content: () -> Content) {
+    init(spacing: CGFloat = LibrarySpacing.sectionGap,
+         @ViewBuilder header: () -> Header, @ViewBuilder content: () -> Content) {
         self.spacing = spacing
+        self.header = header()
         self.content = content()
     }
 
     var body: some View {
-        // NavigationSplitView asks its detail for both minimum and ideal
-        // sizes. A flexible empty state otherwise advertises the screen's
-        // full available height as its ideal size, growing the native split
-        // even when the hosting window itself is constrained. Bind the
-        // browse page to the actual safe-area proposal instead.
+        // Preserve the real split viewport rather than allowing a flexible
+        // empty-state ideal size to grow the native window.
         GeometryReader { viewport in
-            VStack(alignment: .leading, spacing: spacing) { content }
-                .padding(.top, LibraryV2BrowsePresentation.topInset)
-                .frame(width: viewport.size.width, height: viewport.size.height, alignment: .topLeading)
+            VStack(alignment: .leading, spacing: 0) {
+                // Keep the actual native search editor in a stable sibling.
+                // Attaching it using safeAreaInset on the changing body would
+                // destroy the native editor when results become empty.
+                header
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, LibraryV2BrowsePresentation.topInset)
+                    .padding(.bottom, spacing)
+                    .background { LibraryV2Theme.canvas(colorScheme) }
+                    .zIndex(1)
+                content
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            .frame(width: viewport.size.width, height: viewport.size.height, alignment: .topLeading)
         }
     }
 }

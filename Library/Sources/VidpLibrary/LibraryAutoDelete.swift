@@ -1,0 +1,352 @@
+// SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+import GRDB
+
+/// Opt-in rules and pending actions are durable in the Library database, not
+/// an OS service. Master consent, a title rule, and canonical watched state
+/// are all required before creating a deletion request.
+public struct LibraryAutoDeleteEntry: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let title: String
+    public let detail: String
+    public let isRule: Bool
+    /// Exact persisted parent rule identity, never inferred from a title.
+    public let ruleID: String
+    public let isSeries: Bool
+    /// Present for an individual pending episode of a series only.
+    public let episodeLabel: String?
+    /// Recorded exact movie file path, retained even while unavailable.
+    public let moviePath: String?
+}
+
+/// Master opt-in never opts an individual Library title in. Both defaults
+/// apply only to future scheduling; an existing pending deadline is immutable.
+public struct LibraryAutoDeleteConfiguration: Codable, Equatable, Sendable {
+    public let enabled: Bool
+    public let delayHours: Int
+    public let retainedEpisodes: Int
+
+    public init(enabled: Bool = false, delayHours: Int = 24, retainedEpisodes: Int = 1) {
+        self.enabled = enabled
+        self.delayHours = delayHours
+        self.retainedEpisodes = retainedEpisodes
+    }
+}
+
+struct LibraryAutoDeleteScope: Codable, Equatable, Sendable {
+    let movieID: Int64?
+    let showID: Int64?
+    let title: String
+    let localKey: String?
+    let provider: String?
+    let providerID: String?
+    var isSeries: Bool { showID != nil }
+}
+
+/// No bookmark or access grant is duplicated. The exact physical/indexed
+/// version is revalidated against the current permission at execution time.
+struct LibraryAutoDeleteProof: Codable, Equatable, Sendable {
+    let mediaID: Int64
+    let folderID: Int64
+    let path: String
+    let relativePath: String
+    let folderPath: String
+    let volume: String?
+    let size: Int64?
+    let mtime: Double?
+    let fingerprint: Data?
+    let resourceID: Data?
+    let identity: LibraryDiskFileIdentity
+    let parentIdentity: LibraryDiskNodeIdentity
+
+    init(_ file: LibraryDiskPreparedFile, _ row: LibraryDiskIndexEntry) {
+        mediaID = row.id; folderID = row.folderID; path = file.url.path; relativePath = row.relativePath
+        folderPath = row.folderPath; volume = row.volume; size = row.size; mtime = row.mtime
+        fingerprint = row.fingerprint; resourceID = row.resourceID; identity = file.identity; parentIdentity = file.parentIdentity
+    }
+
+    /// Cancel/replay is a decision about one indexed physical version, not its
+    /// pathname. A rename must not silently restore consent. This comparison
+    /// is only for suppressions; deletion still requires the full proof.
+    func matchesSuppressedVersion(_ other: Self) -> Bool {
+        mediaID == other.mediaID && fingerprint != nil && fingerprint == other.fingerprint
+            && identity.matchesCancellationVersion(other.identity, volume: volume, otherVolume: other.volume)
+    }
+
+    /// A playback-open witness may refer to a renamed, not-yet-scanned path.
+    /// This withdraws authorization only; it never authorizes an unlink.
+    func matchesCancellationWitness(_ witness: LibraryAutoDeleteOpenWitness) -> Bool {
+        identity.matchesCancellationVersion(witness.identity, volume: volume, otherVolume: witness.volume)
+    }
+}
+
+extension LibraryDiskFileIdentity {
+    /// st_dev is a mount-instance identifier. On the same proven volume a
+    /// reconnect can change it without changing the inode/birth/version.
+    /// With no stable volume UUID, only the original exact physical identity
+    /// suffices. Never use this relaxed comparison to authorize deletion.
+    func matchesCancellationVersion(_ other: Self, volume: String?, otherVolume: String?) -> Bool {
+        if let volume, let otherVolume, volume != otherVolume { return false }
+        if self == other { return true }
+        guard let volume, !volume.isEmpty, volume == otherVolume else { return false }
+        return node.inode == other.node.inode
+            && node.birthSeconds == other.node.birthSeconds
+            && node.birthNanoseconds == other.node.birthNanoseconds
+            && size == other.size
+            && modifiedSeconds == other.modifiedSeconds
+            && modifiedNanoseconds == other.modifiedNanoseconds
+    }
+}
+
+public struct LibraryAutoDeleteOpenWitness: Sendable, Equatable {
+    let path: String
+    let identity: LibraryDiskFileIdentity
+    let volume: String?
+
+    /// Capture the exact pathname/version at the player's open boundary,
+    /// before the asynchronous Library candidate lookup runs.
+    public static func capture(path: String) -> Self? {
+        let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+        guard let identity = try? LibraryDiskPath.fileIdentity(url) else { return nil }
+        let volume = try? url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+        return .init(path: url.path, identity: identity, volume: volume)
+    }
+}
+
+public struct LibraryAutoDeleteCandidate: Sendable, Equatable {
+    let scope: LibraryAutoDeleteScope
+    let proof: LibraryAutoDeleteProof
+    let season: Int?
+    let episode: Int?
+    public let title: String
+    let ruleID: String?
+    let configurationGeneration: UUID
+    let scopeGeneration: UUID
+    public var enabled: Bool { ruleID != nil }
+    public let delayHours: Int
+    public let retainedEpisodes: Int
+    public var isSeries: Bool { scope.isSeries }
+    public var scopeTitle: String { scope.title }
+    public func matches(_ witness: LibraryAutoDeleteOpenWitness) -> Bool {
+        proof.path == witness.path && proof.identity == witness.identity
+    }
+}
+
+public struct LibraryAutoDeleteRunResult: Sendable {
+    public let changed: Bool
+    public let deletedPaths: [String]
+    public let warnings: [String]
+}
+
+struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
+    struct Rule: Codable, Equatable, Sendable {
+        let id: String
+        let scope: LibraryAutoDeleteScope
+        let movieProof: LibraryAutoDeleteProof?
+        let delayHours: Int
+        let gap: Int
+    }
+    struct Eligibility: Codable, Equatable, Sendable {
+        let ruleID: String
+        let proof: LibraryAutoDeleteProof
+        let season: Int?
+        let episode: Int?
+        let title: String
+        let eligibleAt: Date
+    }
+    struct Pending: Codable, Equatable, Sendable {
+        let id: String
+        let eligibility: Eligibility
+        let due: Date
+        var detail: String?
+        var blocked = false
+        var executing = false
+        var retryAfter: Date?
+    }
+    /// A rule-confirmed completed unlink, not watch history or a file/path
+    /// tombstone. The exact live rows always override these coordinates.
+    struct DeletedEpisode: Codable, Hashable, Sendable {
+        let season: Int
+        let episode: Int
+    }
+    /// A previously registered episode explicitly classified as Other is
+    /// still a known missing prerequisite for its enrolled rule. It is not
+    /// proof of a successful automatic deletion or a new season beginning.
+    struct ClassificationBlock: Codable, Hashable, Sendable {
+        let mediaID: Int64
+        let season: Int?
+        let episode: Int?
+    }
+    struct Suppression: Codable, Equatable, Sendable {
+        let ruleID: String
+        let proof: LibraryAutoDeleteProof
+        let positionClock: Double?
+    }
+    // The earlier experimental rules required natural completion; silently
+    // broadening that authorization to manual watched flags is unsafe.
+    private static let key = "auto-delete-after-watching-v3"
+    private static let previousKeys = ["auto-delete-after-watching-v1", "auto-delete-after-watching-v2"]
+    var configuration = LibraryAutoDeleteConfiguration()
+    var configurationGeneration = UUID()
+    var scopeGenerations: [String: UUID] = [:]
+    var rules: [Rule] = []
+    var suppressions: [Suppression] = []
+    var pending: [Pending] = []
+    // Optional for backward decoding of existing persisted scheduler records.
+    var eligibilityInvalidation: UUID? = nil
+    // Rule UUID -> season/episode slots successfully unlinked by that rule.
+    // Nil decodes existing scheduler records conservatively (no known gaps).
+    var deletedEpisodes: [String: Set<DeletedEpisode>]? = nil
+    // Only withdrawal/ordering evidence, scoped to the exact enrolled rule.
+    // Older records decode nil without creating any new authorization.
+    var classificationBlocks: [String: Set<ClassificationBlock>]? = nil
+    // The lowest indexed episode ever observed for each season of this rule.
+    // It conveys no permission to cross a missing slot; only a rule-confirmed
+    // deletion receipt can do that. Optional for older scheduler records.
+    var seasonStarts: [String: [Int: Int]]? = nil
+
+    mutating func rememberSeasonStart(ruleID: String, season: Int, episode: Int) {
+        guard season > 0, episode > 0 else { return }
+        let previous = seasonStarts?[ruleID]?[season]
+        guard previous.map({ episode < $0 }) ?? true else { return }
+        if seasonStarts == nil { seasonStarts = [:] }
+        seasonStarts?[ruleID, default: [:]][season] = episode
+    }
+
+    func deletedEpisodeNumbers(for ruleID: String) -> [Int: Set<Int>] {
+        let slots = deletedEpisodes?[ruleID] ?? []
+        return Dictionary(grouping: slots, by: \.season).mapValues { Set($0.map(\.episode)) }
+    }
+
+    mutating func recordDeletedEpisode(_ eligibility: Eligibility) {
+        guard configuration.enabled,
+              rules.contains(where: { $0.id == eligibility.ruleID && $0.scope.isSeries }),
+              let season = eligibility.season, season > 0,
+              let episode = eligibility.episode, episode > 0 else { return }
+        if deletedEpisodes == nil { deletedEpisodes = [:] }
+        deletedEpisodes?[eligibility.ruleID, default: []].insert(.init(season: season, episode: episode))
+    }
+
+
+    static func load(_ db: Database) throws -> Self {
+        guard let encoded = try String.fetchOne(db, sql: "SELECT value FROM settings_kv WHERE key = ?", arguments: [key]) else { return .init() }
+        return try JSONDecoder().decode(Self.self, from: Data(encoded.utf8))
+    }
+    func save(_ db: Database) throws {
+        let encoded = String(decoding: try JSONEncoder().encode(self), as: UTF8.self)
+        try db.execute(sql: "INSERT INTO settings_kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", arguments: [Self.key, encoded])
+        for key in Self.previousKeys { try db.execute(sql: "DELETE FROM settings_kv WHERE key = ?", arguments: [key]) }
+    }
+
+    mutating func setMasterEnabled(_ enabled: Bool) {
+        if configuration.enabled != enabled { configurationGeneration = UUID() }
+        configuration = .init(enabled: enabled, delayHours: configuration.delayHours, retainedEpisodes: configuration.retainedEpisodes)
+        if !enabled {
+            rules.removeAll(); suppressions.removeAll(); pending.removeAll(); scopeGenerations.removeAll()
+            deletedEpisodes = nil
+            classificationBlocks = nil
+            seasonStarts = nil
+        }
+    }
+
+    mutating func setDefaults(delayHours: Int, retainedEpisodes: Int) {
+        guard configuration.delayHours != delayHours || configuration.retainedEpisodes != retainedEpisodes else { return }
+        configuration = .init(enabled: configuration.enabled, delayHours: delayHours, retainedEpisodes: retainedEpisodes)
+        configurationGeneration = UUID()
+        // Requests that remain eligible keep their original deadlines. Any
+        // newly eligible request gets a full delay under the new configuration.
+        rules = rules.map { .init(id: $0.id, scope: $0.scope, movieProof: $0.movieProof,
+                                  delayHours: delayHours, gap: retainedEpisodes) }
+    }
+
+    private func scopeKey(_ scope: LibraryAutoDeleteScope) -> String {
+        scope.showID.map { "show:\($0)" } ?? "movie:\(scope.movieID ?? -1)"
+    }
+    func scopeGeneration(_ scope: LibraryAutoDeleteScope) -> UUID {
+        scopeGenerations[scopeKey(scope)] ?? configurationGeneration
+    }
+    mutating func advanceScopeGeneration(_ scope: LibraryAutoDeleteScope) {
+        scopeGenerations[scopeKey(scope)] = UUID()
+    }
+    mutating func disable(_ ruleID: String) {
+        if let rule = rules.first(where: { $0.id == ruleID }) { advanceScopeGeneration(rule.scope) }
+        rules.removeAll { $0.id == ruleID }
+        suppressions.removeAll { $0.ruleID == ruleID }
+        pending.removeAll { $0.eligibility.ruleID == ruleID }
+        deletedEpisodes?.removeValue(forKey: ruleID)
+        if deletedEpisodes?.isEmpty == true { deletedEpisodes = nil }
+        classificationBlocks?.removeValue(forKey: ruleID)
+        if classificationBlocks?.isEmpty == true { classificationBlocks = nil }
+        seasonStarts?.removeValue(forKey: ruleID)
+        if seasonStarts?.isEmpty == true { seasonStarts = nil }
+    }
+    mutating func cancel(_ id: String, positionClock: Double? = nil, suppress: Bool = false) {
+        if let rule = rules.first(where: { $0.id == id }) { disable(rule.id); return }
+        if let request = pending.first(where: { $0.id == id }) {
+            if suppress { suppressRequest(request, positionClock: positionClock) }
+            else { pending.removeAll { $0.id == id } }
+        }
+    }
+    mutating func suppressRequest(_ request: Pending, positionClock: Double?) {
+        // Cancel/replay withdraws every nonexecuting request targeting the
+        // same physical indexed version, even if an older build queued it
+        // more than once with different path or parent proofs. An uncertain
+        // interrupted unlink marker remains until it is explicitly canceled.
+        let matches = pending.filter {
+            $0.id == request.id || (!$0.executing && $0.eligibility.proof.matchesSuppressedVersion(request.eligibility.proof))
+        }
+        for match in matches {
+            let e = match.eligibility
+            suppressions.removeAll { $0.ruleID == e.ruleID && $0.proof.matchesSuppressedVersion(e.proof) }
+            suppressions.append(.init(ruleID: e.ruleID, proof: e.proof, positionClock: positionClock))
+        }
+        let ids = Set(matches.map(\.id))
+        pending.removeAll { ids.contains($0.id) }
+    }
+    mutating func forgetDeleted(mediaIDs: Set<Int64>, removedShows: Set<Int64>) {
+        for rule in rules.filter({ rule in
+            rule.movieProof.map { mediaIDs.contains($0.mediaID) } == true || rule.scope.showID.map { removedShows.contains($0) } == true
+        }) { disable(rule.id) }
+        suppressions.removeAll { mediaIDs.contains($0.proof.mediaID) }
+        pending.removeAll { mediaIDs.contains($0.eligibility.proof.mediaID) }
+    }
+
+    func entries() -> [LibraryAutoDeleteEntry] {
+        guard configuration.enabled else { return [] }
+        let pendingRuleIDs = Set(pending.map { $0.eligibility.ruleID })
+        let ruleRows = rules.map { rule in
+            let isScheduled = pendingRuleIDs.contains(rule.id)
+            let delay = "\(rule.delayHours) \(rule.delayHours == 1 ? "hour" : "hours")"
+            let detail: String
+            if rule.scope.isSeries {
+                let status = isScheduled ? "Future requests: " : "No episodes scheduled · "
+                let buffer = "Retain \(rule.gap) completed \(rule.gap == 1 ? "episode" : "episodes")"
+                detail = "\(status)\(rule.delayHours)-hour delay starts once watched and eligible · \(buffer)"
+            } else if isScheduled {
+                // The pending row owns its actual deadline or hold reason;
+                // changing global defaults must not misdescribe that deadline.
+                detail = ""
+            } else {
+                // Unwatched, unavailable, changed identity, or replay
+                // suppression all legitimately leave a rule unscheduled.
+                detail = "Not scheduled · Deletes \(delay) after it is watched and eligible"
+            }
+            return LibraryAutoDeleteEntry(id: rule.id, title: rule.scope.title, detail: detail, isRule: true, ruleID: rule.id, isSeries: rule.scope.isSeries, episodeLabel: nil,
+                                          moviePath: rule.movieProof?.path)
+        }
+        let pendingRows = pending.map { p in
+            let status = p.executing ? "Previous deletion may have been interrupted; verify the file and cancel this request."
+                : p.detail ?? "Due \(p.due.formatted(date: .abbreviated, time: .shortened)) · waits until playback and scanning are idle"
+            let episodeLabel: String?
+            if let season = p.eligibility.season, let episode = p.eligibility.episode {
+                episodeLabel = "Season \(season) · Episode \(episode)"
+            } else { episodeLabel = nil }
+            return LibraryAutoDeleteEntry(id: p.id, title: p.eligibility.title, detail: status, isRule: false,
+                                          ruleID: p.eligibility.ruleID, isSeries: p.eligibility.season != nil, episodeLabel: episodeLabel,
+                                          moviePath: p.eligibility.season == nil ? p.eligibility.proof.path : nil)
+        }
+        return ruleRows + pendingRows
+    }
+}
