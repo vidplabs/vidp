@@ -37,6 +37,57 @@ extension View {
     }
 }
 
+/// Same semantic 1pt hairline as the Folder section. A list inserts it
+/// only between distinct logical rows, never before or after the list.
+struct LibrarySettingsDivider: View {
+    @Environment(\.colorScheme) private var colorScheme
+    var body: some View {
+        Rectangle().fill(LibraryV2Theme.hairline(colorScheme))
+            .frame(height: 1).accessibilityHidden(true)
+    }
+}
+
+struct LibrarySettingsSeparatedRows<Item: Identifiable, Row: View>: View {
+    let items: [Item]
+    @ViewBuilder let row: (Item) -> Row
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                if index > 0 { LibrarySettingsDivider() }
+                row(item)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Match the Library Sort control's native pull-down placement. A direct
+/// menu-style Picker aligns the selected row over the trigger; embedding an
+/// inline Picker in Menu retains selection/checkmarks without that overlap.
+struct LibrarySettingsSelectionMenu<Selection: Hashable, Choices: View>: View {
+    let title: String
+    let valueTitle: String
+    @Binding var selection: Selection
+    @ViewBuilder let choices: () -> Choices
+
+    var body: some View {
+        Menu {
+            Picker(title, selection: $selection, content: choices)
+                .pickerStyle(.inline)
+                .labelsHidden()
+        } label: {
+            Text(valueTitle)
+                .frame(height: LibrarySpacing.compactControlLabelHeight)
+        }
+        .frame(height: LibrarySpacing.compactControlHeight)
+        .librarySettingsIntrinsicControl()
+        .libraryActionCursor()
+        .accessibilityLabel(title)
+        .accessibilityValue(valueTitle)
+    }
+}
+
 /// AppDelegate owns actual app metadata, command routing, and update
 /// availability. Settings displays only the supplied facts and invokes the
 /// existing native actions; an isolated preview has no live capabilities.
@@ -505,9 +556,7 @@ struct LibraryEmbeddedSettingsPane: View {
         }
     }
 
-    private var separator: some View {
-        Rectangle().fill(LibraryV2Theme.hairline(colorScheme)).frame(height: 1).accessibilityHidden(true)
-    }
+    private var separator: some View { LibrarySettingsDivider() }
 
     private func paddedRow<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         content()
@@ -522,13 +571,12 @@ struct LibraryEmbeddedSettingsPane: View {
                 HStack {
                     Text("Start in")
                     Spacer(minLength: 8)
-                    Picker("Start in", selection: $startLocation) {
+                    LibrarySettingsSelectionMenu(title: "Start in",
+                        valueTitle: startLocation == .library ? "Library Home" : "Player",
+                        selection: $startLocation) {
                         Text("Library Home").tag(LibraryStartLocation.library)
                         Text("Player").tag(LibraryStartLocation.player)
                     }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .librarySettingsIntrinsicControl()
                 }
             }
             separator
@@ -624,7 +672,9 @@ struct LibraryEmbeddedSettingsPane: View {
 
     private func folderControls(_ folder: LibraryFolderStore.Folder) -> some View {
         HStack(spacing: 8) {
-            Picker("Contains", selection: Binding(
+            Text("Contains")
+            LibrarySettingsSelectionMenu(title: "Content type for \(folder.name)",
+                valueTitle: folder.hint.title, selection: Binding(
                 get: { folder.hint },
                 set: { hint in update { try await store.setHint(hint, for: folder.id) } }
             )) {
@@ -632,10 +682,7 @@ struct LibraryEmbeddedSettingsPane: View {
                     Text(hint.title).tag(hint)
                 }
             }
-            .pickerStyle(.menu)
             .disabled(busy)
-            .accessibilityLabel("Content type for \(folder.name)")
-            .librarySettingsIntrinsicControl()
             Button { scanner.scan(folder.id) } label: { Image(systemName: "arrow.clockwise") }
                 .frame(width: LibrarySettingsLayout.folderActionSize, height: LibrarySettingsLayout.folderActionSize)
                 .disabled(busy || scanner.isScanning || !folder.isAvailable)
@@ -778,17 +825,17 @@ struct LibraryEmbeddedSettingsPane: View {
                 } else {
                     if !hiddenEntries.isEmpty {
                         visibilityHeading("Hidden")
-                        ForEach(hiddenEntries) { entry in visibilityRow(entry) }
+                        LibrarySettingsSeparatedRows(items: hiddenEntries) { entry in visibilityRow(entry) }
                     }
                     if !ignoredEntries.isEmpty {
                         if !hiddenEntries.isEmpty { Divider() }
                         visibilityHeading("Ignored")
-                        ForEach(ignoredEntries) { entry in visibilityRow(entry) }
+                        LibrarySettingsSeparatedRows(items: ignoredEntries) { entry in visibilityRow(entry) }
                     }
                     if !classificationOverrides.isEmpty {
                         if !hiddenEntries.isEmpty || !ignoredEntries.isEmpty { Divider() }
                         visibilityHeading("Other Videos")
-                        ForEach(classificationOverrides) { entry in
+                        LibrarySettingsSeparatedRows(items: classificationOverrides) { entry in
                             restorationRow(title: entry.title,
                                            subtitle: "\(entry.fileCount) \(entry.fileCount == 1 ? "file" : "files")",
                                            actionTitle: "Reset") {
@@ -976,6 +1023,15 @@ struct LibraryAutoDeleteMasterControls: View {
         return configuration.delayHours != delayHours || configuration.retainedEpisodes != retainedEpisodes
     }
 
+    static func delayTitle(_ hours: Int) -> String {
+        if !delayChoices.contains(hours) { return "\(hours) hours (current)" }
+        return "\(hours) \(hours == 1 ? "hour" : "hours")"
+    }
+
+    static func retainedTitle(_ episodes: Int) -> String {
+        retainedChoices.contains(episodes) ? "\(episodes)" : "\(episodes) (current)"
+    }
+
     static func canApplyDefaults(delayHours: Int, retainedEpisodes: Int) -> Bool {
         delayChoices.contains(delayHours) && retainedChoices.contains(retainedEpisodes)
     }
@@ -990,7 +1046,7 @@ struct LibraryAutoDeleteMasterControls: View {
                 }
             ))
             .toggleStyle(.switch)
-            .controlSize(.small)
+            .controlSize(.mini)
             .disabled(controlsDisabled)
             .accessibilityLabel("Enable Auto-delete after watching")
 
@@ -1010,28 +1066,28 @@ struct LibraryAutoDeleteMasterControls: View {
             // configuration rows inflate the ordinary Library Settings panel.
             if enabled {
                 timingRow("Deletion delay") {
-                    Picker("Deletion delay", selection: $delayHours) {
+                    LibrarySettingsSelectionMenu(title: "Deletion delay",
+                        valueTitle: Self.delayTitle(delayHours), selection: $delayHours) {
                         if !Self.delayChoices.contains(delayHours) {
-                            Text("\(delayHours) hours (current)").tag(delayHours).disabled(true)
+                            Text(Self.delayTitle(delayHours)).tag(delayHours).disabled(true)
                         }
                         ForEach(Self.delayChoices, id: \.self) { hours in
-                            Text("\(hours) \(hours == 1 ? "hour" : "hours")").tag(hours)
+                            Text(Self.delayTitle(hours)).tag(hours)
                         }
                     }
-                    .pickerStyle(.menu)
                     .disabled(defaultsDisabled)
                 }
 
                 timingRow("Retain completed episodes") {
-                    Picker("Retain completed episodes", selection: $retainedEpisodes) {
+                    LibrarySettingsSelectionMenu(title: "Retain completed episodes",
+                        valueTitle: Self.retainedTitle(retainedEpisodes), selection: $retainedEpisodes) {
                         if !Self.retainedChoices.contains(retainedEpisodes) {
-                            Text("\(retainedEpisodes) (current)").tag(retainedEpisodes).disabled(true)
+                            Text(Self.retainedTitle(retainedEpisodes)).tag(retainedEpisodes).disabled(true)
                         }
                         ForEach(Self.retainedChoices, id: \.self) { episodes in
-                            Text("\(episodes)").tag(episodes)
+                            Text(Self.retainedTitle(episodes)).tag(episodes)
                         }
                     }
-                    .pickerStyle(.menu)
                     .disabled(defaultsDisabled)
                 }
 
@@ -1064,10 +1120,13 @@ struct LibraryAutoDeleteMasterControls: View {
         if compact {
             VStack(alignment: .leading, spacing: LibraryEmbeddedSettingsLayout.headingGap) {
                 Text(title)
-                control().labelsHidden().librarySettingsIntrinsicControl().accessibilityLabel(title)
+                control()
             }
         } else {
-            control().librarySettingsIntrinsicControl()
+            HStack(spacing: 8) {
+                Text(title)
+                control()
+            }
         }
     }
 
@@ -1138,21 +1197,23 @@ struct LibraryAutoDeleteSettingsSection: View {
     var body: some View {
         if !entries.isEmpty {
             VStack(alignment: .leading, spacing: LibrarySettingsLayout.folderRowGap) {
-                Text("Rules and pending deletions")
-                    .font(.system(size: 13, weight: .semibold))
-                    .accessibilityAddTraits(.isHeader)
-                Text("Pending deletions show their due time or hold status. Canceling a movie also disables its rule. Canceling an individual episode leaves the series rule enabled; Disable rule cancels all its pending episodes.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if loadFailed {
-                    Text("Could not refresh auto-delete entries.")
+                VStack(alignment: .leading, spacing: LibrarySettingsLayout.folderRowGap) {
+                    Text("Rules and pending deletions")
+                        .font(.system(size: 13, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Text("Pending deletions show their due time or hold status. Canceling a movie also disables its rule. Canceling an individual episode leaves the series rule enabled; Disable rule cancels all its pending episodes.")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if loadFailed {
+                        Text("Could not refresh auto-delete entries.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
                 }
+                .padding(.horizontal, LibrarySettingsLayout.folderRowHorizontalInset)
 
-                ForEach(Self.groupedEntries(entries)) { group in
+                LibrarySettingsSeparatedRows(items: Self.groupedEntries(entries)) { group in
                     VStack(alignment: .leading, spacing: 6) {
                         if let rule = group.rule {
                             entryRow(rule, title: rule.title, showAction: group.showsRuleAction)
@@ -1162,14 +1223,12 @@ struct LibraryAutoDeleteSettingsSection: View {
                                 .padding(.leading, group.rule != nil && pending.episodeLabel != nil ? 12 : 0)
                         }
                     }
+                    .padding(.horizontal, LibrarySettingsLayout.folderRowHorizontalInset)
                     .padding(.vertical, LibrarySettingsLayout.folderRowVerticalInset)
                     .frame(minHeight: LibrarySettingsLayout.folderRowMinimumHeight)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            // One shared inset aligns the heading, copy, and every rule row.
-            // Individual episode nesting remains independent of this inset.
-            .padding(.horizontal, LibrarySettingsLayout.folderRowHorizontalInset)
         }
     }
 

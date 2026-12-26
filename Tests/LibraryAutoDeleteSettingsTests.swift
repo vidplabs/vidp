@@ -44,7 +44,7 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
             host.layoutSubtreeIfNeeded()
             heights.append(height)
             let nativeSwitch = try XCTUnwrap(descendants(host).compactMap { $0 as? NSSwitch }.first)
-            XCTAssertEqual(nativeSwitch.controlSize, .small)
+            XCTAssertEqual(nativeSwitch.controlSize, .mini)
             let parent = try XCTUnwrap(nativeSwitch.superview)
             let aligned = nativeSwitch.alignmentRect(forFrame: nativeSwitch.frame)
             XCTAssertTrue(parent.bounds.insetBy(dx: -1, dy: -1).contains(aligned),
@@ -56,8 +56,16 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
             regularHost.layoutSubtreeIfNeeded()
             let regular = try XCTUnwrap(descendants(regularHost).compactMap { $0 as? NSSwitch }.first)
             XCTAssertEqual(regular.controlSize, .regular)
+            let smallHost = NSHostingView(rootView: Toggle("Enable Auto-delete after watching", isOn: .constant(enabled))
+                .toggleStyle(.switch).controlSize(.small))
+            smallHost.frame.size = smallHost.fittingSize
+            smallHost.layoutSubtreeIfNeeded()
+            let small = try XCTUnwrap(descendants(smallHost).compactMap { $0 as? NSSwitch }.first)
+            XCTAssertEqual(small.controlSize, .small)
             XCTAssertLessThan(nativeSwitch.fittingSize.height, regular.fittingSize.height)
-            print("Native master switch \(enabled ? "on" : "off"): small \(nativeSwitch.fittingSize), regular \(regular.fittingSize), control allocation \(aligned.size)")
+            XCTAssertLessThan(nativeSwitch.fittingSize.height, small.fittingSize.height)
+            XCTAssertLessThan(nativeSwitch.fittingSize.width, small.fittingSize.width)
+            print("Native master switch \(enabled ? "on" : "off"): mini \(nativeSwitch.fittingSize), small \(small.fittingSize), regular \(regular.fittingSize), control allocation \(aligned.size)")
         }
         XCTAssertGreaterThan(heights[1], heights[0], "Global timing options only occupy space when enabled")
         if let directory = ProcessInfo.processInfo.environment["VIDP_DESIGN_QA_DIR"] {
@@ -91,6 +99,11 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         XCTAssertFalse(LibraryAutoDeleteMasterControls.canApplyDefaults(delayHours: 720, retainedEpisodes: 1))
         XCTAssertFalse(LibraryAutoDeleteMasterControls.canApplyDefaults(delayHours: 25, retainedEpisodes: 1))
         XCTAssertFalse(LibraryAutoDeleteMasterControls.canApplyDefaults(delayHours: 24, retainedEpisodes: 6))
+        XCTAssertEqual(LibraryAutoDeleteMasterControls.delayTitle(1), "1 hour")
+        XCTAssertEqual(LibraryAutoDeleteMasterControls.delayTitle(24), "24 hours")
+        XCTAssertEqual(LibraryAutoDeleteMasterControls.delayTitle(25), "25 hours (current)")
+        XCTAssertEqual(LibraryAutoDeleteMasterControls.retainedTitle(1), "1")
+        XCTAssertEqual(LibraryAutoDeleteMasterControls.retainedTitle(6), "6 (current)")
     }
 
     @MainActor
@@ -136,13 +149,48 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(enabledCandidate).enabled)
         let rows = try await store.indexedVideos()
         let movieID = try XCTUnwrap(rows.first).id
-        try await store.setWatched([movieID], watched: true)
+
+        // A real session writes canonical checkpoints for the exact indexed
+        // file. Its preferences and database are isolated from the app.
+        let suite = "vidp.autodelete.settings.qa." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let playback = LibraryPlaybackSession(defaults: defaults, databaseURL: root.appendingPathComponent("Library.sqlite"))
+        func checkpoint(_ position: Double) async {
+            playback.savePosition(path: movie.path, position: position, duration: 1000)
+            await withCheckedContinuation { continuation in
+                playback.flush { continuation.resume() }
+            }
+        }
+        let eligibilityTime = Date(timeIntervalSince1970: 2_000_000_000)
+        await checkpoint(100)
+        _ = try await store.recomputeAutoDelete(now: eligibilityTime)
+        let midplay = try await store.autoDeleteEntries()
+        let notScheduled = try XCTUnwrap(midplay.first)
+        XCTAssertEqual(midplay.count, 1)
+        XCTAssertTrue(notScheduled.isRule)
+        XCTAssertEqual(notScheduled.detail, "Not scheduled · Deletes this exact file 24 hours after it is watched and eligible")
+        let unscheduledGroup = try XCTUnwrap(LibraryAutoDeleteSettingsSection.groupedEntries(midplay).first)
+        XCTAssertEqual(unscheduledGroup.actionEntries, [notScheduled])
+        XCTAssertEqual(LibraryAutoDeleteSettingsSection.actionTitle(for: notScheduled), "Disable rule")
+        let unscheduledGeneration = fixture.data.generation
+        _ = await fixture.data.refresh()
+        let unscheduledHeight = try await fixture.awaitDocument(after: unscheduledGeneration, folders: folderIDs,
+            autoDeleteIDs: [notScheduled.id], masterEnabled: true) { $0 > baselineHeight + 48 }
+        XCTAssertEqual(fixture.window.frame, hostFrame)
+        try fixture.scrollAndCapture("settings-movie-not-scheduled.png", fraction: 0.5)
+
+        // The native rule row changes only after the canonical watched
+        // checkpoint is recorded and the exact file becomes eligible.
+        await checkpoint(950)
+        _ = try await store.recomputeAutoDelete(now: eligibilityTime)
         let entries = try await store.autoDeleteEntries()
         let rule = try XCTUnwrap(entries.first(where: { $0.isRule }))
         let pending = try XCTUnwrap(entries.first(where: { !$0.isRule }))
         XCTAssertNotEqual(rule.id, pending.id)
-        XCTAssertFalse(rule.detail.isEmpty)
-        XCTAssertFalse(pending.detail.isEmpty)
+        XCTAssertEqual(rule.detail, "This exact file")
+        let expectedDue = eligibilityTime.addingTimeInterval(86_400).formatted(date: .abbreviated, time: .shortened)
+        XCTAssertEqual(pending.detail, "Due \(expectedDue) · waits until playback and scanning are idle")
         let groups = LibraryAutoDeleteSettingsSection.groupedEntries(entries)
         XCTAssertEqual(groups.count, 1)
         XCTAssertEqual(groups.first?.rule, rule)
@@ -156,9 +204,10 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         _ = await fixture.data.refresh()
         let activeHeight = try await fixture.awaitDocument(after: activeGeneration, folders: folderIDs,
             autoDeleteIDs: Set(entries.map(\.id)), masterEnabled: true) {
-            $0 > baselineHeight + 48
+            $0 > unscheduledHeight
         }
-        XCTAssertGreaterThan(activeHeight, baselineHeight + 48, "Actual entries grow the native scroll document")
+        XCTAssertGreaterThan(activeHeight, unscheduledHeight, "The actual due status grows the native movie row")
+        try fixture.scrollAndCapture("settings-movie-pending.png", fraction: 0.5)
         XCTAssertEqual(fixture.window.frame, hostFrame, "Auto-delete settings cannot resize the main host")
 
         var routed: [String] = []
@@ -212,6 +261,7 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         let singleGroup = try XCTUnwrap(LibraryAutoDeleteSettingsSection.groupedEntries(onlyRule).first)
         XCTAssertEqual(singleGroup.actionEntries, [single])
         XCTAssertTrue(singleGroup.showsRuleAction)
+        XCTAssertEqual(single.detail, "Not scheduled · Deletes this exact file 48 hours after it is watched and eligible")
         try await scanner.cancelAutoDelete(single.id)
         let afterRule = try await store.autoDeleteEntries()
         XCTAssertTrue(afterRule.isEmpty)
@@ -272,8 +322,14 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
             let candidate = try await store.autoDeleteCandidate(path: file.path)
             try await store.enableAutoDelete(XCTUnwrap(candidate))
         }
+        let unscheduledEntries = try await store.autoDeleteEntries()
+        let unscheduledSeries = try XCTUnwrap(unscheduledEntries.first { $0.isSeries })
+        XCTAssertTrue(unscheduledSeries.isRule)
+        XCTAssertEqual(unscheduledSeries.detail, "No episodes scheduled · 24-hour delay starts once watched and eligible · Retain 1 completed episode")
+        XCTAssertEqual(LibraryAutoDeleteSettingsSection.groupedEntries(unscheduledEntries).first { $0.id == unscheduledSeries.id }?.actionEntries, [unscheduledSeries])
         let rows = try await store.indexedVideos()
-        try await store.setWatched(rows.map(\.id), watched: true)
+        let eligibility = Date(timeIntervalSince1970: 2_000_000_000)
+        try await store.setWatched(rows.map(\.id), watched: true, now: eligibility)
         let entries = try await store.autoDeleteEntries()
         let groups = LibraryAutoDeleteSettingsSection.groupedEntries(entries)
         XCTAssertEqual(groups.count, 3)
@@ -296,6 +352,9 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         XCTAssertTrue(series.pending.allSatisfy { $0.ruleID == series.id })
         XCTAssertEqual(series.actionEntries, [try XCTUnwrap(series.rule)] + series.pending)
         XCTAssertTrue(series.showsRuleAction)
+        XCTAssertEqual(series.rule?.detail, "Future requests: 24-hour delay starts once watched and eligible · Retain 1 completed episode")
+        let due = eligibility.addingTimeInterval(86_400).formatted(date: .abbreviated, time: .shortened)
+        XCTAssertTrue(series.pending.allSatisfy { $0.detail == "Due \(due) · waits until playback and scanning are idle" })
 
         var routed: [String] = []
         let section = LibraryAutoDeleteSettingsSection(entries: entries, isBusy: false, loadFailed: false) { routed.append($0) }
@@ -318,8 +377,9 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         // episodes at both approved form widths. The group uses one shared
         // horizontal inset, not a second inset on individual rule rows.
         if let directory = ProcessInfo.processInfo.environment["VIDP_DESIGN_QA_DIR"] {
-            for width: CGFloat in [760, 492] {
-                let host = NSHostingController(rootView: LibraryAutoDeleteSettingsSection(entries: entries,
+            for (name, snapshot) in [("not-scheduled", unscheduledEntries), ("pending", entries)] {
+              for width: CGFloat in [760, 492] {
+                let host = NSHostingController(rootView: LibraryAutoDeleteSettingsSection(entries: snapshot,
                     isBusy: false, loadFailed: false, cancel: { _ in })
                     .padding(.vertical, LibraryEmbeddedSettingsLayout.rowVerticalInset)
                     .background(LibraryV2Theme.surface(.dark))
@@ -333,7 +393,8 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
                 host.view.cacheDisplay(in: host.view.bounds, to: bitmap)
                 let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
                 XCTAssertGreaterThan(png.count, 1000)
-                try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("settings-pending-\(Int(width)).png"))
+                try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("settings-\(name)-\(Int(width)).png"))
+              }
             }
         }
         try await store.cancelAutoDelete(cancelEpisode.id)

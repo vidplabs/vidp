@@ -211,9 +211,25 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
 
     func entries() -> [LibraryAutoDeleteEntry] {
         guard configuration.enabled else { return [] }
+        let pendingRuleIDs = Set(pending.map { $0.eligibility.ruleID })
         let ruleRows = rules.map { rule in
-            let scope = rule.scope.isSeries ? " · Retain \(rule.gap) completed episode(s)" : " · This exact file"
-            return LibraryAutoDeleteEntry(id: rule.id, title: rule.scope.title, detail: "Permanent deletion after \(rule.delayHours)h\(scope)", isRule: true, ruleID: rule.id, isSeries: rule.scope.isSeries, episodeLabel: nil)
+            let isScheduled = pendingRuleIDs.contains(rule.id)
+            let delay = "\(rule.delayHours) \(rule.delayHours == 1 ? "hour" : "hours")"
+            let detail: String
+            if rule.scope.isSeries {
+                let status = isScheduled ? "Future requests: " : "No episodes scheduled · "
+                let buffer = "Retain \(rule.gap) completed \(rule.gap == 1 ? "episode" : "episodes")"
+                detail = "\(status)\(rule.delayHours)-hour delay starts once watched and eligible · \(buffer)"
+            } else if isScheduled {
+                // The pending row owns its actual deadline or hold reason;
+                // changing global defaults must not misdescribe that deadline.
+                detail = "This exact file"
+            } else {
+                // Unwatched, unavailable, changed identity, or replay
+                // suppression all legitimately leave a rule unscheduled.
+                detail = "Not scheduled · Deletes this exact file \(delay) after it is watched and eligible"
+            }
+            return LibraryAutoDeleteEntry(id: rule.id, title: rule.scope.title, detail: detail, isRule: true, ruleID: rule.id, isSeries: rule.scope.isSeries, episodeLabel: nil)
         }
         let pendingRows = pending.map { p in
             let status = p.executing ? "Previous deletion may have been interrupted; verify the file and cancel this request."

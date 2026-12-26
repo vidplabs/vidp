@@ -236,6 +236,33 @@ final class LibraryV2SettingsTests: XCTestCase {
     }
 
     @MainActor
+    func testSettingsSeparatedRowsInsertExactlyOnePointBetweenEntries() throws {
+        struct FixtureRow: Identifiable { let id: Int }
+        for count in [1, 2, 3] {
+            let items = (0..<count).map(FixtureRow.init(id:))
+            let host = NSHostingView(rootView: LibrarySettingsSeparatedRows(items: items) { _ in
+                Color(red: 1, green: 0, blue: 0).frame(height: 20)
+            }.frame(width: 200))
+            host.frame.size = host.fittingSize
+            host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(host.fittingSize.height, CGFloat(count * 20 + count - 1), accuracy: 0.5)
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            var redBands = 0, wasRed = false
+            for y in 0..<bitmap.pixelsHigh {
+                let color = try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: y)?.usingColorSpace(.deviceRGB))
+                let red = color.redComponent > 0.7 && color.redComponent - color.greenComponent > 0.4 && color.redComponent - color.blueComponent > 0.4
+                if red && !wasRed { redBands += 1 }
+                wasRed = red
+                if y == 0 || y == bitmap.pixelsHigh - 1 {
+                    XCTAssertTrue(red, "No leading or trailing divider")
+                }
+            }
+            XCTAssertEqual(redBands, count)
+        }
+    }
+
+    @MainActor
     func testNativeEmbeddedSettingsRefreshesAndScrollsWithoutResizingHost() async throws {
         guard NSScreen.main != nil else { throw XCTSkip("Native layout requires a display") }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -255,7 +282,7 @@ final class LibraryV2SettingsTests: XCTestCase {
 
         let folder = root.appendingPathComponent(Array(repeating: "SyntheticLongFolder", count: 6).joined(separator: " "))
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        for (index, name) in ["Hidden Example (2024).mkv", "Ignored Example (2024).mkv", "Other Example (2024).mkv"].enumerated() {
+        for (index, name) in ["Hidden Example One (2024).mkv", "Hidden Example Two (2024).mkv", "Ignored Example One (2024).mkv", "Ignored Example Two (2024).mkv", "Other Example One (2024).mkv", "Other Example Two (2024).mkv"].enumerated() {
             try Data(repeating: UInt8(index + 1), count: 1_100_000 + index).write(to: folder.appendingPathComponent(name))
         }
         try await store.add(folder)
@@ -268,19 +295,26 @@ final class LibraryV2SettingsTests: XCTestCase {
         XCTAssertEqual(fixture.window.frame, originalFrame, "Adding folders must change only the scroll document")
 
         let indexed = try await store.indexedVideos()
-        let hidden = try XCTUnwrap(indexed.first { $0.title.contains("Hidden") })
-        let ignored = try XCTUnwrap(indexed.first { $0.title.contains("Ignored") })
-        let other = try XCTUnwrap(indexed.first { $0.title.contains("Other") })
-        _ = try await store.setLibraryHidden(.video(hidden.id), hidden: true)
-        _ = try await store.setUserIgnored(mediaID: ignored.id, ignored: true)
-        let override = try await store.markNotMovieOrShow(.video(other.id))
-        let overrideID = try XCTUnwrap(override).id
+        let hidden = indexed.filter { $0.title.contains("Hidden") }
+        let ignored = indexed.filter { $0.title.contains("Ignored") }
+        let others = indexed.filter { $0.title.contains("Other") }
+        XCTAssertEqual(hidden.count, 2)
+        XCTAssertEqual(ignored.count, 2)
+        XCTAssertEqual(others.count, 2)
+        for item in hidden { _ = try await store.setLibraryHidden(.video(item.id), hidden: true) }
+        for item in ignored { _ = try await store.setUserIgnored(mediaID: item.id, ignored: true) }
+        var overrideIDs = Set<String>()
+        for item in others {
+            let override = try await store.markNotMovieOrShow(.video(item.id))
+            overrideIDs.insert(try XCTUnwrap(override).id)
+        }
+        XCTAssertEqual(overrideIDs.count, 2)
         let entries = try await store.libraryVisibilityEntries()
-        XCTAssertEqual(entries.count, 2)
+        XCTAssertEqual(entries.count, 4)
         let visibilityGeneration = fixture.data.generation
         scanner.publishLibraryItemChange()
         let visibilityHeight = try await fixture.awaitDocument(after: visibilityGeneration, folders: folderIDs,
-            entries: Set(entries.map(\.id)), overrides: [overrideID]) { $0 > oneHeight + 20 }
+            entries: Set(entries.map(\.id)), overrides: overrideIDs) { $0 > oneHeight + 20 }
         XCTAssertGreaterThan(visibilityHeight, oneHeight)
         XCTAssertEqual(fixture.window.frame, originalFrame)
         // All displayed labels are real native controls at both actual pane
@@ -289,17 +323,17 @@ final class LibraryV2SettingsTests: XCTestCase {
         if ProcessInfo.processInfo.environment["VIDP_DESIGN_QA_DIR"] != nil {
             for (width, compact) in [(1000.0, false), (530.0, true)] {
                 fixture.resize(to: CGSize(width: width, height: 460), compact: compact)
-                _ = try await fixture.awaitDocument(folders: folderIDs, entries: Set(entries.map(\.id)), overrides: [overrideID])
-                for (fraction, section) in [(0.0, "top"), (0.35, "middle"), (0.66, "restoration"), (1.0, "support")] {
+                _ = try await fixture.awaitDocument(folders: folderIDs, entries: Set(entries.map(\.id)), overrides: overrideIDs)
+                for (fraction, section) in [(0.0, "top"), (0.35, "middle"), (0.52, "restoration-hidden"), (0.66, "restoration-ignored"), (0.78, "restoration-other"), (1.0, "support")] {
                     try fixture.scrollAndCapture("settings-actions-\(Int(width))-\(section).png", fraction: fraction)
                 }
             }
             fixture.resize(to: CGSize(width: 1000, height: 460), compact: false)
-            _ = try await fixture.awaitDocument(folders: folderIDs, entries: Set(entries.map(\.id)), overrides: [overrideID])
+            _ = try await fixture.awaitDocument(folders: folderIDs, entries: Set(entries.map(\.id)), overrides: overrideIDs)
         }
         let restoreGeneration = fixture.data.generation
         for entry in entries { _ = try await scanner.restoreItemVisibility(entry.id) }
-        _ = try await scanner.resetItemClassification(overrideID)
+        for overrideID in overrideIDs { _ = try await scanner.resetItemClassification(overrideID) }
         let restored = try await fixture.awaitDocument(after: restoreGeneration, folders: folderIDs) {
             abs($0 - oneHeight) <= 3
         }
