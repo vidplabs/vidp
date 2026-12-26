@@ -1297,7 +1297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         // or a checkpoint releasing a persisted replay/cancel suppression.
         // Unchanged periodic progress does not revalidate the whole Library.
         playbackLibrary.savePosition(path: path, position: position, duration: duration) { [weak self] in
-            Task { @MainActor in await self?.libraryScanner.refreshAutoDeleteEligibility() }
+            Task { @MainActor in await self?.libraryScanner.refreshAutoDeleteEligibility(afterCheckpoint: true) }
         }
     }
 

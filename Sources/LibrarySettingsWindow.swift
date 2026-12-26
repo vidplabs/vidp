@@ -309,14 +309,22 @@ final class LibraryScanActions: ObservableObject {
         scan()
     }
 
+    private var checkpointNeedsPublish = false
     private lazy var autoDeleteReconciliation = LibraryAutoDeleteReconciliation { [weak self] in
         guard let self else { return }
+        // The checkpoint may already have withdrawn durable requests, even
+        // if the physical reconciliation is deferred or returns no change.
+        // Coalesce both invalidation notifications and physical refreshes.
+        var changed = self.checkpointNeedsPublish
+        self.checkpointNeedsPublish = false
+        defer { if changed { self.publishLibraryItemChange() } }
         do {
-            if try await self.store.recomputeAutoDelete() { self.publishLibraryItemChange() }
+            if try await self.store.recomputeAutoDelete() { changed = true }
         } catch { NSLog("vidp: Auto-delete watched reconciliation deferred (\(type(of: error)))") }
     }
 
-    func refreshAutoDeleteEligibility() async {
+    func refreshAutoDeleteEligibility(afterCheckpoint: Bool = false) async {
+        if afterCheckpoint { checkpointNeedsPublish = true }
         await autoDeleteReconciliation.request()
     }
 

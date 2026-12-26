@@ -51,7 +51,7 @@ final class LibraryAutoDeletePlaybackTests: XCTestCase {
             playback.savePosition(path: file.path, position: position, duration: 1200) { notification.record() }
             await withCheckedContinuation { continuation in playback.flush { continuation.resume() } }
             XCTAssertEqual(notification.count, expectChange ? 1 : 0)
-            if notification.count > 0 { await scanner.refreshAutoDeleteEligibility() }
+            if notification.count > 0 { await scanner.refreshAutoDeleteEligibility(afterCheckpoint: true) }
         }
         await checkpoint(100, expectChange: false)
         let early = try await store.indexedVideos()
@@ -72,13 +72,24 @@ final class LibraryAutoDeletePlaybackTests: XCTestCase {
         await checkpoint(1040, expectChange: false)
         XCTAssertEqual(scanner.revision, scheduledRevision)
 
+        let control = LibraryScanControl(); control.setPaused(true)
+        let scan = Task { try await store.scan(control: control) }
+        defer { control.setPaused(false); scan.cancel() }
+        let afterDeadline = Date().addingTimeInterval(48 * 3600)
+        var active = false
+        for _ in 0..<100 {
+            if try await store.hasDueAutoDelete(now: afterDeadline, reconcile: false) == false { active = true; break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(active)
         await checkpoint(250, expectChange: true)
         let replay = try await store.indexedVideos()
         XCTAssertFalse(try XCTUnwrap(replay.first).isWatched)
         let canceled = try await store.autoDeleteEntries()
         XCTAssertTrue(canceled.allSatisfy(\.isRule))
-        XCTAssertGreaterThan(scanner.revision, scheduledRevision)
+        XCTAssertGreaterThan(scanner.revision, scheduledRevision, "Publish atomically canceled requests during a paused scan")
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        control.setPaused(false); _ = try await scan.value
     }
 
 }

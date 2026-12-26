@@ -874,26 +874,28 @@ public actor LibraryFolderStore {
     /// Include missing, hidden, ignored, unregistered and duplicate episode
     /// rows as blockers rather than silently jumping over them.
     private func autoDeleteIndexedState(_ scope: LibraryAutoDeleteScope) throws -> [AutoDeleteIndexedState] {
+        try pool().read { db in try Self.autoDeleteIndexedState(scope, in: db) }
+    }
+
+    private static func autoDeleteIndexedState(_ scope: LibraryAutoDeleteScope, in db: Database) throws -> [AutoDeleteIndexedState] {
         let predicate = scope.isSeries ? "i.kind = 'episode' AND i.show_id = ?" : "m.id = ?"
         guard let id = scope.showID ?? scope.movieID else { return [] }
-        return try pool().read { db in
-            try Row.fetchAll(db, sql: """
-                SELECT m.id, m.rel_path, f.last_known_path, i.season_number, i.episode_number, i.episode_end,
-                    coalesce(p.watched, 0) AS watched, p.position_updated_at,
-                    (coalesce(f.enabled, 0) = 1 AND m.state = 'present' AND m.user_ignored = 0
-                      AND i.user_hidden = 0 AND coalesce(s.user_hidden, 0) = 0 AND m.fingerprint IS NOT NULL) AS available,
-                    (coalesce(f.enabled, 0) = 1 AND m.state IN ('present','offline','missing') AND m.user_ignored = 0
-                      AND i.user_hidden = 0 AND coalesce(s.user_hidden, 0) = 0) AS registered_visible
-                FROM media_file m LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
-                LEFT JOIN library_folder f ON f.id = m.folder_id LEFT JOIN playback_state p ON p.media_file_id = m.id
-                WHERE \(predicate)
-                """, arguments: [id]).map { row in
-                    let root: String? = row["last_known_path"], relative: String = row["rel_path"]
-                    return AutoDeleteIndexedState(id: row["id"], path: root.map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent(relative).path },
-                        season: row["season_number"], episode: row["episode_number"], end: row["episode_end"], watched: row["watched"],
-                        positionClock: row["position_updated_at"], available: row["available"], registeredVisible: row["registered_visible"])
-                }
-        }
+        return try Row.fetchAll(db, sql: """
+            SELECT m.id, m.rel_path, f.last_known_path, i.season_number, i.episode_number, i.episode_end,
+                coalesce(p.watched, 0) AS watched, p.position_updated_at,
+                (coalesce(f.enabled, 0) = 1 AND m.state = 'present' AND m.user_ignored = 0
+                  AND i.user_hidden = 0 AND coalesce(s.user_hidden, 0) = 0 AND m.fingerprint IS NOT NULL) AS available,
+                (coalesce(f.enabled, 0) = 1 AND m.state IN ('present','offline','missing') AND m.user_ignored = 0
+                  AND i.user_hidden = 0 AND coalesce(s.user_hidden, 0) = 0) AS registered_visible
+            FROM media_file m LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
+            LEFT JOIN library_folder f ON f.id = m.folder_id LEFT JOIN playback_state p ON p.media_file_id = m.id
+            WHERE \(predicate)
+            """, arguments: [id]).map { row in
+                let root: String? = row["last_known_path"], relative: String = row["rel_path"]
+                return AutoDeleteIndexedState(id: row["id"], path: root.map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent(relative).path },
+                    season: row["season_number"], episode: row["episode_number"], end: row["episode_end"], watched: row["watched"],
+                    positionClock: row["position_updated_at"], available: row["available"], registeredVisible: row["registered_visible"])
+            }
     }
 
     private func autoDeletePositionClock(_ id: Int64, in db: Database) throws -> Double? {
@@ -939,8 +941,8 @@ public actor LibraryFolderStore {
 
     /// Structurally eligible watched identities ignoring temporary physical
     /// unavailability. This can hold an existing request, never create one.
-    private func autoDeletePotential(_ rule: LibraryAutoDeleteState.Rule) throws -> Set<Int64> {
-        let rows = try autoDeleteIndexedState(rule.scope)
+    private static func autoDeletePotential(_ rule: LibraryAutoDeleteState.Rule, in db: Database) throws -> Set<Int64> {
+        let rows = try autoDeleteIndexedState(rule.scope, in: db)
         guard rule.scope.isSeries else {
             return Set(rows.filter { $0.watched && $0.registeredVisible }.map(\.id))
         }
@@ -959,6 +961,42 @@ public actor LibraryFolderStore {
             result.formUnion(run.dropLast(min(run.count, rule.gap)))
         }
         return result
+    }
+
+    /// A canonical watched -> unwatched transition must withdraw authorization
+    /// in the same database transaction. Deferred/coalesced reconciliation
+    /// (including while scanning) may otherwise miss an entire loss of
+    /// eligibility followed by rewatching. SQL-only; never validate files or
+    /// create requests here, and leave unrelated eligible deadlines intact.
+    static func invalidateAutoDeleteAfterUnwatch(_ ids: Set<Int64>, in db: Database) throws {
+        guard !ids.isEmpty else { return }
+        var state: LibraryAutoDeleteState
+        do { state = try LibraryAutoDeleteState.load(db) }
+        catch is DecodingError { return } // Undecodable state cannot authorize deletion.
+        guard state.configuration.enabled, !state.rules.isEmpty else { return }
+        let shows = try Set(ids.compactMap { id in
+            try Int64.fetchOne(db, sql: """
+                SELECT i.show_id FROM media_file m JOIN item i ON i.id = m.item_id
+                WHERE m.id = ? AND i.kind = 'episode' AND i.show_id IS NOT NULL
+                """, arguments: [id])
+        })
+        let affected = state.rules.filter { rule in
+            rule.scope.showID.map(shows.contains) == true || rule.scope.movieID.map(ids.contains) == true
+        }
+        guard !affected.isEmpty else { return }
+        let potential = try Dictionary(uniqueKeysWithValues: affected.map {
+            ($0.id, try autoDeletePotential($0, in: db))
+        })
+        state.pending.removeAll { request in
+            !request.executing && potential[request.eligibility.ruleID].map {
+                !$0.contains(request.eligibility.proof.mediaID)
+            } == true
+        }
+        state.suppressions.removeAll { ids.contains($0.proof.mediaID) }
+        // Reject a physical reconciliation snapshot begun before this
+        // transition even if there was not yet a request to withdraw.
+        state.eligibilityInvalidation = UUID()
+        try state.save(db)
     }
 
     private func autoDeleteIndexMatches(_ proof: LibraryAutoDeleteProof) throws -> Bool {
@@ -996,7 +1034,9 @@ public actor LibraryFolderStore {
         // deadline. Missing prerequisites cannot create new requests or allow
         // execution; unwatched/ambiguous/changed identity cancels the request.
         // Interrupted unlink markers are never silently retried.
-        let potential = try Dictionary(uniqueKeysWithValues: state.rules.map { ($0.id, try autoDeletePotential($0)) })
+        let potential = try pool().read { db in
+            try Dictionary(uniqueKeysWithValues: state.rules.map { ($0.id, try Self.autoDeletePotential($0, in: db)) })
+        }
         var retained: [LibraryAutoDeleteState.Pending] = []
         for var request in state.pending {
             if request.executing { retained.append(request); continue }
@@ -1422,7 +1462,11 @@ public actor LibraryFolderStore {
 
     private static func setWatched(_ ids: Set<Int64>, watched: Bool, now: Date, in db: Database) throws {
         let timestamp = now.timeIntervalSince1970
+        var unwatched = Set<Int64>()
         for id in ids {
+            if !watched, try Bool.fetchOne(db, sql: "SELECT watched FROM playback_state WHERE media_file_id = ?", arguments: [id]) == true {
+                unwatched.insert(id)
+            }
             try db.execute(sql: """
                 INSERT INTO playback_state (media_file_id, position, watched, updated_at, position_updated_at)
                 SELECT id, 0, ?, ?, ? FROM media_file WHERE id = ?
@@ -1430,6 +1474,7 @@ public actor LibraryFolderStore {
                     updated_at = excluded.updated_at, position_updated_at = excluded.position_updated_at
                 """, arguments: [watched, timestamp, timestamp, id])
         }
+        try invalidateAutoDeleteAfterUnwatch(unwatched, in: db)
     }
 
     /// Set or clear the explicit ignore decision for one registered media

@@ -180,6 +180,8 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
     var rules: [Rule] = []
     var suppressions: [Suppression] = []
     var pending: [Pending] = []
+    // Optional for backward decoding of existing persisted scheduler records.
+    var eligibilityInvalidation: UUID? = nil
 
     static func load(_ db: Database) throws -> Self {
         guard let encoded = try String.fetchOne(db, sql: "SELECT value FROM settings_kv WHERE key = ?", arguments: [key]) else { return .init() }

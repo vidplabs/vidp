@@ -222,9 +222,7 @@ struct LibraryPlaybackStore {
         return try pool.write { db in
             let id = try binding.map { try Self.mediaID(for: $0, timestamp: timestamp, in: db) }
                 ?? Self.ensureMediaFile(path: path, timestamp: timestamp, fingerprint: fingerprint, in: db)
-            let previouslyWatched = trackAutoDeleteChange
-                ? (try Bool.fetchOne(db, sql: "SELECT watched FROM playback_state WHERE media_file_id = ?", arguments: [id]) ?? false)
-                : watched
+            let previouslyWatched = try Bool.fetchOne(db, sql: "SELECT watched FROM playback_state WHERE media_file_id = ?", arguments: [id]) ?? false
             try db.execute(sql: """
                 INSERT INTO playback_state (media_file_id, position, duration, watched, last_played_at,
                     updated_at, position_updated_at)
@@ -234,6 +232,9 @@ struct LibraryPlaybackStore {
                     last_played_at = excluded.last_played_at, updated_at = excluded.updated_at,
                     position_updated_at = excluded.position_updated_at
                 """, arguments: [id, position, duration, watched, timestamp, timestamp, timestamp])
+            if previouslyWatched && !watched {
+                try LibraryFolderStore.invalidateAutoDeleteAfterUnwatch([id], in: db)
+            }
             guard trackAutoDeleteChange else { return false }
             if previouslyWatched != watched { return true }
             // A fresh canonical checkpoint can release cancellation/replay
