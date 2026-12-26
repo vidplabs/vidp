@@ -157,10 +157,8 @@ enum LibraryManualClassificationStore {
         try db.execute(sql: """
             DELETE FROM season WHERE show_id IN (SELECT id FROM show WHERE local_group_key IS NOT NULL AND provider IS NULL)
               AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = season.show_id AND season_number = season.number);
-            DELETE FROM show WHERE local_group_key IS NOT NULL AND provider IS NULL
-              AND user_hidden = 0 AND user_visibility_updated_at IS NULL
-              AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = show.id);
             """)
+        try LibraryAutoDeleteState.purgeUnenrolledOrphanLocalShows(in: db)
         try LibrarySchema.rebuildSearchIndex(in: db)
         return .init(id: group, title: label, fileCount: selected.count)
     }
