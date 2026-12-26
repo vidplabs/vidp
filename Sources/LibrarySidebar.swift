@@ -46,6 +46,8 @@ struct LibrarySidebar: View {
         let isAvailable: Bool
     }
 
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.displayScale) private var displayScale
     @Binding var selected: LibraryDestination?
     let folders: [Folder]
     let needsReviewCount: Int
@@ -78,18 +80,47 @@ struct LibrarySidebar: View {
                         .tag(LibraryDestination.folder(folder.id))
                         .accessibilityHint(folder.isAvailable ? "" : "Folder is offline")
                 }
-                Button(action: addFolder) {
-                    Label("Add Folder…", systemImage: "plus")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .selectionDisabled()
-                .disabled(!canAddFolder)
+
             }
         }
         .listStyle(.sidebar)
         .accessibilityLabel("Library sidebar")
+        .safeAreaInset(edge: .bottom, spacing: 0) { footer }
+    }
+
+    // Separate from the scrolling folder rows: both actions remain visible
+    // at the bottom of the native sidebar, even with many folders.
+    private var footer: some View {
+        HStack(spacing: 8) {
+            Button(action: addFolder) {
+                Label("Add Folder…", systemImage: "plus")
+                    .frame(height: 28)
+            }
+            .buttonStyle(.plain)
+            .libraryActionCursor()
+            .disabled(!canAddFolder)
+            Spacer(minLength: 0)
+            Button { selected = .settings } label: {
+                Image(systemName: selected == .settings ? "gearshape.fill" : "gearshape")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.primary)
+                    .frame(width: 28, height: 28)
+                    .background {
+                        if selected == .settings { RoundedRectangle(cornerRadius: 8).fill(scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.10)) }
+                    }
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .libraryActionCursor()
+            .accessibilityLabel("Settings")
+            .accessibilityIdentifier("LibrarySettingsGear")
+            .accessibilityAddTraits(selected == .settings ? .isSelected : [])
+            .help("Settings")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.bar)
+        .overlay(alignment: .top) { Rectangle().fill(LibraryV2Theme.hairline(scheme)).frame(height: 1 / max(1, displayScale)).allowsHitTesting(false) }
     }
 
     @ViewBuilder
@@ -128,7 +159,7 @@ extension LibraryDestination {
         case .otherVideos: ("Other Videos", "play.rectangle")
         case .genres: ("Genres", "square.grid.2x2")
         case .needsReview: ("Needs Review", "exclamationmark.circle")
-        case .folder: nil
+        case .folder, .settings: nil
         }
     }
 }

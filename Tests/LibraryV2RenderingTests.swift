@@ -287,6 +287,100 @@ final class LibraryV2RenderingTests: XCTestCase {
     }
 
     @MainActor
+    func testPinnedBrowseHeadersRemainOpaqueWhileNativeContentScrolls() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("QA Movies")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for index in 1...24 {
+            try Data(repeating: UInt8(index), count: 1_100_000 + index)
+                .write(to: folder.appendingPathComponent("QA Film \(index) (2024).mkv"))
+        }
+        let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite"))
+        try await store.add(folder); _ = try await store.scan()
+        let indexed = try await store.indexedVideos()
+        XCTAssertEqual(indexed.filter { $0.kind == "movie" }.count, 24)
+        let folders = try await store.folders()
+        let folderID = try XCTUnwrap(folders.first?.id)
+        let scanner = LibraryScanActions(store: store)
+        func rightScroll(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, scroll.bounds.width > 350,
+               let document = scroll.documentView, document.bounds.height > scroll.contentView.bounds.height + 150 {
+                return scroll
+            }
+            return view.subviews.lazy.compactMap { rightScroll(in: $0) }.first
+        }
+        func bitmap(_ view: NSView) throws -> NSBitmapImageRep {
+            view.layoutSubtreeIfNeeded()
+            let result = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: result)
+            return result
+        }
+        func colorDistance(_ first: NSBitmapImageRep, _ second: NSBitmapImageRep, x: Int, y: Int) -> CGFloat {
+            guard let a = first.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                  let b = second.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return 1 }
+            return max(abs(a.redComponent - b.redComponent), abs(a.greenComponent - b.greenComponent), abs(a.blueComponent - b.blueComponent))
+        }
+        for mode: ColorScheme in [.dark, .light] {
+            for width: CGFloat in [1220, 760] {
+                for (destination, query, label): (LibraryDestination, String, String) in [(.movies, "", "movies"), (.folder(folderID), "", "folder"), (.search, "QA Film", "search")] {
+                    let shell = LibraryWindowShellView(playerContainer: NSView(), scanner: scanner, startLocation: .library,
+                        initialDestination: destination, initialSearchQuery: query) { _ in XCTFail("Rendering cannot play") }
+                    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 720),
+                        styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+                    window.isReleasedWhenClosed = false
+                    window.titleVisibility = .hidden; window.titlebarAppearsTransparent = true
+                    window.appearance = NSAppearance(named: mode == .dark ? .darkAqua : .aqua)
+                    window.contentView = shell
+                    window.setContentSize(CGSize(width: width, height: 720))
+                    window.alphaValue = 0; window.orderBack(nil)
+                    defer { window.close() }
+                    let deadline = ContinuousClock.now + .seconds(5)
+                    while rightScroll(in: shell) == nil && ContinuousClock.now < deadline {
+                        shell.layoutSubtreeIfNeeded()
+                        try await Task.sleep(for: .milliseconds(40))
+                    }
+                    let scroll = try XCTUnwrap(rightScroll(in: shell))
+                    let doc = try XCTUnwrap(scroll.documentView)
+                    let shellRect = window.convertToScreen(shell.convert(shell.bounds, to: nil))
+                    let scrollRect = window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
+                    let headerHeight = shellRect.maxY - scrollRect.maxY + scroll.contentInsets.top
+                    XCTAssertGreaterThan(headerHeight, 32, label)
+                    let before = try bitmap(shell)
+                    let origin = scroll.contentView.bounds.origin
+                    let delta: CGFloat = doc.isFlipped ? 140 : -140
+                    scroll.contentView.scroll(to: CGPoint(x: origin.x, y: origin.y + delta))
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                    try await Task.sleep(for: .milliseconds(80))
+                    XCTAssertGreaterThan(abs(scroll.contentView.bounds.minY - origin.y), 80, label)
+                    let after = try bitmap(shell)
+                    let scale = CGFloat(before.pixelsWide) / shell.bounds.width
+                    var changedHeaderSamples = 0, totalHeaderSamples = 0, changedContentSamples = 0
+                    for y in stride(from: 4, to: Int((headerHeight - 3) * scale), by: 6) {
+                        for x in stride(from: Int(235 * scale), to: before.pixelsWide - Int(20 * scale), by: 8) {
+                            totalHeaderSamples += 1
+                            if colorDistance(before, after, x: x, y: y) > 0.08 { changedHeaderSamples += 1 }
+                        }
+                    }
+                    for y in stride(from: Int((headerHeight + 20) * scale), to: before.pixelsHigh - 10, by: 20) {
+                        for x in stride(from: Int(260 * scale), to: before.pixelsWide - Int(30 * scale), by: 20) {
+                            if colorDistance(before, after, x: x, y: y) > 0.08 { changedContentSamples += 1 }
+                        }
+                    }
+                    XCTAssertGreaterThan(changedContentSamples, 10, "Real poster content moved")
+                    XCTAssertLessThan(Double(changedHeaderSamples) / Double(max(totalHeaderSamples, 1)), 0.01,
+                        "Pinned semantic canvas must not change when cards scroll behind it: \(label) width \(width)")
+                    print("Pinned browse \(label) \(width) \(mode): reserved \(headerHeight), changed header \(changedHeaderSamples)/\(totalHeaderSamples), changed content \(changedContentSamples)")
+                    if let directory = ProcessInfo.processInfo.environment["VIDP_DESIGN_QA_DIR"] {
+                        let file = "browse-pinned-\(label)-\(Int(width))-\(mode == .dark ? "dark" : "light")-scrolled.png"
+                        try XCTUnwrap(after.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: directory).appendingPathComponent(file))
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
     func testExactArtworkFootprintPaletteAndNativeV2Surfaces() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let folder = root.appendingPathComponent("QA Movies")

@@ -60,6 +60,26 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
             print("Native master switch \(enabled ? "on" : "off"): small \(nativeSwitch.fittingSize), regular \(regular.fittingSize), control allocation \(aligned.size)")
         }
         XCTAssertGreaterThan(heights[1], heights[0], "Global timing options only occupy space when enabled")
+        if let directory = ProcessInfo.processInfo.environment["VIDP_DESIGN_QA_DIR"] {
+            for (width, compact) in [(760.0, false), (492.0, true)] {
+                let host = NSHostingController(rootView: LibraryAutoDeleteMasterControls(
+                    configuration: .init(enabled: true), isBusy: false, loadFailed: false, compact: compact,
+                    requestMasterChange: { _ in XCTFail("Rendering does not change master") },
+                    saveDefaults: { _, _ in XCTFail("Rendering does not write defaults") })
+                    .padding(.horizontal, LibraryEmbeddedSettingsLayout.rowHorizontalInset)
+                    .padding(.vertical, LibraryEmbeddedSettingsLayout.rowVerticalInset)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(LibraryV2Theme.surface(.dark)).environment(\.colorScheme, .dark))
+                let proposal = CGSize(width: width, height: 10_000)
+                host.view.frame = CGRect(origin: .zero, size: CGSize(width: width, height: host.sizeThatFits(in: proposal).height))
+                host.view.layoutSubtreeIfNeeded()
+                let bitmap = try XCTUnwrap(host.view.bitmapImageRepForCachingDisplay(in: host.view.bounds))
+                host.view.cacheDisplay(in: host.view.bounds, to: bitmap)
+                let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+                XCTAssertGreaterThan(png.count, 1000)
+                try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("settings-timing-\(Int(width)).png"))
+            }
+        }
     }
 
     @MainActor
@@ -94,10 +114,12 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         XCTAssertTrue(defaultEntries.isEmpty, "No rule or pending entry exists by default")
         let disabledCandidate = try await store.autoDeleteCandidate(path: movie.path)
         XCTAssertNil(disabledCandidate, "Master OFF must prevent per-title enrollment")
-        let controller = LibrarySettingsWindow(scanner: scanner, suggestedPlaces: { [] })
-        defer { controller.window?.close() }
-        await controller.prepareForPresentation()
-        let baselineHeight = try XCTUnwrap(controller.measuredNaturalHeight)
+        let fixture = EmbeddedSettingsFixture(scanner: scanner)
+        defer { fixture.window.close() }
+        await fixture.load()
+        let folderIDs = Set(try await store.folders().map(\.id))
+        let baselineHeight = try await fixture.awaitDocument(folders: folderIDs, autoDeleteIDs: [], masterEnabled: false)
+        let hostFrame = fixture.window.frame
 
         // This simulates the Settings callback after the explicit native
         // enable confirmation. It never invokes a real alert or user data.
@@ -130,10 +152,14 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         XCTAssertEqual(groups.first?.actionEntries, [pending], "A queued movie has exactly one Cancel pending action")
         XCTAssertFalse(try XCTUnwrap(groups.first).showsRuleAction)
 
-        await controller.prepareForPresentation()
-        let activeHeight = try XCTUnwrap(controller.measuredNaturalHeight)
-        XCTAssertGreaterThan(activeHeight, baselineHeight + 48, "Actual entries add the opt-in section to the measured native panel")
-        XCTAssertFalse(controller.window?.isVisible ?? true, "Preflight must not show the test window")
+        let activeGeneration = fixture.data.generation
+        _ = await fixture.data.refresh()
+        let activeHeight = try await fixture.awaitDocument(after: activeGeneration, folders: folderIDs,
+            autoDeleteIDs: Set(entries.map(\.id)), masterEnabled: true) {
+            $0 > baselineHeight + 48
+        }
+        XCTAssertGreaterThan(activeHeight, baselineHeight + 48, "Actual entries grow the native scroll document")
+        XCTAssertEqual(fixture.window.frame, hostFrame, "Auto-delete settings cannot resize the main host")
 
         var routed: [String] = []
         let management = LibraryAutoDeleteSettingsSection(entries: entries, isBusy: false, loadFailed: false) {
@@ -211,9 +237,11 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         XCTAssertEqual(scanner.revision, 5)
         XCTAssertTrue(FileManager.default.fileExists(atPath: movie.path), "Cancellation/disable never moves or deletes the file")
 
-        await controller.prepareForPresentation()
-        XCTAssertEqual(try XCTUnwrap(controller.measuredNaturalHeight), baselineHeight, accuracy: 3,
-                       "After OFF, only the master and global defaults remain in the measured Settings layout")
+        _ = await fixture.data.refresh()
+        let finalHeight = try await fixture.awaitDocument(folders: folderIDs, autoDeleteIDs: [], masterEnabled: false) { abs($0 - baselineHeight) <= 3 }
+        XCTAssertEqual(finalHeight, baselineHeight, accuracy: 3,
+                       "After OFF, actual entry rows disappear from the scroll document")
+        XCTAssertEqual(fixture.window.frame, hostFrame)
 
         try await scanner.setAutoDeleteMasterEnabled(true)
         let afterMasterOn = try await store.autoDeleteEntries()
@@ -279,13 +307,35 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         func naturalHeight(_ entries: [LibraryAutoDeleteEntry]) -> CGFloat {
             let host = NSHostingController(rootView: LibraryAutoDeleteSettingsSection(entries: entries,
                 isBusy: false, loadFailed: false, cancel: { _ in }))
-            let proposal = CGSize(width: LibrarySettingsLayout.minimumWidth - 2 * LibrarySettingsLayout.contentInset, height: 10_000)
+            let proposal = CGSize(width: 530 - 2 * LibraryEmbeddedSettingsLayout.compactInset, height: 10_000)
             let initial = host.sizeThatFits(in: proposal)
             host.view.frame = CGRect(origin: .zero, size: CGSize(width: proposal.width, height: initial.height))
             host.view.layoutSubtreeIfNeeded()
             return host.sizeThatFits(in: proposal).height
         }
         let before = naturalHeight(entries)
+        // Render the actual pending heading, movie rows and nested series
+        // episodes at both approved form widths. The group uses one shared
+        // horizontal inset, not a second inset on individual rule rows.
+        if let directory = ProcessInfo.processInfo.environment["VIDP_DESIGN_QA_DIR"] {
+            for width: CGFloat in [760, 492] {
+                let host = NSHostingController(rootView: LibraryAutoDeleteSettingsSection(entries: entries,
+                    isBusy: false, loadFailed: false, cancel: { _ in })
+                    .padding(.vertical, LibraryEmbeddedSettingsLayout.rowVerticalInset)
+                    .background(LibraryV2Theme.surface(.dark))
+                    .environment(\.colorScheme, .dark))
+                let proposal = CGSize(width: width, height: 10_000)
+                let height = host.sizeThatFits(in: proposal).height
+                let size = CGSize(width: width, height: height)
+                host.view.frame = CGRect(origin: .zero, size: size)
+                host.view.layoutSubtreeIfNeeded()
+                let bitmap = try XCTUnwrap(host.view.bitmapImageRepForCachingDisplay(in: host.view.bounds))
+                host.view.cacheDisplay(in: host.view.bounds, to: bitmap)
+                let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+                XCTAssertGreaterThan(png.count, 1000)
+                try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("settings-pending-\(Int(width)).png"))
+            }
+        }
         try await store.cancelAutoDelete(cancelEpisode.id)
         let afterCancel = try await store.autoDeleteEntries()
         let updated = LibraryAutoDeleteSettingsSection.groupedEntries(afterCancel)

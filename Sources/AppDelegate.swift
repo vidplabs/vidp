@@ -21,7 +21,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var homepageView: LibraryWindowShellView!
     private var hudOverlay: HUDOverlayView!
     private let libraryScanner = LibraryScanActions()
-    private lazy var librarySettingsWindow = LibrarySettingsWindow(scanner: libraryScanner)
+    private lazy var librarySettingsActions = LibrarySettingsAppActions(
+        canCheckForUpdates: updaterController?.updater.canCheckForUpdates == true,
+        canManageAppBundle: Bundle.main.bundleIdentifier != nil,
+        version: appVersion, build: appBundleValue("CFBundleVersion"),
+        copyright: appBundleValue("NSHumanReadableCopyright"),
+        makeDefaultPlayer: { [weak self] in self?.makeDefaultPlayer() },
+        checkForUpdates: { [weak self] in self?.checkForUpdates() },
+        showSupport: { [weak self] in self?.showSupportDialog() },
+        showLicences: { [weak self] in self?.showLicences() },
+        showSourceCode: { [weak self] in self?.showSourceCode() },
+        removeApp: { [weak self] in self?.uninstallApp() })
+    private var updaterAvailabilityObservation: NSKeyValueObservation?
     private var isSettingsOpen: Bool { hudOverlay?.isSettingsPopoverOpen == true }
     private var playbackShortcutMonitor: Any?
     private var fullscreenClickMonitor: Any?
@@ -75,16 +86,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
     #endif
 
-    private var appVersion: String? {
-        if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
-            return version
-        }
+    private var appVersion: String? { appBundleValue("CFBundleShortVersionString") }
+
+    private func appBundleValue(_ key: String) -> String? {
+        if let value = Bundle.main.infoDictionary?[key] as? String { return value }
 
         #if SWIFT_PACKAGE
         let plistURL = Self.projectRoot.appendingPathComponent("Info.plist")
         if let data = try? Data(contentsOf: plistURL),
            let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
-            return plist["CFBundleShortVersionString"] as? String
+            return plist[key] as? String
         }
         #endif
 
@@ -136,6 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         )
 
         homepageView = LibraryWindowShellView(playerContainer: playerContainer, scanner: libraryScanner,
+                                               settingsAppActions: librarySettingsActions,
                                                openFromBeginning: { [weak self] path in
                                                    _ = self?.open(path: path, startOver: true)
                                                },
@@ -261,6 +273,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             updaterController = SPUStandardUpdaterController(
                 startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil
             )
+            updaterAvailabilityObservation = updaterController?.updater.observe(\.canCheckForUpdates, options: [.initial, .new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.librarySettingsActions.canCheckForUpdates = self.updaterController?.updater.canCheckForUpdates == true
+                }
+            }
         }
     }
 
@@ -292,9 +310,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let updatesItem = appMenu.addItem(withTitle: "Check for Updates\u{2026}", action: #selector(checkForUpdates), keyEquivalent: "")
         updatesItem.target = self
         updatesItem.image = menuIcon("arrow.triangle.2.circlepath")
-        let supportItem = appMenu.addItem(withTitle: "Buy Me a Coffee\u{2026}", action: #selector(showSupportDialog), keyEquivalent: "")
-        supportItem.target = self
-        supportItem.image = menuIcon("heart")
         appMenu.addItem(.separator())
         let settingsItem = appMenu.addItem(withTitle: "Settings\u{2026}", action: #selector(showSettings), keyEquivalent: ",")
         settingsItem.target = self
@@ -305,9 +320,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let playerItem = appMenu.addItem(withTitle: "Show Player", action: #selector(showLibraryPlayer), keyEquivalent: "")
         playerItem.target = self
         playerItem.image = menuIcon("play.rectangle")
-        let removeItem = appMenu.addItem(withTitle: "Remove Vidp\u{2026}", action: #selector(uninstallApp), keyEquivalent: "")
-        removeItem.target = self
-        removeItem.image = menuIcon("trash")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Vidp", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
@@ -318,8 +330,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         fileMenu.addItem(withTitle: "Open\u{2026}", action: #selector(openDocument), keyEquivalent: "o")
         let rescan = fileMenu.addItem(withTitle: "Rescan Library", action: #selector(rescanLibrary), keyEquivalent: "r")
         rescan.target = self
-        fileMenu.addItem(.separator())
-        fileMenu.addItem(withTitle: "Make Default Player\u{2026}", action: #selector(makeDefaultPlayer), keyEquivalent: "")
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 
@@ -483,20 +493,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
     }
 
-    @objc private func showSettings() {
-        if Self.settingsUsesPlayerPopover(hasCurrentFile: currentFilePath != nil,
-                                           isFileLoaded: hudOverlay?.isFileLoaded == true,
-                                           isMainWindowKey: window != nil && NSApp.keyWindow === window) {
-            hudOverlay.toggleSettingsPopover()
-        } else {
-            showLibrarySettings()
-        }
+    enum SettingsDestination: Equatable { case library, player, unavailable }
+
+    static func settingsDestination(hasCurrentFile: Bool, isFileLoaded: Bool, isPiPActive: Bool) -> SettingsDestination {
+        guard hasCurrentFile else { return .library }
+        // A loaded player owns the HUD Settings. A pending load or PiP must
+        // not be interrupted just to navigate to a settings destination.
+        return isFileLoaded && !isPiPActive ? .player : .unavailable
     }
 
-    /// One Settings command routes to the current playing file's HUD only
-    /// when the actual playback window owns focus.
-    static func settingsUsesPlayerPopover(hasCurrentFile: Bool, isFileLoaded: Bool, isMainWindowKey: Bool) -> Bool {
-        hasCurrentFile && isFileLoaded && isMainWindowKey
+    @objc private func showSettings() {
+        switch Self.settingsDestination(hasCurrentFile: currentFilePath != nil,
+                                        isFileLoaded: hudOverlay?.isFileLoaded == true,
+                                        isPiPActive: isPiPActive) {
+        case .library:
+            showLibrarySettings()
+        case .player:
+            if NSApp.keyWindow !== window { window?.makeKeyAndOrderFront(nil) }
+            hudOverlay.toggleSettingsPopover()
+        case .unavailable:
+            break
+        }
     }
 
     @objc private func libraryVolumeChanged(_ notification: Notification) {
@@ -518,7 +535,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func showLibrarySettings() {
-        librarySettingsWindow.show()
+        guard currentFilePath == nil else { return }
+        homepageView?.showLibrarySettings()
+        window?.makeKeyAndOrderFront(nil)
     }
 
     private func installPlaybackShortcutMonitor() {
@@ -847,6 +866,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
         if menuItem.action == #selector(showSettings) {
             return window != nil && window.attachedSheet == nil && NSApp.modalWindow == nil
+                && Self.settingsDestination(hasCurrentFile: currentFilePath != nil,
+                                            isFileLoaded: hudOverlay?.isFileLoaded == true,
+                                            isPiPActive: isPiPActive) != .unavailable
         }
         if menuItem.action == #selector(toggleMute) {
             menuItem.title = (playerView?.boolProperty("mute") ?? false) ? "Unmute" : "Mute"
@@ -988,19 +1010,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let response = runModalPaused { alert.runModal() }
         switch response {
         case .alertSecondButtonReturn:
-            if let notices = Bundle.main.url(forResource: "LICENSES", withExtension: "md") {
-                NSWorkspace.shared.open(notices)
-            } else if let licenceURL = URL(string: "https://github.com/vidplabs/vidp/blob/main/LICENSES.md") {
-                NSWorkspace.shared.open(licenceURL)
-            }
+            showLicences()
         case .alertThirdButtonReturn:
-            if let sourceURL { NSWorkspace.shared.open(sourceURL) }
+            showSourceCode()
         default:
             break
         }
     }
 
+    private func showLicences() {
+        if let notices = Bundle.main.url(forResource: "LICENSES", withExtension: "md") {
+            NSWorkspace.shared.open(notices)
+        } else if let licenceURL = URL(string: "https://github.com/vidplabs/vidp/blob/main/LICENSES.md") {
+            NSWorkspace.shared.open(licenceURL)
+        }
+    }
+
+    private func showSourceCode() {
+        if let sourceURL = URL(string: "https://github.com/vidplabs/vidp") {
+            NSWorkspace.shared.open(sourceURL)
+        }
+    }
+
     @objc private func checkForUpdates() {
+        guard updaterController?.updater.canCheckForUpdates == true else { return }
         updaterController?.checkForUpdates(nil)
     }
 

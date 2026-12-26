@@ -2,186 +2,77 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import AppKit
+import Combine
 import SwiftUI
 import VidpLibrary
 
-/// Stitch V2 Settings measurements are independent of the Library content grid.
-enum LibrarySettingsLayout {
-    static let width: CGFloat = 570
-    static let minimumWidth: CGFloat = 485
-    static let minimumHeight: CGFloat = 340
-    static let maximumHeight: CGFloat = 640
-    static let contentInset: CGFloat = 22
-    static let sectionGap: CGFloat = 18
+/// The embedded Settings form shares the Library's pane geometry, never
+/// resizes the main window, and remains readable in the compact split view.
+enum LibraryEmbeddedSettingsLayout {
+    static let maximumFormWidth: CGFloat = 760
+    static let horizontalInset: CGFloat = 40
+    static let compactInset: CGFloat = 24
+    static let verticalInset: CGFloat = 24
+    static let sectionGap: CGFloat = 28
+    static let headingGap: CGFloat = 10
+    static let rowHorizontalInset: CGFloat = 16
+    static let rowVerticalInset: CGFloat = 12
+    static let radius: CGFloat = 12
     static let folderRowGap: CGFloat = 10
-    static let folderRowHorizontalInset: CGFloat = 14
-    static let folderRowVerticalInset: CGFloat = 10
+    static let folderRowHorizontalInset = rowHorizontalInset
+    static let folderRowVerticalInset = rowVerticalInset
     static let folderRowMinimumHeight: CGFloat = 48
     static let folderActionSize: CGFloat = 28
     static let suggestionRowGap: CGFloat = 8
+    static let removeFooterGap: CGFloat = 32
+}
 
-    static func fittingHeight(content: CGFloat, available: CGFloat) -> CGFloat {
-        min(max(minimumHeight, ceil(content)), min(maximumHeight, max(0, available)))
-    }
+typealias LibrarySettingsLayout = LibraryEmbeddedSettingsLayout
 
-    static func initialContentSize(height: CGFloat, available: CGSize) -> CGSize {
-        CGSize(width: min(width, max(0, available.width)),
-               height: fittingHeight(content: height, available: available.height))
+/// Preserve native control chrome and its full intrinsic label. Metadata may
+/// wrap/truncate as before, but actionable labels never compete with titles.
+extension View {
+    func librarySettingsIntrinsicControl() -> some View {
+        fixedSize(horizontal: true, vertical: false).layoutPriority(1)
     }
 }
 
+/// AppDelegate owns actual app metadata, command routing, and update
+/// availability. Settings displays only the supplied facts and invokes the
+/// existing native actions; an isolated preview has no live capabilities.
 @MainActor
-final class LibrarySettingsWindow: NSWindowController, NSWindowDelegate {
-    private let scanner: LibraryScanActions
-    private let data: LibrarySettingsData
-    private let edits = LibrarySettingsEdits()
-    private var openingTask: Task<Void, Never>?
-    private var widthFitTask: Task<Void, Never>?
-    private(set) var measuredNaturalHeight: CGFloat?
-    private var measuredGeneration: UUID?
-    private var measuredWidth: CGFloat?
+final class LibrarySettingsAppActions: ObservableObject {
+    @Published var canCheckForUpdates: Bool
+    @Published var canManageAppBundle: Bool
+    @Published var version: String?
+    @Published var build: String?
+    @Published var copyright: String?
+    let makeDefaultPlayer: () -> Void
+    let checkForUpdates: () -> Void
+    let showSupport: () -> Void
+    let showLicences: () -> Void
+    let showSourceCode: () -> Void
+    let removeApp: () -> Void
 
-    /// Read-only diagnostic of the actual model backing the native Settings
-    /// fit. Invisible test windows do not expose reliable accessibility rows.
-    var visibilityFitState: (generation: UUID, measuredGeneration: UUID?, measuredWidth: CGFloat?,
-                             loaded: Bool, refreshing: Bool, failed: Bool, counting: Bool,
-                             folders: Set<Int64>, entries: Set<LibraryFolderStore.VisibilityEntry.ID>, overrides: Set<String>) {
-        (data.generation, measuredGeneration, measuredWidth, data.visibilityLoaded, data.isRefreshing, data.visibilityLoadFailed,
-         !data.counting.isEmpty, Set(data.folders.map(\.id)),
-         Set(data.visibilityEntries.map(\.id)), Set(data.classificationOverrides.map(\.id)))
+    init(canCheckForUpdates: Bool = false, canManageAppBundle: Bool = false,
+         version: String? = nil, build: String? = nil, copyright: String? = nil,
+         makeDefaultPlayer: @escaping () -> Void = {}, checkForUpdates: @escaping () -> Void = {},
+         showSupport: @escaping () -> Void = {}, showLicences: @escaping () -> Void = {},
+         showSourceCode: @escaping () -> Void = {}, removeApp: @escaping () -> Void = {}) {
+        self.canCheckForUpdates = canCheckForUpdates
+        self.canManageAppBundle = canManageAppBundle
+        self.version = version
+        self.build = build
+        self.copyright = copyright
+        self.makeDefaultPlayer = makeDefaultPlayer
+        self.checkForUpdates = checkForUpdates
+        self.showSupport = showSupport
+        self.showLicences = showLicences
+        self.showSourceCode = showSourceCode
+        self.removeApp = removeApp
     }
 
-    init(scanner: LibraryScanActions, suggestedPlaces: (() -> [URL])? = nil) {
-        self.scanner = scanner
-        let data = LibrarySettingsData(scanner: scanner, suggestionProvider: suggestedPlaces)
-        self.data = data
-        let host = NSHostingController(rootView: LibrarySettingsView(scanner: scanner, data: data, edits: edits))
-        // Explicit native fitting owns the panel dimensions; SwiftUI's
-        // default hosting bounds otherwise override them during re-layout.
-        host.sizingOptions = []
-        let window = NSWindow(contentViewController: host)
-        window.title = "Settings"
-        window.styleMask = [.titled, .closable, .resizable]
-        window.isReleasedWhenClosed = false
-        super.init(window: window)
-        window.delegate = self
-        constrainToScreen(window)
-        window.setContentSize(LibrarySettingsLayout.initialContentSize(
-            height: LibrarySettingsLayout.minimumHeight, available: availableContentSize(for: window)))
-        window.center()
-        host.rootView = LibrarySettingsView(scanner: scanner, data: data, edits: edits, fitCurrentContent: { [weak self] generation in
-            self?.measureAndFit(generation: generation)
-        })
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    func show() {
-        if let window, window.isVisible { window.makeKeyAndOrderFront(nil); return }
-        guard openingTask == nil else { return }
-        openingTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.openingTask = nil }
-            await self.prepareForPresentation()
-            guard !Task.isCancelled else { return }
-            self.showWindow(nil)
-            self.window?.makeKeyAndOrderFront(nil)
-        }
-    }
-
-    /// Refresh the real current rows and measure them before ordering a
-    /// hidden panel. Both the preflight and visible body share one model.
-    func prepareForPresentation() async {
-        guard let window, !window.isVisible else { return }
-        data.refreshSuggestions()
-        while !Task.isCancelled {
-            let revision = scanner.revision
-            if await data.refresh(), revision == scanner.revision { break }
-        }
-        guard !Task.isCancelled else { return }
-        measureAndFit(generation: data.generation, animate: false)
-    }
-
-    /// Do not depend on the scroll document delivering a SwiftUI geometry
-    /// callback for a newly published model. AppKit's native document can
-    /// grow while that callback still holds the previous height (macOS 15).
-    /// Measure the same non-scrolling content used by preflight at the real
-    /// current native width for every settled model/width request.
-    private func measureAndFit(generation: UUID, animate: Bool = true) {
-        guard generation == data.generation, data.initialLoaded, !data.isRefreshing, let window else { return }
-        let current = window.contentRect(forFrameRect: window.frame).size
-        let width = boundedSize(current, available: availableContentSize(for: window)).width
-        let measurement = NSHostingController(rootView: LibrarySettingsView(
-            scanner: scanner, data: data, edits: edits, measurementOnly: true))
-        measurement.view.appearance = window.effectiveAppearance
-        let proposal = CGSize(width: width, height: 10_000)
-        let initial = measurement.sizeThatFits(in: proposal)
-        // Materialize native controls before preflight fitting: SwiftUI's
-        // first proposal may still use their regular intrinsic size, prior
-        // to applying the requested controlSize environment.
-        measurement.view.frame = CGRect(origin: .zero, size: CGSize(width: width, height: initial.height))
-        measurement.view.layoutSubtreeIfNeeded()
-        let size = measurement.sizeThatFits(in: proposal)
-        guard generation == data.generation, !data.isRefreshing, size.height.isFinite, size.height > 0 else { return }
-        measuredGeneration = generation
-        measuredWidth = width
-        fitContent(height: size.height, animate: animate)
-        window.contentView?.layoutSubtreeIfNeeded()
-    }
-
-    func windowDidResize(_ notification: Notification) {
-        guard let window, window.isVisible, data.initialLoaded, !data.isRefreshing else { return }
-        let width = window.contentRect(forFrameRect: window.frame).width
-        guard abs(width - (measuredWidth ?? 0)) > 0.5 else { return }
-        let generation = data.generation
-        widthFitTask?.cancel()
-        widthFitTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled, let self, self.window?.isVisible == true else { return }
-            self.measureAndFit(generation: generation)
-        }
-    }
-
-    private func availableContentSize(for window: NSWindow) -> CGSize {
-        guard let screen = window.screen ?? NSScreen.main else {
-            return CGSize(width: LibrarySettingsLayout.width, height: LibrarySettingsLayout.maximumHeight)
-        }
-        return window.contentRect(forFrameRect: screen.visibleFrame).size
-    }
-
-    private func boundedSize(_ proposed: CGSize, available: CGSize) -> CGSize {
-        CGSize(width: min(max(LibrarySettingsLayout.minimumWidth, proposed.width), max(0, available.width)),
-               height: LibrarySettingsLayout.fittingHeight(content: proposed.height, available: available.height))
-    }
-
-    private func constrainToScreen(_ window: NSWindow) {
-        let available = availableContentSize(for: window)
-        window.contentMinSize = boundedSize(CGSize(width: LibrarySettingsLayout.minimumWidth, height: LibrarySettingsLayout.minimumHeight), available: available)
-        window.contentMaxSize = CGSize(width: available.width, height: min(LibrarySettingsLayout.maximumHeight, available.height))
-    }
-
-    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
-        let proposed = sender.contentRect(forFrameRect: CGRect(origin: .zero, size: frameSize)).size
-        let bounded = boundedSize(proposed, available: availableContentSize(for: sender))
-        return sender.frameRect(forContentRect: CGRect(origin: .zero, size: bounded)).size
-    }
-
-    private func fitContent(height: CGFloat, animate: Bool = true) {
-        guard data.initialLoaded, !data.isRefreshing, height.isFinite, height > 0, let window else { return }
-        measuredNaturalHeight = height
-        constrainToScreen(window)
-        let current = window.contentRect(forFrameRect: window.frame).size
-        let desired = boundedSize(CGSize(width: current.width, height: height), available: availableContentSize(for: window))
-        guard abs(desired.width - current.width) > 0.5 || abs(desired.height - current.height) > 0.5 else { return }
-        let previous = window.frame
-        var frame = window.frameRect(forContentRect: CGRect(origin: .zero, size: desired))
-        frame.origin = CGPoint(x: previous.minX, y: previous.maxY - frame.height)
-        if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
-            frame.origin.x = max(visible.minX, min(frame.minX, visible.maxX - frame.width))
-            frame.origin.y = max(visible.minY, min(frame.minY, visible.maxY - frame.height))
-        }
-        window.setFrame(frame, display: true, animate: animate && window.isVisible && window.alphaValue > 0 && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-    }
+    static var unavailable: LibrarySettingsAppActions { .init() }
 }
 
 /// Serialize accepted edits, including callbacks that arrive after a native
@@ -221,9 +112,10 @@ struct LibraryScopedScanFeedback: Equatable {
 @MainActor
 final class LibraryScanActions: ObservableObject {
     let store: LibraryFolderStore
-
+    let settingsEdits: LibrarySettingsEdits
     init(store: LibraryFolderStore = LibraryFolderStore()) {
         self.store = store
+        settingsEdits = LibrarySettingsEdits()
     }
     @Published private(set) var isAutoDeleteExecuting = false
     func setAutoDeleteExecuting(_ executing: Bool) { isAutoDeleteExecuting = executing }
@@ -355,10 +247,10 @@ final class LibraryScanActions: ObservableObject {
     }
 }
 
-/// Shared settings data for hidden preflight and live view. Refreshes are
-/// generation-checked so a superseded query cannot resize the current panel.
+/// Shared settings data for the embedded pane. Refreshes are generation-checked
+/// so a superseded query cannot replace the current rows.
 @MainActor
-private final class LibrarySettingsData: ObservableObject {
+final class LibrarySettingsData: ObservableObject {
     private let scanner: LibraryScanActions
     private let suggestionProvider: (() -> [URL])?
     @Published private(set) var folders: [LibraryFolderStore.Folder] = []
@@ -458,19 +350,65 @@ private final class LibrarySettingsData: ObservableObject {
     }
 }
 
-private struct LibrarySettingsView: View {
+/// A weak native-window anchor belongs to the actual hosting pane. Sheet
+/// confirmations can therefore never attach to another utility/player window.
+@MainActor
+private final class LibrarySettingsHostReference: ObservableObject {
+    weak var window: NSWindow?
+}
+
+private struct LibrarySettingsHostProbe: NSViewRepresentable {
+    let reference: LibrarySettingsHostReference
+
+    final class Probe: NSView {
+        weak var reference: LibrarySettingsHostReference?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            reference?.window = window
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe {
+        let view = Probe()
+        view.reference = reference
+        return view
+    }
+
+    func updateNSView(_ view: Probe, context: Context) {
+        view.reference = reference
+        reference.window = view.window
+    }
+}
+
+struct LibraryEmbeddedSettingsPane: View {
     @ObservedObject var scanner: LibraryScanActions
-    @ObservedObject var data: LibrarySettingsData
-    @ObservedObject var edits: LibrarySettingsEdits
-    var fitCurrentContent: ((UUID) -> Void)? = nil
-    var measurementOnly = false
+    @ObservedObject private var appActions: LibrarySettingsAppActions
+    @StateObject private var data: LibrarySettingsData
+    @ObservedObject private var edits: LibrarySettingsEdits
+    @StateObject private var hostReference = LibrarySettingsHostReference()
+    @Environment(\.colorScheme) private var colorScheme
+    let contentInset: CGFloat
+    let compact: Bool
+
+    @MainActor
+    init(scanner: LibraryScanActions, appActions: LibrarySettingsAppActions? = nil,
+         contentInset: CGFloat = LibraryEmbeddedSettingsLayout.horizontalInset, compact: Bool = false,
+         suggestedPlaces: (() -> [URL])? = nil,
+         data: LibrarySettingsData? = nil) {
+        self.scanner = scanner
+        self.appActions = appActions ?? .unavailable
+        self.contentInset = contentInset
+        self.compact = compact
+        _data = StateObject(wrappedValue: data ?? LibrarySettingsData(scanner: scanner, suggestionProvider: suggestedPlaces))
+        _edits = ObservedObject(wrappedValue: scanner.settingsEdits)
+    }
+
     private var store: LibraryFolderStore { scanner.store }
     private var folders: [LibraryFolderStore.Folder] { data.folders }
     private var visibilityEntries: [LibraryFolderStore.VisibilityEntry] { data.visibilityEntries }
     private var classificationOverrides: [LibraryFolderStore.ClassificationOverride] { data.classificationOverrides }
     private var visibilityLoaded: Bool { data.visibilityLoaded }
     private var visibilityLoadFailed: Bool { data.visibilityLoadFailed }
-    private var suggestions: [URL] { data.suggestions }
     private var counts: [Int64: Int] { data.counts }
     private var counting: Set<Int64> { data.counting }
     @State private var pendingRemoval: LibraryFolderStore.Folder?
@@ -478,227 +416,330 @@ private struct LibrarySettingsView: View {
     @AppStorage(LibraryStartLocation.defaultsKey) private var startLocation = LibraryStartLocation.library
     private var busy: Bool { edits.isBusy || scanner.isAutoDeleteExecuting }
 
-    private struct FitRequest: Equatable {
-        let generation: UUID
-        let ready: Bool
-        let counts: [Int64: Int]
-        let counting: Set<Int64>
-        let suggestions: [URL]
-        let scanning: Bool
-        let paused: Bool
-        let summary: String?
-        let busy: Bool
-    }
-
     var body: some View {
-        if measurementOnly {
-            settingsContent.frame(maxWidth: .infinity, alignment: .leading)
+        ScrollView(.vertical) {
+            settingsContent
                 .fixedSize(horizontal: false, vertical: true)
-        } else {
-            let request = FitRequest(generation: data.generation, ready: data.initialLoaded && !data.isRefreshing,
-                                     counts: counts, counting: counting, suggestions: suggestions,
-                                     scanning: scanner.isScanning, paused: scanner.isPaused, summary: scanner.summary, busy: busy)
-            ScrollView {
-                settingsContent
-                    .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: LibraryEmbeddedSettingsLayout.maximumFormWidth, alignment: .leading)
+                .accessibilityIdentifier("library-settings-form")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, contentInset)
+                .padding(.vertical, LibraryEmbeddedSettingsLayout.verticalInset)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .background { LibraryV2Theme.canvas(colorScheme) }
+        .background { LibrarySettingsHostProbe(reference: hostReference).frame(width: 0, height: 0) }
+        .task {
+            data.refreshSuggestions()
+            // A caller may supply an already-loaded isolated fixture. Live
+            // navigation always reloads if its model has not loaded yet.
+            if !data.initialLoaded { await data.refresh() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            guard let window = note.object as? NSWindow, hostReference.window === window, !busy else { return }
+            data.refreshSuggestions()
+            Task { await data.refresh() }
+        }
+        .onChange(of: scanner.revision) { _, _ in
+            guard !busy else { return }
+            Task { await data.refresh() }
+        }
+        .alert("Library Settings", isPresented: Binding(get: { data.errorMessage != nil }, set: { if !$0 { data.errorMessage = nil } })) {
+            Button("OK", role: .cancel) { data.errorMessage = nil }
+        } message: { Text(data.errorMessage ?? "") }
+        .confirmationDialog("Remove folder from Library?", isPresented: Binding(
+            get: { pendingRemoval != nil },
+            set: { if !$0 { pendingRemoval = nil } }
+        ), titleVisibility: .visible, presenting: pendingRemoval) { folder in
+            Button("Remove \(folder.name)", role: .destructive) {
+                update { try await scanner.removeFolder(folder.id) }
             }
-            .scrollBounceBehavior(.basedOnSize)
-            .task {
-                if !data.initialLoaded {
-                    data.refreshSuggestions()
-                    await data.refresh()
-                }
-            }
-            .task(id: request) {
-                guard request.ready else { return }
-                try? await Task.sleep(for: .milliseconds(120))
-                guard !Task.isCancelled, data.generation == request.generation, !data.isRefreshing else { return }
-                fitCurrentContent?(request.generation)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
-                guard let window = note.object as? NSWindow,
-                      window.contentViewController is NSHostingController<LibrarySettingsView>, !busy else { return }
-                data.refreshSuggestions()
-                Task { await data.refresh() }
-            }
-            .onChange(of: scanner.revision) { _, _ in
-                guard !busy else { return }
-                Task { await data.refresh() }
-            }
-            .alert("Library Folders", isPresented: Binding(get: { data.errorMessage != nil }, set: { if !$0 { data.errorMessage = nil } })) {
-                Button("OK", role: .cancel) { data.errorMessage = nil }
-            } message: { Text(data.errorMessage ?? "") }
-            .confirmationDialog("Remove folder from Library?", isPresented: Binding(
-                get: { pendingRemoval != nil },
-                set: { if !$0 { pendingRemoval = nil } }
-            ), titleVisibility: .visible, presenting: pendingRemoval) { folder in
-                Button("Remove \(folder.name)", role: .destructive) {
-                    update { try await scanner.removeFolder(folder.id) }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: { _ in
-                Text("The files and your playback history stay on your Mac.")
-            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("The files and your playback history stay on your Mac.")
         }
     }
 
     private var settingsContent: some View {
-        VStack(alignment: .leading, spacing: LibrarySettingsLayout.sectionGap) {
-            Label("Library", systemImage: "film.stack")
+        VStack(alignment: .leading, spacing: LibraryEmbeddedSettingsLayout.sectionGap) {
+            generalSection
+            foldersSection
+            if !eligibleSuggestions.isEmpty { suggestedSection }
+            autoDeleteSection
+            hiddenAndIgnoredSection
+            VStack(alignment: .leading, spacing: LibraryEmbeddedSettingsLayout.sectionGap) {
+                separator
+                appAndSupportSection
+            }
+            VStack(alignment: .leading, spacing: LibraryEmbeddedSettingsLayout.removeFooterGap) {
+                separator
+                HStack {
+                    Text("Remove Vidp")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(LibraryV2Theme.secondary(colorScheme))
+                    Spacer()
+                    Button("Remove Vidp…", action: appActions.removeApp)
+                        .librarySettingsIntrinsicControl()
+                        .disabled(!appActions.canManageAppBundle || busy)
+                }
+            }
+            .padding(.top, LibraryEmbeddedSettingsLayout.removeFooterGap - LibraryEmbeddedSettingsLayout.sectionGap)
+        }
+    }
+
+    private func section<Rows: View>(_ title: String, @ViewBuilder rows: () -> Rows) -> some View {
+        VStack(alignment: .leading, spacing: LibraryEmbeddedSettingsLayout.headingGap) {
+            Text(title)
                 .font(.system(size: 18, weight: .semibold))
                 .tracking(-0.18)
+                .foregroundStyle(LibraryV2Theme.primary(colorScheme))
                 .accessibilityAddTraits(.isHeader)
-            Text("Vidp only looks in folders you add. Removing a folder doesn’t delete its files or playback history.")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Picker("Start in", selection: $startLocation) {
-                Text("Library Home").tag(LibraryStartLocation.library)
-                Text("Player").tag(LibraryStartLocation.player)
-            }
-
-            GroupBox("Folders") {
-                VStack(alignment: .leading, spacing: LibrarySettingsLayout.folderRowGap) {
-                    if folders.isEmpty {
-                        Text("No folders added").foregroundStyle(.secondary)
-                    }
-                    ForEach(folders) { folder in
-                        HStack(alignment: .center, spacing: 8) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(folder.name)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .lineLimit(1)
-                                    .help(folder.name)
-                                Text(folder.path)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1).truncationMode(.middle)
-                                    .help(folder.path)
-                                if let status = status(for: folder) {
-                                    Text(status)
-                                        .font(.system(size: 12))
-                                        .monospacedDigit()
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer(minLength: 8)
-                            Picker("Contains", selection: Binding(
-                                get: { folder.hint },
-                                set: { hint in update { try await store.setHint(hint, for: folder.id) } }
-                            )) {
-                                ForEach(LibraryFolderStore.Hint.allCases, id: \.self) { hint in
-                                    Text(hint.title).tag(hint)
-                                }
-                            }
-                            .disabled(busy)
-                            .labelsHidden()
-                            .accessibilityLabel("Content type for \(folder.name)")
-                            .fixedSize()
-                            Button { scanner.scan(folder.id) } label: {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                            .frame(width: LibrarySettingsLayout.folderActionSize,
-                                   height: LibrarySettingsLayout.folderActionSize)
-                            .disabled(busy || scanner.isScanning || !folder.isAvailable)
-                            .accessibilityLabel("Rescan \(folder.name)")
-                            .help("Rescan \(folder.name)")
-                            Button { pendingRemoval = folder } label: {
-                                Image(systemName: "minus.circle")
-                            }
-                            .frame(width: LibrarySettingsLayout.folderActionSize,
-                                   height: LibrarySettingsLayout.folderActionSize)
-                            .disabled(busy)
-                            .accessibilityLabel("Remove \(folder.name)")
-                            .help("Remove \(folder.name)")
-                        }
-                        .padding(.horizontal, LibrarySettingsLayout.folderRowHorizontalInset)
-                        .padding(.vertical, LibrarySettingsLayout.folderRowVerticalInset)
-                        .frame(minHeight: LibrarySettingsLayout.folderRowMinimumHeight)
-                    }
-                    Divider()
-                    HStack {
-                        Button("Add Folder…") { chooseFolders() }.disabled(busy)
-                        Text("or drop folders here").foregroundStyle(.secondary)
-                        Spacer()
-                        if scanner.isScanning {
-                            Button(scanner.isPaused ? "Resume Scan" : "Pause Scan") { scanner.togglePause() }
-                        } else if !folders.isEmpty {
-                            Button("Rescan All") { scanner.scan() }.disabled(busy)
-                        }
-                        if busy {
-                            ProgressView().controlSize(.small)
-                                .accessibilityLabel("Updating Library folders")
-                        }
-                    }
-                }
+            VStack(alignment: .leading, spacing: 0, content: rows)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(4)
-            .background(dropTarget ? Color.accentColor.opacity(0.13) : Color.clear)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .dropDestination(for: URL.self) { items, _ in
-                let files = items.filter(\.isFileURL)
-                guard !files.isEmpty, !busy else { return false }
-                add(files)
-                return true
-            } isTargeted: { dropTarget = $0 }
-
-            if scanner.isScanning {
-                Text(scanner.isPaused ? "Scan paused" : "Scanning Library…")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if let summary = scanner.summary, !folders.isEmpty {
-                Text(summary).font(.caption).foregroundStyle(.secondary)
-            }
-
-            hiddenAndIgnoredSection
-
-            GroupBox("Auto-delete after watching") {
-                VStack(alignment: .leading, spacing: LibrarySettingsLayout.folderRowGap) {
-                    LibraryAutoDeleteMasterControls(configuration: data.autoDeleteConfiguration,
-                                                    isBusy: busy || data.isRefreshing,
-                                                    loadFailed: data.autoDeleteLoadFailed,
-                                                    requestMasterChange: requestAutoDeleteMasterChange,
-                                                    saveDefaults: { delay, gap in
-                        update { try await scanner.setAutoDeleteDefaults(delayHours: delay, retainedEpisodes: gap) }
-                    })
-
-                    if !data.autoDeleteEntries.isEmpty {
-                        Divider()
-                        LibraryAutoDeleteSettingsSection(entries: data.autoDeleteEntries,
-                                                         isBusy: busy,
-                                                         loadFailed: data.autoDeleteLoadFailed) { id in
-                            update { try await scanner.cancelAutoDelete(id) }
-                        }
-                    }
+                .background(LibraryV2Theme.surface(colorScheme), in: RoundedRectangle(cornerRadius: LibraryEmbeddedSettingsLayout.radius))
+                .overlay {
+                    RoundedRectangle(cornerRadius: LibraryEmbeddedSettingsLayout.radius)
+                        .strokeBorder(LibraryV2Theme.hairline(colorScheme), lineWidth: 1)
+                        .allowsHitTesting(false)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.horizontal, 4)
+        }
+    }
 
-            let paths = Set(folders.filter(\.isAvailable).map(\.path))
-            let remaining = suggestions.filter { !paths.contains($0.path) }
-            if !remaining.isEmpty {
-                GroupBox("Suggested Places") {
-                    VStack(alignment: .leading, spacing: LibrarySettingsLayout.suggestionRowGap) {
-                        ForEach(remaining, id: \.path) { url in
-                            HStack {
-                                Label(url.lastPathComponent, systemImage: "folder")
-                                Spacer()
-                                Button("Add") { add([url]) }
-                                    .disabled(busy)
-                                    .accessibilityLabel("Add \(url.lastPathComponent)")
-                            }
-                        }
-                        Text("Vidp counts videos after you choose a folder.")
-                            .font(.caption).foregroundStyle(.secondary)
+    private var separator: some View {
+        Rectangle().fill(LibraryV2Theme.hairline(colorScheme)).frame(height: 1).accessibilityHidden(true)
+    }
+
+    private func paddedRow<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        content()
+            .padding(.horizontal, LibraryEmbeddedSettingsLayout.rowHorizontalInset)
+            .padding(.vertical, LibraryEmbeddedSettingsLayout.rowVerticalInset)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var generalSection: some View {
+        section("General") {
+            paddedRow {
+                HStack {
+                    Text("Start in")
+                    Spacer(minLength: 8)
+                    Picker("Start in", selection: $startLocation) {
+                        Text("Library Home").tag(LibraryStartLocation.library)
+                        Text("Player").tag(LibraryStartLocation.player)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .librarySettingsIntrinsicControl()
                 }
-                .padding(.horizontal, 4)
+            }
+            separator
+            paddedRow {
+                HStack {
+                    Text("Default video player")
+                    Spacer()
+                    Button("Make Default Player", action: appActions.makeDefaultPlayer)
+                        .librarySettingsIntrinsicControl()
+                        .disabled(!appActions.canManageAppBundle || busy)
+                }
             }
         }
-        .padding(LibrarySettingsLayout.contentInset)
+    }
+
+    private var foldersSection: some View {
+        section("Folders") {
+            paddedRow {
+                Text("Vidp only looks in folders you add. Removing a folder doesn’t delete its files or playback history.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(LibraryV2Theme.secondary(colorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if folders.isEmpty {
+                separator
+                paddedRow { Text("No folders added").foregroundStyle(.secondary) }
+            }
+            ForEach(folders) { folder in
+                separator
+                paddedRow { folderRow(folder) }
+            }
+            separator
+            paddedRow {
+                HStack {
+                    Button("Add Folder…") { chooseFolders() }
+                        .librarySettingsIntrinsicControl().disabled(busy)
+                    Text("or drop folders here").foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    if busy {
+                        ProgressView().controlSize(.small)
+                            .accessibilityLabel("Updating Library folders")
+                    }
+                }
+            }
+            if scanner.isScanning || (scanner.summary != nil && !folders.isEmpty) {
+                separator
+                paddedRow {
+                    Text(scanner.isScanning ? (scanner.isPaused ? "Scan paused" : "Scanning Library…") : (scanner.summary ?? ""))
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .background(dropTarget ? Color.accentColor.opacity(0.13) : Color.clear)
+        .clipShape(RoundedRectangle(cornerRadius: LibraryEmbeddedSettingsLayout.radius))
+        .dropDestination(for: URL.self) { items, _ in
+            let files = items.filter(\.isFileURL)
+            guard !files.isEmpty, !busy else { return false }
+            add(files)
+            return true
+        } isTargeted: { dropTarget = $0 }
+    }
+
+    private func folderRow(_ folder: LibraryFolderStore.Folder) -> some View {
+        Group {
+            if compact {
+                VStack(alignment: .leading, spacing: LibraryEmbeddedSettingsLayout.headingGap) {
+                    folderDetails(folder)
+                    HStack { folderControls(folder); Spacer(minLength: 0) }
+                }
+            } else {
+                HStack(alignment: .center, spacing: 8) {
+                    folderDetails(folder)
+                    Spacer(minLength: 8)
+                    folderControls(folder)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: LibrarySettingsLayout.folderRowMinimumHeight, alignment: .leading)
+    }
+
+    private func folderDetails(_ folder: LibraryFolderStore.Folder) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(folder.name).font(.system(size: 13, weight: .medium))
+                .lineLimit(1).help(folder.name)
+            Text(folder.path).font(.system(size: 12)).foregroundStyle(.secondary)
+                .lineLimit(1).truncationMode(.middle).help(folder.path)
+            if let status = status(for: folder) {
+                Text(status).font(.system(size: 12)).monospacedDigit().foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func folderControls(_ folder: LibraryFolderStore.Folder) -> some View {
+        HStack(spacing: 8) {
+            Picker("Contains", selection: Binding(
+                get: { folder.hint },
+                set: { hint in update { try await store.setHint(hint, for: folder.id) } }
+            )) {
+                ForEach(LibraryFolderStore.Hint.allCases, id: \.self) { hint in
+                    Text(hint.title).tag(hint)
+                }
+            }
+            .pickerStyle(.menu)
+            .disabled(busy)
+            .accessibilityLabel("Content type for \(folder.name)")
+            .librarySettingsIntrinsicControl()
+            Button { scanner.scan(folder.id) } label: { Image(systemName: "arrow.clockwise") }
+                .frame(width: LibrarySettingsLayout.folderActionSize, height: LibrarySettingsLayout.folderActionSize)
+                .disabled(busy || scanner.isScanning || !folder.isAvailable)
+                .accessibilityLabel("Rescan \(folder.name)").help("Rescan \(folder.name)")
+            Button { pendingRemoval = folder } label: { Image(systemName: "minus.circle") }
+                .frame(width: LibrarySettingsLayout.folderActionSize, height: LibrarySettingsLayout.folderActionSize)
+                .disabled(busy)
+                .accessibilityLabel("Remove \(folder.name)").help("Remove \(folder.name)")
+        }
+    }
+
+    private var eligibleSuggestions: [URL] {
+        let registered = Set(folders.map { URL(fileURLWithPath: $0.path).standardizedFileURL.resolvingSymlinksInPath().path })
+        var seen = Set<String>()
+        return data.suggestions.filter { url in
+            let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+            var isDirectory: ObjCBool = false
+            return !registered.contains(path) && seen.insert(path).inserted
+                && FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+        }
+    }
+
+    private var suggestedSection: some View {
+        section("Suggested Places") {
+            let suggestions = eligibleSuggestions
+            ForEach(suggestions, id: \.path) { url in
+                if url.path != suggestions.first?.path { separator }
+                paddedRow {
+                    HStack {
+                        Label(url.lastPathComponent, systemImage: "folder")
+                        Spacer()
+                        Button("Add") { add([url]) }
+                            .librarySettingsIntrinsicControl()
+                            .disabled(busy)
+                            .accessibilityLabel("Add \(url.lastPathComponent)")
+                    }
+                }
+            }
+            separator
+            paddedRow { Text("Vidp counts videos after you choose a folder.").font(.caption).foregroundStyle(.secondary) }
+        }
+    }
+
+    private var autoDeleteSection: some View {
+        section("Auto-delete after watching") {
+            paddedRow {
+                LibraryAutoDeleteMasterControls(configuration: data.autoDeleteConfiguration,
+                                                isBusy: busy || data.isRefreshing,
+                                                loadFailed: data.autoDeleteLoadFailed,
+                                                compact: compact,
+                                                requestMasterChange: requestAutoDeleteMasterChange,
+                                                saveDefaults: { delay, gap in
+                    update { try await scanner.setAutoDeleteDefaults(delayHours: delay, retainedEpisodes: gap) }
+                })
+            }
+            if !data.autoDeleteEntries.isEmpty {
+                separator
+                LibraryAutoDeleteSettingsSection(entries: data.autoDeleteEntries,
+                                                 isBusy: busy, loadFailed: data.autoDeleteLoadFailed) { id in
+                    update { try await scanner.cancelAutoDelete(id) }
+                }
+                .padding(.top, LibraryEmbeddedSettingsLayout.rowVerticalInset)
+                .padding(.bottom, LibraryEmbeddedSettingsLayout.rowVerticalInset)
+            }
+        }
+    }
+
+    private var appAndSupportSection: some View {
+        section("App & Support") {
+            paddedRow {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("About Vidp").font(.system(size: 13, weight: .medium))
+                    if let version = appActions.version, !version.isEmpty { Text("Version \(version)").font(.system(size: 12)).foregroundStyle(.secondary) }
+                    if let build = appActions.build, !build.isEmpty { Text("Build \(build)").font(.system(size: 12)).foregroundStyle(.secondary) }
+                    if let copyright = appActions.copyright, !copyright.isEmpty { Text(copyright).font(.system(size: 12)).foregroundStyle(.secondary) }
+                    Text("Licensed under GPL-3.0-or-later. Vidp comes with no warranty.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            separator
+            paddedRow { commandRow("Licences", button: "Open", action: appActions.showLicences) }
+            separator
+            paddedRow { commandRow("Source Code", button: "Open", action: appActions.showSourceCode) }
+            separator
+            paddedRow { commandRow("Check for Updates", button: "Check for Updates", enabled: appActions.canCheckForUpdates, action: appActions.checkForUpdates) }
+            separator
+            paddedRow { commandRow("Buy Me a Coffee", button: "Buy Me a Coffee…", action: appActions.showSupport) }
+        }
+    }
+
+    private func commandRow(_ title: String, button: String, enabled: Bool = true,
+                            action: @escaping () -> Void) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Text(title)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            // Native button intrinsic sizes preserve the entire action label
+            // rather than letting the form compress it to an ellipsis.
+            Button(button, action: action)
+                .librarySettingsIntrinsicControl()
+                .disabled(!enabled || busy)
+                .accessibilityLabel(title)
+        }
     }
 
     private var hiddenEntries: [LibraryFolderStore.VisibilityEntry] {
@@ -716,25 +757,24 @@ private struct LibrarySettingsView: View {
     }
 
     private var hiddenAndIgnoredSection: some View {
-        GroupBox("Hidden & Ignored") {
+        section("Hidden & Ignored") {
             VStack(alignment: .leading, spacing: LibrarySettingsLayout.folderRowGap) {
-                Text("Items removed from library or files excluded from rescans")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                paddedRow {
+                    Text("Items removed from library or files excluded from rescans")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 if !visibilityLoaded {
-                    ProgressView()
-                        .controlSize(.small)
-                        .accessibilityLabel("Loading hidden and ignored items")
+                    paddedRow {
+                        ProgressView().controlSize(.small)
+                            .accessibilityLabel("Loading hidden and ignored items")
+                    }
                 } else if visibilityLoadFailed {
-                    Text("Could not load hidden and ignored items.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                    paddedRow { Text("Could not load hidden and ignored items.").font(.system(size: 12)).foregroundStyle(.secondary) }
                 } else if hiddenEntries.isEmpty && ignoredEntries.isEmpty && classificationOverrides.isEmpty {
-                    Text("No hidden, ignored, or overridden items.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                    paddedRow { Text("No hidden, ignored, or overridden items.").font(.system(size: 12)).foregroundStyle(.secondary) }
                 } else {
                     if !hiddenEntries.isEmpty {
                         visibilityHeading("Hidden")
@@ -760,13 +800,13 @@ private struct LibrarySettingsView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 4)
     }
 
     private func visibilityHeading(_ title: String) -> some View {
         Text(title)
             .font(.system(size: 13, weight: .semibold))
             .accessibilityAddTraits(.isHeader)
+            .padding(.horizontal, LibraryEmbeddedSettingsLayout.rowHorizontalInset)
     }
 
     private func visibilityRow(_ entry: LibraryFolderStore.VisibilityEntry) -> some View {
@@ -816,6 +856,7 @@ private struct LibrarySettingsView: View {
             }
             Spacer(minLength: 8)
             Button(actionTitle, action: action)
+                .librarySettingsIntrinsicControl()
                 .disabled(busy)
                 .accessibilityLabel("\(actionTitle) \(title)")
         }
@@ -845,8 +886,7 @@ private struct LibrarySettingsView: View {
             return
         }
 
-        guard let window = NSApp.keyWindow,
-              window.contentViewController is NSHostingController<LibrarySettingsView>,
+        guard let window = hostReference.window, window.isKeyWindow,
               window.attachedSheet == nil else { return }
         let alert = LibraryAutoDeleteMasterConsent.enableAlert()
         alert.beginSheetModal(for: window) { response in
@@ -856,7 +896,7 @@ private struct LibrarySettingsView: View {
     }
 
     @MainActor private func chooseFolders() {
-        guard !busy, let window = NSApp.keyWindow else { return }
+        guard !busy, let window = hostReference.window, window.isKeyWindow, window.attachedSheet == nil else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -918,6 +958,7 @@ struct LibraryAutoDeleteMasterControls: View {
     let configuration: LibraryAutoDeleteConfiguration?
     let isBusy: Bool
     let loadFailed: Bool
+    var compact: Bool = false
     let requestMasterChange: (Bool) -> Void
     let saveDefaults: (Int, Int) -> Void
 
@@ -968,27 +1009,31 @@ struct LibraryAutoDeleteMasterControls: View {
             // relevant only after the explicit master consent; no disabled
             // configuration rows inflate the ordinary Library Settings panel.
             if enabled {
-                Picker("Deletion delay", selection: $delayHours) {
-                    if !Self.delayChoices.contains(delayHours) {
-                        Text("\(delayHours) hours (current)").tag(delayHours).disabled(true)
+                timingRow("Deletion delay") {
+                    Picker("Deletion delay", selection: $delayHours) {
+                        if !Self.delayChoices.contains(delayHours) {
+                            Text("\(delayHours) hours (current)").tag(delayHours).disabled(true)
+                        }
+                        ForEach(Self.delayChoices, id: \.self) { hours in
+                            Text("\(hours) \(hours == 1 ? "hour" : "hours")").tag(hours)
+                        }
                     }
-                    ForEach(Self.delayChoices, id: \.self) { hours in
-                        Text("\(hours) \(hours == 1 ? "hour" : "hours")").tag(hours)
-                    }
+                    .pickerStyle(.menu)
+                    .disabled(defaultsDisabled)
                 }
-                .pickerStyle(.menu)
-                .disabled(defaultsDisabled)
 
-                Picker("Retain completed episodes", selection: $retainedEpisodes) {
-                    if !Self.retainedChoices.contains(retainedEpisodes) {
-                        Text("\(retainedEpisodes) (current)").tag(retainedEpisodes).disabled(true)
+                timingRow("Retain completed episodes") {
+                    Picker("Retain completed episodes", selection: $retainedEpisodes) {
+                        if !Self.retainedChoices.contains(retainedEpisodes) {
+                            Text("\(retainedEpisodes) (current)").tag(retainedEpisodes).disabled(true)
+                        }
+                        ForEach(Self.retainedChoices, id: \.self) { episodes in
+                            Text("\(episodes)").tag(episodes)
+                        }
                     }
-                    ForEach(Self.retainedChoices, id: \.self) { episodes in
-                        Text("\(episodes)").tag(episodes)
-                    }
+                    .pickerStyle(.menu)
+                    .disabled(defaultsDisabled)
                 }
-                .pickerStyle(.menu)
-                .disabled(defaultsDisabled)
 
                 Text("Defaults apply to future eligibility. Existing eligible pending due dates do not move earlier.")
                     .font(.system(size: 12))
@@ -1002,6 +1047,7 @@ struct LibraryAutoDeleteMasterControls: View {
                               Self.canApplyDefaults(delayHours: delayHours, retainedEpisodes: retainedEpisodes) else { return }
                         saveDefaults(delayHours, retainedEpisodes)
                     }
+                    .librarySettingsIntrinsicControl()
                     .disabled(defaultsDisabled || !changedDefaults
                               || !Self.canApplyDefaults(delayHours: delayHours, retainedEpisodes: retainedEpisodes))
                 }
@@ -1011,6 +1057,18 @@ struct LibraryAutoDeleteMasterControls: View {
         .onChange(of: configuration?.delayHours) { _, _ in syncDrafts() }
         .onChange(of: configuration?.retainedEpisodes) { _, _ in syncDrafts() }
         .onChange(of: configuration?.enabled) { _, _ in syncDrafts() }
+    }
+
+    @ViewBuilder
+    private func timingRow<Control: View>(_ title: String, @ViewBuilder control: () -> Control) -> some View {
+        if compact {
+            VStack(alignment: .leading, spacing: LibraryEmbeddedSettingsLayout.headingGap) {
+                Text(title)
+                control().labelsHidden().librarySettingsIntrinsicControl().accessibilityLabel(title)
+            }
+        } else {
+            control().librarySettingsIntrinsicControl()
+        }
     }
 
     private func syncDrafts() {
@@ -1104,12 +1162,14 @@ struct LibraryAutoDeleteSettingsSection: View {
                                 .padding(.leading, group.rule != nil && pending.episodeLabel != nil ? 12 : 0)
                         }
                     }
-                    .padding(.horizontal, LibrarySettingsLayout.folderRowHorizontalInset)
                     .padding(.vertical, LibrarySettingsLayout.folderRowVerticalInset)
                     .frame(minHeight: LibrarySettingsLayout.folderRowMinimumHeight)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            // One shared inset aligns the heading, copy, and every rule row.
+            // Individual episode nesting remains independent of this inset.
+            .padding(.horizontal, LibrarySettingsLayout.folderRowHorizontalInset)
         }
     }
 
@@ -1134,6 +1194,7 @@ struct LibraryAutoDeleteSettingsSection: View {
             Spacer(minLength: 8)
             if showAction {
                 Button(Self.actionTitle(for: entry)) { cancelEntry(entry) }
+                    .librarySettingsIntrinsicControl()
                     .disabled(isBusy || loadFailed)
                     .accessibilityLabel(Self.actionAccessibilityLabel(for: entry))
             }

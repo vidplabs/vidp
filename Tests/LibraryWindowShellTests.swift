@@ -301,8 +301,11 @@ final class LibraryWindowShellTests: XCTestCase {
     func testLibraryBrowseUsesFullViewportAndSharedSectionGap() async throws {
         let page = LibraryBrowseLayout {
             Color(red: 1, green: 0, blue: 0).frame(height: 52)
-            Color(red: 1, green: 0, blue: 0).frame(height: 28)
-            Spacer(minLength: 0)
+        } content: {
+            VStack(spacing: 0) {
+                Color(red: 1, green: 0, blue: 0).frame(height: 28)
+                Spacer(minLength: 0)
+            }
         }
         let renderer = ImageRenderer(content: page.frame(width: 300, height: 400).background(.white))
         let result = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
