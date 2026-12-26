@@ -394,7 +394,7 @@ private struct LibraryShellContent: View {
     private var selectedFolderVisitID: Int64? { navigation.detail == nil ? folder?.id : nil }
     private var canAddFolder: Bool { !edits.isBusy && !scanner.isScanning && !scanner.isAutoDeleteExecuting }
     private var contentInset: CGFloat { LibrarySpacing.contentInset(forWindowWidth: windowWidth) }
-    private var genreNames: [String] { Set(videos.flatMap(\.genres)).sorted() }
+    private var genreNames: [String] { LibraryV2BrowsePresentation.genreNames(in: videos) }
 
     private var videos: [LibraryFolderStore.IndexedVideo] { indexedRows.browse }
     private var detailVideos: [LibraryFolderStore.IndexedVideo] { indexedRows.detail(for: navigation.detail) }
@@ -704,11 +704,13 @@ private struct LibraryShellContent: View {
                     }
                 }
             } else if navigation.destination == .genres && selectedGenre == nil && !genreNames.isEmpty {
-                List(genreNames, id: \.self) { genre in
-                    Button(genre) { selectedGenre = genre }.libraryActionCursor()
+                LibraryBrowseScroll {
+                    LibraryPosterGrid {
+                        ForEach(genreNames, id: \.self) { genre in
+                            LibraryNavigationPosterCard(kind: .genre(genre)) { selectedGenre = genre }
+                        }
+                    }
                 }
-                .scrollContentBackground(.hidden)
-                .contentMargins(.horizontal, contentInset, for: .scrollContent)
             } else {
                 if visibleEntries.isEmpty {
                     browseEmptyState(hasUnfilteredTitles: !entries.isEmpty)
@@ -1119,7 +1121,7 @@ private struct LibraryShellContent: View {
             case .movies: video.kind == "movie"
             case .tvShows: video.kind == "episode"
             case .otherVideos: video.kind == "other"
-            case .genres: selectedGenre.map(video.genres.contains) ?? false
+            case .genres: LibraryV2BrowsePresentation.matchesGenre(selectedGenre, video: video)
             case .needsReview: video.needsReview
             case .folder(let id): video.folderID == id
             case .search:
@@ -1646,9 +1648,15 @@ struct LibraryFolderScanVisit {
 }
 
 enum LibraryV2BrowsePresentation {
-    static let topInset: CGFloat = 16
+    static let topInset = LibrarySpacing.verticalInset
     static func headerGap(for destination: LibraryDestination) -> CGFloat {
         LibrarySpacing.headingGap
+    }
+    static func genreNames(in videos: [LibraryFolderStore.IndexedVideo]) -> [String] {
+        Set(videos.flatMap(\.displayGenres)).sorted()
+    }
+    static func matchesGenre(_ genre: String?, video: LibraryFolderStore.IndexedVideo) -> Bool {
+        genre.map(video.displayGenres.contains) ?? false
     }
     static let searchGuidance = "Try searching by title, folder name, or local filename."
     static let offlineGuidance = "Reconnect the external volume or folder to resume playback."

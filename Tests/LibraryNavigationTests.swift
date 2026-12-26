@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import AppKit
+import GRDB
+import VidpLibrary
 import SwiftUI
 import XCTest
 @testable import Vidp
@@ -36,6 +38,66 @@ final class LibraryNavigationTests: XCTestCase {
                 try data.write(to: URL(fileURLWithPath: directory).appendingPathComponent("see-all-\(scheme == .dark ? "dark" : "light").png"))
             }
         }
+    }
+
+    func testGenreBrowseIncludesShowMetadataAndSharesMovieSeriesGrouping() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("QA Media")
+        let season = folder.appendingPathComponent("QA Show/Season 01")
+        try FileManager.default.createDirectory(at: season, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for (index, file) in [
+            folder.appendingPathComponent("Aster (2024).mkv"),
+            folder.appendingPathComponent("Birch (2025).mkv"),
+            season.appendingPathComponent("QA Show S01E01.mkv"),
+            season.appendingPathComponent("QA Show S01E02.mkv")
+        ].enumerated() {
+            try Data(repeating: UInt8(index + 1), count: 1_100_000 + index).write(to: file)
+        }
+        let database = root.appendingPathComponent("Library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        _ = try await store.scan()
+        let db = try DatabaseQueue(path: database.path)
+        try await db.write { connection in
+            try connection.execute(sql: "UPDATE item SET genres = ? WHERE title = ?", arguments: ["[\"Drama\",\"Action\"]", "Aster"])
+            try connection.execute(sql: "UPDATE item SET genres = ? WHERE title = ?", arguments: ["[\"Comedy\"]", "Birch"])
+            try connection.execute(sql: "UPDATE show SET genres = ?", arguments: ["[\"Drama\",\"Science Fiction\"]"])
+        }
+        let videos = try await store.indexedVideos()
+        XCTAssertEqual(videos.count, 4)
+        XCTAssertEqual(LibraryV2BrowsePresentation.genreNames(in: []), [])
+        XCTAssertEqual(LibraryV2BrowsePresentation.genreNames(in: videos), ["Action", "Comedy", "Drama", "Science Fiction"])
+        let drama = videos.filter { LibraryV2BrowsePresentation.matchesGenre("Drama", video: $0) }
+        XCTAssertEqual(drama.count, 3)
+        let grouped = LibraryPosterEntry.grouped(drama, allVideos: videos)
+        XCTAssertEqual(grouped.count, 2, "One movie and one grouped TV show")
+        XCTAssertEqual(grouped.filter { $0.video.kind == "movie" }.count, 1)
+        XCTAssertEqual(grouped.filter { $0.video.kind == "episode" }.count, 1)
+        XCTAssertEqual(videos.filter { LibraryV2BrowsePresentation.matchesGenre("Comedy", video: $0) }.count, 1)
+        XCTAssertTrue(videos.filter { LibraryV2BrowsePresentation.matchesGenre(nil, video: $0) }.isEmpty)
+    }
+
+    @MainActor
+    func testGenreCardsUseSharedPosterFootprintAndWrappingGrid() {
+        for scheme in [ColorScheme.light, .dark] {
+            let card = NSHostingController(rootView: LibraryNavigationPosterCard(kind: .genre("Science Fiction"), action: {})
+                .environment(\.colorScheme, scheme))
+            let size = card.sizeThatFits(in: CGSize(width: 1000, height: 1000))
+            XCTAssertEqual(size.width, LibraryHomeLayout.posterFootprint.width, accuracy: 1)
+            XCTAssertEqual(size.height, LibraryHomeLayout.posterFootprint.height, accuracy: 1)
+        }
+        func gridHeight(width: CGFloat, count: Int) -> CGFloat {
+            let host = NSHostingController(rootView: LibraryPosterGrid {
+                ForEach(0..<count, id: \.self) { index in
+                    LibraryNavigationPosterCard(kind: .genre("Genre \(index)"), action: {})
+                }
+            })
+            return host.sizeThatFits(in: CGSize(width: width, height: 10_000)).height
+        }
+        let row = LibraryHomeLayout.posterFootprint.height + LibrarySpacing.cardGap
+        XCTAssertEqual(gridHeight(width: 1000, count: 6) - gridHeight(width: 1000, count: 5), row, accuracy: 1)
+        XCTAssertEqual(gridHeight(width: 640, count: 4) - gridHeight(width: 640, count: 3), row, accuracy: 1)
     }
 
     @MainActor

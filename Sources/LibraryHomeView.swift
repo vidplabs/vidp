@@ -429,6 +429,22 @@ struct LibraryHomeView: View {
 struct LibraryHomeSeeAllCard: View {
     let sectionTitle: String
     let action: () -> Void
+
+    var body: some View {
+        LibraryNavigationPosterCard(kind: .seeAll(sectionTitle), action: action)
+    }
+}
+
+/// Media-free destinations reuse the poster footprint and standard card
+/// chrome without inventing media records or playback actions.
+struct LibraryNavigationPosterCard: View {
+    enum Kind {
+        case seeAll(String)
+        case genre(String)
+    }
+
+    let kind: Kind
+    let action: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focused: Bool
@@ -437,17 +453,9 @@ struct LibraryHomeSeeAllCard: View {
     var body: some View {
         Button(action: action) {
             VStack(spacing: LibraryHomeLayout.posterLabelGap) {
-                VStack(spacing: 12) {
-                    Image(systemName: "arrow.right")
-                        .font(.system(size: 23, weight: .medium))
-                        .accessibilityHidden(true)
-                    Text("See All")
-                        .font(.system(size: 15, weight: .semibold))
-                }
-                .foregroundStyle(LibraryV2Theme.primary(scheme))
+                artwork
                 .frame(width: LibraryHomeLayout.posterCard.width, height: LibraryHomeLayout.posterCard.height)
-                .background(hovered ? LibraryV2Theme.hover(scheme) : LibraryV2Theme.elevated(scheme),
-                            in: RoundedRectangle(cornerRadius: 12))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
                 .overlay {
                     RoundedRectangle(cornerRadius: 12)
                         .strokeBorder(LibraryV2Theme.hairline(scheme), lineWidth: 1)
@@ -471,8 +479,44 @@ struct LibraryHomeSeeAllCard: View {
         .onHover { hovered = $0 }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: hovered)
         .libraryActionCursor()
-        .accessibilityLabel("See All \(sectionTitle)")
+        .accessibilityLabel(accessibilityTitle)
         .accessibilityHint("Open section")
+    }
+
+    private var accessibilityTitle: String {
+        switch kind {
+        case .seeAll(let title): "See All \(title)"
+        case .genre(let name): name
+        }
+    }
+
+    @ViewBuilder private var artwork: some View {
+        switch kind {
+        case .seeAll:
+            VStack(spacing: 12) {
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 23, weight: .medium))
+                    .accessibilityHidden(true)
+                Text("See All")
+                    .font(.system(size: 15, weight: .semibold))
+            }
+            .foregroundStyle(LibraryV2Theme.primary(scheme))
+            .frame(width: LibraryHomeLayout.posterCard.width, height: LibraryHomeLayout.posterCard.height)
+            .background(hovered ? LibraryV2Theme.hover(scheme) : LibraryV2Theme.elevated(scheme))
+        case .genre(let name):
+            LibraryArtworkViewport(size: LibraryHomeLayout.posterCard, hovered: hovered, reduceMotion: reduceMotion) {
+                ZStack {
+                    LibraryPosterStyle(displayTitle: name).background
+                    Text(name)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(LibraryV2Theme.primary(scheme))
+                        .lineLimit(5)
+                        .minimumScaleFactor(0.75)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                }
+            }
+        }
     }
 }
 
@@ -1257,7 +1301,7 @@ struct LibrarySeriesPage: View {
         } top: {
             LibrarySeriesBackButton(action: back)
                 .padding(.leading, contentInset)
-                .padding(.top, 24)
+                .padding(.top, LibrarySpacing.verticalInset)
         } shelves: {
             if let episode = featured {
                 LibraryDetailFacts(fileInfo: fileInfo(episode),
@@ -1407,7 +1451,7 @@ struct LibraryMoviePage: View {
         } top: {
             LibrarySeriesBackButton(action: back)
                 .padding(.leading, contentInset)
-                .padding(.top, 24)
+                .padding(.top, LibrarySpacing.verticalInset)
         } shelves: {
             if let video {
                 LibraryDetailFacts(fileInfo: fileInfo(video),

@@ -11,7 +11,8 @@ final class LibraryV2SettingsTests: XCTestCase {
     func testExactEmbeddedSettingsMeasurements() {
         XCTAssertEqual(LibraryEmbeddedSettingsLayout.horizontalInset, 40)
         XCTAssertEqual(LibraryEmbeddedSettingsLayout.compactInset, 24)
-        XCTAssertEqual(LibraryEmbeddedSettingsLayout.verticalInset, 24)
+        XCTAssertEqual(LibraryEmbeddedSettingsLayout.verticalInset, 16)
+        XCTAssertEqual(LibraryEmbeddedSettingsLayout.verticalInset, LibrarySpacing.verticalInset)
         XCTAssertEqual(LibraryEmbeddedSettingsLayout.sectionGap, 24)
         XCTAssertEqual(LibraryEmbeddedSettingsLayout.headerTopInset, 16)
         XCTAssertEqual(LibraryEmbeddedSettingsLayout.firstSectionGap, 16)

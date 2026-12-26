@@ -11,7 +11,7 @@ import VidpLibrary
 enum LibraryEmbeddedSettingsLayout {
     static let horizontalInset: CGFloat = 40
     static let compactInset: CGFloat = 24
-    static let verticalInset: CGFloat = 24
+    static let verticalInset = LibrarySpacing.verticalInset
     static let headerTopInset = LibraryV2BrowsePresentation.topInset
     static let firstSectionGap = LibraryV2BrowsePresentation.headerGap(for: .settings)
     static let headerHeight = headerTopInset + LibrarySpacing.compactControlHeight + firstSectionGap
