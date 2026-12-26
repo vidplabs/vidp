@@ -78,6 +78,17 @@ enum HUDPlaylistSource {
         return FileManager.default.fileExists(atPath: path, isDirectory: &directory) && !directory.boolValue
     }
 
+    /// A Library series already validated each entry off the main actor.
+    /// Preserve this session's order without re-statting the entire series
+    /// on HUD layout/queue refresh. Actual playback still validates its target.
+    static func prevalidatedFilePaths(from sources: [Self]) -> [String] {
+        var seen = Set<String>()
+        return sources.compactMap { source in
+            guard case .file(let path) = source, seen.insert(HUDQueueSnapshot.pathIdentity(path)).inserted else { return nil }
+            return path
+        }
+    }
+
     static func paths(from sources: [Self], extensions: Set<String>, retaining current: String? = nil) -> [String] {
         let currentKey = current.map(HUDQueueSnapshot.pathIdentity)
         var seen = Set<String>()

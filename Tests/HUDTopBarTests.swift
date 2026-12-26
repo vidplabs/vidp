@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import AppKit
+import GRDB
 import XCTest
 import VidpLibrary
 @testable import Vidp
@@ -39,6 +40,47 @@ final class HUDTopBarTests: XCTestCase {
         capsule.setMedia(MediaNameParser.parse(filename: "1080p.mkv"), fallbackTitle: "1080p")
         XCTAssertEqual(capsule.accessibilityLabel(), "1080p")
         XCTAssertEqual(separator?.isHidden, true)
+    }
+
+    @MainActor
+    func testLibraryPlaybackMetadataUsesExistingHUDAndUnmatchedFallback() async throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        let folder = root.appendingPathComponent("Movies")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = folder.appendingPathComponent("Parsed Filename (2024).mkv")
+        try Data(repeating: 0x40, count: 1_100_000).write(to: file)
+        let database = root.appendingPathComponent("Library.sqlite")
+        let index = LibraryFolderStore(databaseURL: database)
+        try await index.add(folder)
+        _ = try await index.scan()
+        let pool = try DatabasePool(path: database.path)
+        try await pool.write { db in
+            try db.execute(sql: "UPDATE item SET title = 'Indexed Library Title', year = 2021 WHERE kind = 'movie'")
+        }
+        let suite = "vidp-hud-library-metadata-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let playback = LibraryPlaybackSession(defaults: defaults, databaseURL: database)
+        let capsule = HUDMetadataCapsule()
+        capsule.setMedia(MediaNameParser.parse(filename: file.lastPathComponent), fallbackTitle: "fallback")
+        XCTAssertEqual(capsule.accessibilityLabel(), "Parsed Filename, 2024")
+        let result: ParsedMedia? = await withCheckedContinuation { continuation in
+            playback.beginPlayback(path: file.path, metadata: { continuation.resume(returning: $0) }) { _ in }
+        }
+        let saved = try XCTUnwrap(result)
+        capsule.setMedia(saved, fallbackTitle: "fallback")
+        XCTAssertEqual(capsule.accessibilityLabel(), "Indexed Library Title, 2021")
+        XCTAssertNil(capsule.hitTest(.zero))
+        let outside = root.appendingPathComponent("Unmatched Film (2022).mkv")
+        try Data(repeating: 0x42, count: 1_100_001).write(to: outside)
+        capsule.setMedia(MediaNameParser.parse(filename: outside.lastPathComponent), fallbackTitle: "fallback")
+        let unmatched: ParsedMedia? = await withCheckedContinuation { continuation in
+            playback.beginPlayback(path: outside.path, metadata: { continuation.resume(returning: $0) }) { _ in }
+        }
+        XCTAssertNil(unmatched)
+        XCTAssertEqual(capsule.accessibilityLabel(), "Unmatched Film, 2022")
     }
 
     @MainActor
