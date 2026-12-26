@@ -66,6 +66,9 @@ struct LibrarySidebar: View {
             Section("Folders") {
                 ForEach(folders) { folder in
                     Label(folder.name, systemImage: folder.isAvailable ? "folder" : "externaldrive.badge.xmark")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .libraryActionCursor()
                         .tag(LibraryDestination.folder(folder.id))
                         .accessibilityHint(folder.isAvailable ? "" : "Folder is offline")
                 }
@@ -112,6 +115,9 @@ struct LibrarySidebar: View {
     private func row(_ destination: LibraryDestination) -> some View {
         if let label = destination.sidebarLabel {
             Label(label.title, systemImage: label.symbol)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .libraryActionCursor()
                 .badge(destination == .needsReview ? needsReviewCount : 0)
                 .tag(destination)
         }

@@ -74,6 +74,8 @@ final class LibraryWindowShellView: NSView {
     private let openFromBeginning: (String) -> Void
     private var showingIdlePlayer: Bool
     private weak var libraryResponder: NSResponder?
+    private weak var protectedSidebar: NSSplitViewItem?
+    private var sidebarCollapseObservation: NSKeyValueObservation?
     private var previousMinimum: NSSize?
     private var suppressLibraryToolbarForFullscreen = false
     private lazy var libraryToolbar: NSToolbar = {
@@ -194,6 +196,41 @@ final class LibraryWindowShellView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         updateVisibility()
+    }
+
+    override func layout() {
+        super.layout()
+        guard !library.isHidden else { return }
+        // SwiftUI owns the native split controller. Keep its Library sidebar
+        // fixed and visible by setting only the supported AppKit item policy.
+        preventLibrarySidebarCollapse(in: library)
+    }
+
+    @discardableResult
+    private func preventLibrarySidebarCollapse(in view: NSView) -> Bool {
+        if let split = view as? NSSplitView,
+           let controller = split.delegate as? NSSplitViewController,
+           controller.splitViewItems.count == 2,
+           let item = controller.splitViewItems.first,
+           item.behavior == .sidebar {
+            if protectedSidebar !== item {
+                protectedSidebar = item
+                // SwiftUI can reapply its default item configuration after
+                // native layout. Reassert the policy after that transaction.
+                sidebarCollapseObservation = item.observe(\.canCollapse, options: [.new]) { [weak self] _, change in
+                    guard change.newValue == true else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, let sidebar = self.protectedSidebar else { return }
+                        if sidebar.canCollapse { sidebar.canCollapse = false }
+                        if sidebar.isCollapsed { sidebar.isCollapsed = false }
+                    }
+                }
+            }
+            if item.canCollapse { item.canCollapse = false }
+            if item.isCollapsed { item.isCollapsed = false }
+            return true
+        }
+        return view.subviews.contains { preventLibrarySidebarCollapse(in: $0) }
     }
 
     private func updateVisibility() {

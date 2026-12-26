@@ -36,6 +36,12 @@ final class LibraryWindowShellTests: XCTestCase {
             }
             let split = try XCTUnwrap(descendants(shell).compactMap { $0 as? NSSplitView }.first)
             let sidebar = try XCTUnwrap(split.arrangedSubviews.first)
+            let controller = try XCTUnwrap(split.delegate as? NSSplitViewController)
+            let item = try XCTUnwrap(controller.splitViewItems.first)
+            XCTAssertEqual(item.behavior, .sidebar)
+            XCTAssertFalse(item.canCollapse, "Native drag must not collapse the Library sidebar")
+            XCTAssertFalse(item.isCollapsed)
+            XCTAssertEqual(sidebar.bounds.width, 220, accuracy: 1)
             let table = try XCTUnwrap(descendants(sidebar).compactMap { $0 as? NSTableView }.first { $0.numberOfRows > 0 })
             let row = table.convert(table.rect(ofRow: 0), to: nil)
             let close = try XCTUnwrap(window.standardWindowButton(.closeButton))
@@ -67,6 +73,30 @@ final class LibraryWindowShellTests: XCTestCase {
                 shell.cacheDisplay(in: shell.bounds, to: bitmap)
                 try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: directory).appendingPathComponent("sidebar-native-top-\(Int(width)).png"))
             }
+        }
+        // Native controller's collapse policy is also enforced after a
+        // restored/collapsed state, hiding for playback, and fullscreen entry.
+        let split = try XCTUnwrap(descendants(shell).compactMap { $0 as? NSSplitView }.first)
+        let controller = try XCTUnwrap(split.delegate as? NSSplitViewController)
+        let item = try XCTUnwrap(controller.splitViewItems.first)
+        item.canCollapse = true
+        item.isCollapsed = true
+        shell.needsLayout = true
+        shell.layoutSubtreeIfNeeded()
+        shell.setPlaybackActive(true)
+        shell.setLibraryFullscreenToolbarSuppressed(true)
+        window.setContentSize(NSSize(width: 1360, height: 720))
+        shell.setPlaybackActive(false)
+        for fullscreen in [true, false] {
+            shell.setLibraryFullscreenToolbarSuppressed(fullscreen)
+            window.setContentSize(NSSize(width: fullscreen ? 1360 : 1220, height: 720))
+            for _ in 0..<20 {
+                shell.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            XCTAssertFalse(item.canCollapse)
+            XCTAssertFalse(item.isCollapsed)
+            XCTAssertEqual(split.arrangedSubviews[0].bounds.width, 220, accuracy: 1)
         }
     }
 
