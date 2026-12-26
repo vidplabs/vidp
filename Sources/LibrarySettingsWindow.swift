@@ -419,6 +419,7 @@ private struct LibrarySettingsView: View {
     @State private var pendingRemoval: LibraryFolderStore.Folder?
     @State private var dropTarget = false
     @AppStorage(LibraryStartLocation.defaultsKey) private var startLocation = LibraryStartLocation.library
+    @AppStorage(LibraryPlaybackRequest.folderPlaylistDefaultsKey) private var automaticFolderPlaylists = false
     private var busy: Bool { edits.isBusy }
 
     private struct FitRequest: Equatable {
@@ -500,6 +501,9 @@ private struct LibrarySettingsView: View {
                 Text("Library Home").tag(LibraryStartLocation.library)
                 Text("Player").tag(LibraryStartLocation.player)
             }
+
+            Toggle("Automatic folder playlists", isOn: $automaticFolderPlaylists)
+                .help("Play neighboring files when opening a movie or other video from the Library. TV series always follow episode order.")
 
             GroupBox("Folders") {
                 VStack(alignment: .leading, spacing: LibrarySettingsLayout.folderRowGap) {
