@@ -20,12 +20,15 @@ enum LibraryEmbeddedSettingsLayout {
     static let rowHorizontalInset: CGFloat = 16
     static let rowVerticalInset: CGFloat = 12
     static let radius: CGFloat = 12
-    static let folderRowGap: CGFloat = 10
+    static let folderRowGap = headingGap
+    static let metadataGap: CGFloat = 3
+    static let controlGap: CGFloat = 8
+    static let episodeRowGap = controlGap
     static let folderRowHorizontalInset = rowHorizontalInset
     static let folderRowVerticalInset = rowVerticalInset
     static let folderRowMinimumHeight: CGFloat = 48
     static let folderActionSize: CGFloat = 28
-    static let suggestionRowGap: CGFloat = 8
+    static let suggestionRowGap = controlGap
 }
 
 typealias LibrarySettingsLayout = LibraryEmbeddedSettingsLayout
@@ -623,7 +626,7 @@ struct LibraryEmbeddedSettingsPane: View {
             separator
             appAndSupportSection
             separator
-            HStack {
+            HStack(spacing: LibrarySettingsLayout.controlGap) {
                 Text("Remove Vidp").librarySettingsText(.settingLabel)
                 Spacer()
                 Button("Remove Vidp…", action: appActions.removeApp)
@@ -663,7 +666,7 @@ struct LibraryEmbeddedSettingsPane: View {
     private var generalSection: some View {
         section("General") {
             paddedRow {
-                HStack {
+                HStack(spacing: LibrarySettingsLayout.controlGap) {
                     Text("Start in").librarySettingsText(.settingLabel)
                     Spacer(minLength: 8)
                     LibrarySettingsSelectionMenu(title: "Start in",
@@ -686,7 +689,7 @@ struct LibraryEmbeddedSettingsPane: View {
             }
             separator
             paddedRow {
-                HStack {
+                HStack(spacing: LibrarySettingsLayout.controlGap) {
                     Text("Default video player").librarySettingsText(.settingLabel)
                     Spacer()
                     Button("Make Default Player", action: appActions.makeDefaultPlayer)
@@ -713,7 +716,7 @@ struct LibraryEmbeddedSettingsPane: View {
             }
             separator
             paddedRow {
-                HStack {
+                HStack(spacing: LibrarySettingsLayout.controlGap) {
                     Button("Add Folder…") { chooseFolders() }
                         .librarySettingsIntrinsicControl().disabled(busy)
                     Text("or drop folders here").librarySettingsText(.information)
@@ -748,10 +751,10 @@ struct LibraryEmbeddedSettingsPane: View {
             if compact {
                 VStack(alignment: .leading, spacing: LibraryEmbeddedSettingsLayout.headingGap) {
                     folderDetails(folder)
-                    HStack { folderControls(folder); Spacer(minLength: 0) }
+                    HStack(spacing: LibrarySettingsLayout.controlGap) { folderControls(folder); Spacer(minLength: 0) }
                 }
             } else {
-                HStack(alignment: .center, spacing: 8) {
+                HStack(alignment: .center, spacing: LibrarySettingsLayout.controlGap) {
                     folderDetails(folder)
                     Spacer(minLength: 8)
                     folderControls(folder)
@@ -762,7 +765,7 @@ struct LibraryEmbeddedSettingsPane: View {
     }
 
     private func folderDetails(_ folder: LibraryFolderStore.Folder) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: LibrarySettingsLayout.metadataGap) {
             Text(folder.name).librarySettingsText(.itemTitle)
                 .lineLimit(1).help(folder.name)
             Text(folder.path).librarySettingsText(.subtitle)
@@ -774,7 +777,7 @@ struct LibraryEmbeddedSettingsPane: View {
     }
 
     private func folderControls(_ folder: LibraryFolderStore.Folder) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: LibrarySettingsLayout.controlGap) {
             Text("Contains").librarySettingsText(.settingLabel)
             LibrarySettingsSelectionMenu(title: "Content type for \(folder.name)",
                 valueTitle: folder.hint.title, selection: Binding(
@@ -814,7 +817,7 @@ struct LibraryEmbeddedSettingsPane: View {
             ForEach(suggestions, id: \.path) { url in
                 if url.path != suggestions.first?.path { separator }
                 paddedRow {
-                    HStack {
+                    HStack(spacing: LibrarySettingsLayout.controlGap) {
                         Label(url.lastPathComponent, systemImage: "folder").librarySettingsText(.itemTitle)
                         Spacer()
                         Button("Add") { add([url]) }
@@ -856,7 +859,7 @@ struct LibraryEmbeddedSettingsPane: View {
     private var appAndSupportSection: some View {
         section("App & Support") {
             paddedRow {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: LibrarySettingsLayout.metadataGap) {
                     Text("About Vidp").librarySettingsText(.itemTitle)
                     if let versionLine = LibrarySettingsAppActions.versionLine(version: appActions.version, build: appActions.build) {
                         Text(versionLine).librarySettingsText(.subtitle)
@@ -879,7 +882,7 @@ struct LibraryEmbeddedSettingsPane: View {
 
     private func commandRow(_ title: String, button: String, enabled: Bool = true,
                             action: @escaping () -> Void) -> some View {
-        HStack(alignment: .center, spacing: 8) {
+        HStack(alignment: .center, spacing: LibrarySettingsLayout.controlGap) {
             Text(title).librarySettingsText(.settingLabel)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
@@ -985,8 +988,8 @@ struct LibraryEmbeddedSettingsPane: View {
 
     private func restorationRow(title: String, subtitle: String?, actionTitle: String,
                                 action: @escaping () -> Void) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            VStack(alignment: .leading, spacing: 3) {
+        HStack(alignment: .center, spacing: LibrarySettingsLayout.controlGap) {
+            VStack(alignment: .leading, spacing: LibrarySettingsLayout.metadataGap) {
                 Text(title)
                     .librarySettingsText(.itemTitle)
                     .lineLimit(1)
@@ -1191,7 +1194,7 @@ struct LibraryAutoDeleteMasterControls: View {
                 Text("Defaults apply to future eligibility. Existing eligible pending due dates do not move earlier.").librarySettingsText(.information)
                     .fixedSize(horizontal: false, vertical: true)
 
-                HStack {
+                HStack(spacing: LibrarySettingsLayout.controlGap) {
                     Spacer(minLength: 0)
                     Button("Apply defaults") {
                         guard !defaultsDisabled, changedDefaults,
@@ -1218,7 +1221,7 @@ struct LibraryAutoDeleteMasterControls: View {
                 control()
             }
         } else {
-            HStack(spacing: 8) {
+            HStack(spacing: LibrarySettingsLayout.controlGap) {
                 Text(title).librarySettingsText(.settingLabel)
                 control()
             }
@@ -1318,7 +1321,7 @@ struct LibraryAutoDeleteSettingsSection: View {
                 .padding(.horizontal, LibrarySettingsLayout.folderRowHorizontalInset)
 
                 LibrarySettingsSeparatedRows(items: Self.groupedEntries(entries), subsection: true) { group in
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: LibrarySettingsLayout.episodeRowGap) {
                         if let rule = group.rule, let pending = group.combinedMoviePending {
                             entryRow(rule, title: rule.title, combinedPending: pending)
                         } else {
@@ -1327,7 +1330,7 @@ struct LibraryAutoDeleteSettingsSection: View {
                             }
                             ForEach(group.pending) { pending in
                                 entryRow(pending, title: group.pendingTitle(for: pending))
-                                    .padding(.leading, group.rule != nil && pending.episodeLabel != nil ? 12 : 0)
+                                    .padding(.top, group.rule != nil && pending.episodeLabel != nil && pending.id == group.pending.first?.id ? LibrarySettingsLayout.headingGap - LibrarySettingsLayout.episodeRowGap : 0)
                             }
                         }
                     }
@@ -1343,8 +1346,8 @@ struct LibraryAutoDeleteSettingsSection: View {
     private func entryRow(_ entry: LibraryAutoDeleteEntry, title: String?, showAction: Bool = true,
                           combinedPending: LibraryAutoDeleteEntry? = nil) -> some View {
         let action = combinedPending ?? entry
-        return HStack(alignment: .center, spacing: 8) {
-            VStack(alignment: .leading, spacing: 3) {
+        return HStack(alignment: .center, spacing: LibrarySettingsLayout.controlGap) {
+            VStack(alignment: .leading, spacing: LibrarySettingsLayout.metadataGap) {
                 if let title {
                     Text(title)
                         .librarySettingsText(.itemTitle)
