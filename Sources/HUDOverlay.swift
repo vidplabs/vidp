@@ -211,6 +211,15 @@ final class HUDOverlayView: NSView {
     private var audioOptionsAvailable = false
     private var subtitleOptionsAvailable = false
     private var docksTracksInOverflow = false
+    /// nil: this playback is not an eligible indexed Library item.
+    var autoDeleteEnabled: Bool? {
+        didSet {
+            guard oldValue != autoDeleteEnabled else { return }
+            settingsPopover?.updateAutoDelete(autoDeleteEnabled)
+            needsLayout = true
+        }
+    }
+    var onAutoDeleteToggle: (() -> Void)?
     var transportStack: NSStackView!
     var onPiPToggle: (() -> Void)?
     var onFullscreenToggle: (() -> Void)?
@@ -531,7 +540,7 @@ final class HUDOverlayView: NSView {
         if transportCenterConstraint.constant != -dockLayout.transportOffset {
             transportCenterConstraint.constant = -dockLayout.transportOffset
         }
-        let showOverflow = docksTracksInOverflow
+        let showOverflow = isFileLoaded && docksTracksInOverflow
         if auxiliaryOverflow.view.isHidden == showOverflow { auxiliaryOverflow.view.isHidden = !showOverflow }
         let header = HUDTopBarLayout(
             width: bounds.width, trafficLightsDepth: trafficLightsDepth, includesOverflow: showOverflow)
@@ -796,11 +805,11 @@ final class HUDOverlayView: NSView {
         resetHideTimer()
     }
 
-    private func showTrackMenu(type: String, property: String, for button: NSView) {
+    private func showTrackMenu(type: String, property: String, for surface: HUDControlSurface) {
         guard let playerView, isFileLoaded, !isPlaybackMenuOpen,
               let menu = makeTrackMenu(type: type, property: property, tracks: playerView.trackList())
         else { return }
-        showPlaybackMenu(menu, button: button, aboveTrailingEdge: true)
+        showPlaybackMenu(menu, surface: surface, aboveTrailingEdge: true)
     }
 
     private func makeTrackMenu(type: String, property: String, tracks allTracks: [[String: Any]]) -> NSMenu? {
@@ -853,13 +862,17 @@ final class HUDOverlayView: NSView {
     @objc private func auxiliaryOverflowTapped(_ sender: NSButton) {
         guard let playerView, isFileLoaded, !isPlaybackMenuOpen else { return }
         let menu = makeAuxiliaryMenu(tracks: playerView.trackList())
-        showPlaybackMenu(menu, button: sender)
+        showPlaybackMenu(menu, surface: auxiliaryOverflow)
     }
 
-    private func showMenuBelowButton(_ menu: NSMenu, button: NSView) {
-        // Open just below the button; NSButton is flipped, so its bottom is maxY.
-        let below = button.isFlipped ? button.bounds.maxY + 4 : button.bounds.minY - 4
-        menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: below), in: button)
+    // Both top-bar More and dock track menus share the native trailing-edge
+    // alignment and standard HUD gap; only the presentation direction changes.
+    static func playbackMenuAnchor(bounds: NSRect, flipped: Bool, menuSize: NSSize, above: Bool) -> NSPoint {
+        let gap = HUDMetrics.smallGap
+        let y: CGFloat
+        if above { y = flipped ? bounds.minY - gap - menuSize.height : bounds.maxY + gap + menuSize.height }
+        else { y = flipped ? bounds.maxY + gap : bounds.minY - gap }
+        return NSPoint(x: bounds.maxX - menuSize.width, y: y)
     }
 
     @objc private func pipTapped() {
@@ -872,7 +885,7 @@ final class HUDOverlayView: NSView {
         resetHideTimer()
     }
 
-    private func showPlaybackMenu(_ menu: NSMenu, button: NSView, aboveTrailingEdge: Bool = false) {
+    private func showPlaybackMenu(_ menu: NSMenu, surface: HUDControlSurface, aboveTrailingEdge: Bool = false) {
         revealControls()
         hideTimer?.invalidate()
         isPlaybackMenuOpen = true
@@ -880,17 +893,14 @@ final class HUDOverlayView: NSView {
             isPlaybackMenuOpen = false
             resetHideTimer()
         }
-        if aboveTrailingEdge {
-            menu.minimumWidth = max(menu.minimumWidth, button.bounds.width)
-            let size = menu.size
-            let gap = HUDMetrics.smallGap
-            let top = button.isFlipped ? button.bounds.minY - gap - size.height
-                                       : button.bounds.maxY + gap + size.height
-            menu.popUp(positioning: nil,
-                       at: NSPoint(x: button.bounds.maxX - size.width, y: top), in: button)
-        } else {
-            showMenuBelowButton(menu, button: button)
-        }
+        // Anchor to the visible glass, not its inner native button. On
+        // modern AppKit an image-only button can be vertically inset while
+        // the text-backed track buttons fill their entire glass surface.
+        let anchor = surface.view
+        menu.minimumWidth = max(menu.minimumWidth, anchor.bounds.width)
+        let point = Self.playbackMenuAnchor(bounds: anchor.bounds, flipped: anchor.isFlipped,
+                                            menuSize: menu.size, above: aboveTrailingEdge)
+        menu.popUp(positioning: nil, at: point, in: anchor)
     }
 
     func updateDockVolume(_ volume: Int, muted: Bool) {
@@ -953,11 +963,11 @@ final class HUDOverlayView: NSView {
     }
 
     @objc private func subtitleTapped(_ sender: NSButton) {
-        showTrackMenu(type: "sub", property: "sid", for: sender)
+        showTrackMenu(type: "sub", property: "sid", for: subsGlass)
     }
 
     @objc private func audioTapped(_ sender: NSButton) {
-        showTrackMenu(type: "audio", property: "aid", for: sender)
+        showTrackMenu(type: "audio", property: "aid", for: audioGlass)
     }
 
     func refreshTrackButtons() {
@@ -1064,6 +1074,11 @@ final class HUDOverlayView: NSView {
             AppSettings.setAutoPictureInPicture(enabled)
             self?.showStateFeedback(enabled ? "Auto PiP on" : "Auto PiP off", symbol: "pip")
         }
+        popover.onAutoDeleteToggle = { [weak self] in
+            guard let self, self.isFileLoaded, self.autoDeleteEnabled != nil else { return }
+            self.onAutoDeleteToggle?()
+        }
+        popover.updateAutoDelete(autoDeleteEnabled)
         popover.onSpeedChange = { [weak self] speed in
             self?.playerView?.setSpeed(speed)
             let value = speed.formatted(.number.precision(.fractionLength(0...2)))
@@ -1110,7 +1125,7 @@ final class HUDOverlayView: NSView {
     private func positionSettingsPopover() {
         guard let popover = settingsPopover else { return }
         let anchor = settingsGlass.view.convert(settingsGlass.view.bounds, to: self)
-        popover.frame = HUDSettingsPopover.frame(above: anchor, in: bounds)
+        popover.frame = HUDSettingsPopover.frame(above: anchor, in: bounds, contentHeight: popover.fittedHeight)
     }
 
     func updateSettingsSpeed(_ speed: Double) { settingsPopover?.updateSpeed(speed) }
@@ -1195,7 +1210,7 @@ final class HUDOverlayView: NSView {
         } else if target != progressBar.doubleValue {
             let start = progressBar.doubleValue
             let began = ProcessInfo.processInfo.systemUptime
-            smoothTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) {
+            smoothTimer = Self.scheduleDisplayTimer(interval: 1.0 / 60.0) {
                 [weak self] timer in
                 guard let self else { timer.invalidate(); return }
                 let elapsed = ProcessInfo.processInfo.systemUptime - began
@@ -1395,9 +1410,19 @@ final class HUDOverlayView: NSView {
         resetHideTimer()
     }
 
+    // Native menus track events in a nested run loop. Keep only the
+    // timeline's refresh/interpolation active in that mode; unrelated timers
+    // (including HUD hiding and playback state persistence) stay unchanged.
+    static func scheduleDisplayTimer(interval: TimeInterval, block: @escaping @Sendable (Timer) -> Void) -> Timer {
+        let timer = Timer(timeInterval: interval, repeats: true, block: block)
+        RunLoop.main.add(timer, forMode: .default)
+        RunLoop.main.add(timer, forMode: .eventTracking)
+        return timer
+    }
+
     private func startDisplayTimer() {
         displayTimer?.invalidate()
-        displayTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) {
+        displayTimer = Self.scheduleDisplayTimer(interval: 0.25) {
             [weak self] _ in
             self?.updateDisplay()
         }
@@ -1439,6 +1464,7 @@ final class HUDOverlayView: NSView {
         }
         needsLayout = true
         if !loaded {
+            autoDeleteEnabled = nil
             playbackFeedback.dismiss()
             stateFeedback.dismiss()
             dismissQueueSidebar(restoreFocus: false)

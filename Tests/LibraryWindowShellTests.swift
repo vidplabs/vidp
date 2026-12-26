@@ -10,6 +10,99 @@ import XCTest
 
 final class LibraryWindowShellTests: XCTestCase {
     @MainActor
+    func testNativeSidebarFirstRowClearsWindowControls() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scanner = LibraryScanActions(store: LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite")))
+        let shell = LibraryWindowShellView(playerContainer: NSView(), scanner: scanner, startLocation: .library) { _ in }
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: LibraryHomeLayout.windowSize),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.contentView = shell
+        window.alphaValue = 0
+        window.orderBack(nil)
+        defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap(descendants)
+        }
+        for width: CGFloat in [1220, 760] {
+            window.setContentSize(NSSize(width: width, height: 720))
+            for _ in 0..<10 {
+                shell.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            let split = try XCTUnwrap(descendants(shell).compactMap { $0 as? NSSplitView }.first)
+            let sidebar = try XCTUnwrap(split.arrangedSubviews.first)
+            let controller = try XCTUnwrap(split.delegate as? NSSplitViewController)
+            let item = try XCTUnwrap(controller.splitViewItems.first)
+            XCTAssertEqual(item.behavior, .sidebar)
+            XCTAssertFalse(item.canCollapse, "Native drag must not collapse the Library sidebar")
+            XCTAssertFalse(item.isCollapsed)
+            XCTAssertEqual(sidebar.bounds.width, 220, accuracy: 1)
+            let table = try XCTUnwrap(descendants(sidebar).compactMap { $0 as? NSTableView }.first { $0.numberOfRows > 0 })
+            let row = table.convert(table.rect(ofRow: 0), to: nil)
+            let close = try XCTUnwrap(window.standardWindowButton(.closeButton))
+            let light = close.convert(close.bounds, to: nil)
+            let scroll = try XCTUnwrap(table.enclosingScrollView)
+            let content = shell.convert(shell.bounds, to: nil)
+            print("Native sidebar \(width): first row=\(row), traffic light=\(light), top=\(content.maxY - row.maxY), scroll safe=\(scroll.safeAreaInsets), content inset=\(scroll.contentInsets)")
+            XCTAssertFalse(row.intersects(light), "The first sidebar row must not overlap traffic lights")
+            XCTAssertLessThanOrEqual(row.maxY, light.minY + 1, "Search must start below the native window controls")
+            XCTAssertGreaterThan(row.height, 15)
+            if #available(macOS 26, *) {
+                let nativeTop = content.maxY - window.contentLayoutRect.maxY
+                // The split sidebar can have a different native scroll
+                // safe area from the full window titlebar on macOS 26.
+                XCTAssertEqual(scroll.contentInsets.top, scroll.safeAreaInsets.top, accuracy: 1,
+                    "Use the sidebar's measured native safe area, not a fixed custom gap")
+                XCTAssertEqual(content.maxY - row.maxY, nativeTop, accuracy: 1)
+            }
+            let clip = scroll.contentView.convert(scroll.contentView.bounds, to: nil)
+            XCTAssertTrue(clip.intersects(row), "Search is visible in its native scroll clip")
+            XCTAssertEqual(scroll.contentInsets.bottom, 44, accuracy: 1, "Footer still reserves native scroll space")
+            let chrome = try XCTUnwrap(window.contentView?.superview)
+            for x: CGFloat in [45, 192] {
+                let windowPoint = NSPoint(x: content.minX + x, y: content.minY + 22)
+                let point = chrome.superview?.convert(windowPoint, from: nil) ?? windowPoint
+                let hit = try XCTUnwrap(chrome.hitTest(point))
+                XCTAssertTrue(hit === shell || hit.isDescendant(of: shell), "Footer actions stay in the native sidebar")
+            }
+            if let directory = ProcessInfo.processInfo.environment["VIDP_DESIGN_QA_DIR"] {
+                let bitmap = try XCTUnwrap(shell.bitmapImageRepForCachingDisplay(in: shell.bounds))
+                shell.cacheDisplay(in: shell.bounds, to: bitmap)
+                try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: directory).appendingPathComponent("sidebar-native-top-\(Int(width)).png"))
+            }
+        }
+        // Native controller's collapse policy is also enforced after a
+        // restored/collapsed state, hiding for playback, and fullscreen entry.
+        let split = try XCTUnwrap(descendants(shell).compactMap { $0 as? NSSplitView }.first)
+        let controller = try XCTUnwrap(split.delegate as? NSSplitViewController)
+        let item = try XCTUnwrap(controller.splitViewItems.first)
+        item.canCollapse = true
+        item.isCollapsed = true
+        shell.needsLayout = true
+        shell.layoutSubtreeIfNeeded()
+        shell.setPlaybackActive(true)
+        shell.setLibraryFullscreenToolbarSuppressed(true)
+        window.setContentSize(NSSize(width: 1360, height: 720))
+        shell.setPlaybackActive(false)
+        for fullscreen in [true, false] {
+            shell.setLibraryFullscreenToolbarSuppressed(fullscreen)
+            window.setContentSize(NSSize(width: fullscreen ? 1360 : 1220, height: 720))
+            for _ in 0..<20 {
+                shell.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            XCTAssertFalse(item.canCollapse)
+            XCTAssertFalse(item.isCollapsed)
+            XCTAssertEqual(split.arrangedSubviews[0].bounds.width, 220, accuracy: 1)
+        }
+    }
+
+    @MainActor
     func testLibraryToolbarSuppressionKeepsFullscreenContentAndWindowedRestorationIndependent() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -49,6 +142,60 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertNil(window.toolbar, "Deferred player fullscreen exit must still wait for restoration")
         shell.finishDeferredLibraryToolbar()
         XCTAssertTrue(window.toolbar === toolbar)
+    }
+
+    @MainActor
+    func testPrematureFullscreenFailureAndKeyCallbacksKeepLibraryReturnDeferred() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scanner = LibraryScanActions(store: LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite")))
+        let shell = LibraryWindowShellView(playerContainer: NSView(), scanner: scanner, startLocation: .library) { _ in }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1220, height: 720),
+                              styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = shell
+        let toolbar = try XCTUnwrap(window.toolbar)
+        let librarySize = window.frame.size
+        shell.setPlaybackActive(true)
+        shell.setLibraryFullscreenToolbarSuppressed(true)
+        // Native exit has already restored the old video-sized frame and
+        // cleared its fullscreen style, but didExit has not arrived.
+        window.setContentSize(NSSize(width: 1361, height: 766))
+        shell.setPlaybackActive(false, deferLibraryToolbar: true)
+        window.alphaValue = 0
+        var gate = LibraryFullscreenReturnGate()
+        let pending = gate.begin()
+        XCTAssertFalse(window.styleMask.contains(.fullScreen))
+        XCTAssertFalse(gate.maySettleOnFailure)
+        XCTAssertTrue(gate.isCurrent(pending))
+        // Neither the early failure nor a reentrant key callback can release
+        // the deferred toolbar or the hidden native window.
+        for _ in 0..<2 {
+            XCTAssertFalse(gate.maySettleOnFailure)
+            XCTAssertNil(window.toolbar)
+            XCTAssertEqual(window.alphaValue, 0)
+            XCTAssertTrue(shell.hasDeferredLibraryToolbar)
+        }
+        // Only didExit restores the Library geometry before toolbar/layout.
+        window.setContentSize(librarySize)
+        shell.setLibraryFullscreenToolbarSuppressed(false)
+        shell.finishDeferredLibraryToolbar()
+        shell.layoutSubtreeIfNeeded()
+        XCTAssertFalse(gate.maySettleOnFailure, "Keep the guard active during native layout")
+        XCTAssertTrue(window.toolbar === toolbar)
+        XCTAssertEqual(window.frame.size, librarySize)
+        window.alphaValue = 1
+        gate.finish()
+        XCTAssertTrue(gate.maySettleOnFailure)
+        XCTAssertFalse(gate.isCurrent(pending), "Completed return invalidates its watchdog")
+
+        let later = gate.begin()
+        XCTAssertFalse(gate.isCurrent(pending), "Older watchdog cannot settle another return")
+        XCTAssertTrue(gate.isCurrent(later))
+        gate.finish()
+        XCTAssertFalse(gate.isCurrent(later))
     }
 
     @MainActor
@@ -301,8 +448,11 @@ final class LibraryWindowShellTests: XCTestCase {
     func testLibraryBrowseUsesFullViewportAndSharedSectionGap() async throws {
         let page = LibraryBrowseLayout {
             Color(red: 1, green: 0, blue: 0).frame(height: 52)
-            Color(red: 1, green: 0, blue: 0).frame(height: 28)
-            Spacer(minLength: 0)
+        } content: {
+            VStack(spacing: 0) {
+                Color(red: 1, green: 0, blue: 0).frame(height: 28)
+                Spacer(minLength: 0)
+            }
         }
         let renderer = ImageRenderer(content: page.frame(width: 300, height: 400).background(.white))
         let result = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
