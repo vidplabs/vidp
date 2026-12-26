@@ -48,3 +48,16 @@ struct AutoPiPSpace {
         return .none
     }
 }
+
+/// The system and displays can sleep and wake in either order. Do not
+/// interpret either interval as a desktop departure.
+struct PlaybackPowerState {
+    private(set) var systemSleeping = false
+    private(set) var displaysSleeping = false
+    var suppressAutomaticPiP: Bool { systemSleeping || displaysSleeping }
+
+    mutating func systemWillSleep() { systemSleeping = true }
+    mutating func systemDidWake() { systemSleeping = false }
+    mutating func displaysDidSleep() { displaysSleeping = true }
+    mutating func displaysDidWake() { displaysSleeping = false }
+}

@@ -76,6 +76,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var pausedForFullscreenOpening: UUID?
     private var resizeAfterOpeningFullscreenExit = false
     private var autoPiPSpace = AutoPiPSpace()
+    private var playbackPower = PlaybackPowerState()
+    private var sleepPlaybackLoad: UUID?
     private var spaceChangeTimer: Timer?
     private var pipController: PIPViewController?
     private var pipDismissal = PiPNativeDismissal()
@@ -149,10 +151,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         window.isOpaque = false
         window.backgroundColor = .clear
         window.delegate = self
-        NSWorkspace.shared.notificationCenter.addObserver(
+        let workspaceNotifications = NSWorkspace.shared.notificationCenter
+        workspaceNotifications.addObserver(
             self, selector: #selector(activeSpaceDidChange),
             name: NSWorkspace.activeSpaceDidChangeNotification, object: nil
         )
+        workspaceNotifications.addObserver(self, selector: #selector(systemWillSleep),
+            name: NSWorkspace.willSleepNotification, object: nil)
+        workspaceNotifications.addObserver(self, selector: #selector(systemDidWake),
+            name: NSWorkspace.didWakeNotification, object: nil)
+        workspaceNotifications.addObserver(self, selector: #selector(displaysDidSleep),
+            name: NSWorkspace.screensDidSleepNotification, object: nil)
+        workspaceNotifications.addObserver(self, selector: #selector(displaysDidWake),
+            name: NSWorkspace.screensDidWakeNotification, object: nil)
 
         homepageView = LibraryWindowShellView(playerContainer: playerContainer, scanner: libraryScanner,
                                                settingsAppActions: librarySettingsActions,
@@ -698,7 +709,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func enterPiP(automatic: Bool = false) {
-        guard !isPiPActive, pipController == nil else { return }
+        guard !isPiPActive, pipController == nil,
+              !automatic || !playbackPower.suppressAutomaticPiP else { return }
         isPiPActive = true
         isAutomaticPiP = automatic
         pipDismissal = PiPNativeDismissal()
@@ -723,13 +735,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         if !automatic { window.orderOut(nil) }
     }
 
+    @objc private func systemWillSleep() {
+        playbackPower.systemWillSleep()
+        sleepPlaybackLoad = currentFilePath == nil ? nil : playbackLoad
+        pausePlaybackForSleep()
+        suspendAutomaticPiPForSleep()
+    }
+
+    @objc private func systemDidWake() {
+        playbackPower.systemDidWake()
+        // Do not resume here. Reassert pause for the exact playback that
+        // was active before sleep, even if mpv's notification arrived late.
+        if sleepPlaybackLoad == playbackLoad { pausePlaybackForSleep() }
+        sleepPlaybackLoad = nil
+        rebaseAutomaticPiPAfterSleep()
+    }
+
+    @objc private func displaysDidSleep() {
+        playbackPower.displaysDidSleep()
+        suspendAutomaticPiPForSleep()
+    }
+
+    @objc private func displaysDidWake() {
+        playbackPower.displaysDidWake()
+        rebaseAutomaticPiPAfterSleep()
+    }
+
+    private func pausePlaybackForSleep() {
+        guard currentFilePath != nil else { return }
+        // A pending fullscreen transition must never unpause sleeping media.
+        pausedForFullscreenOpening = nil
+        openingPresentation.cancel()
+        finishFullscreenOpeningVisibility()
+        if playerView.boolProperty("pause") != true { playerView.pause() }
+        savePosition()
+        updateSleepActivity(paused: true)
+    }
+
+    private func suspendAutomaticPiPForSleep() {
+        spaceChangeTimer?.invalidate()
+        spaceChangeTimer = nil
+        // A display occlusion may arrive just before willSleep. Dismiss
+        // that automatic PiP without raising the player or animating back.
+        if isAutomaticPiP { exitPiP(forSleep: true) }
+        autoPiPSpace = AutoPiPSpace()
+    }
+
+    private func rebaseAutomaticPiPAfterSleep() {
+        guard !playbackPower.suppressAutomaticPiP else { return }
+        autoPiPSpace = AutoPiPSpace(wasOnSpace: window.isOnActiveSpace)
+        if isFullscreenSettled { scheduleSpaceCheck() }
+    }
+
     @objc private func activeSpaceDidChange() {
-        guard isFullscreenSettled, isAutomaticPiP || !isPiPActive else { return }
+        guard !playbackPower.suppressAutomaticPiP, isFullscreenSettled,
+              isAutomaticPiP || !isPiPActive else { return }
         scheduleSpaceCheck()
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
-        guard (notification.object as? NSWindow) === window else { return }
+        guard (notification.object as? NSWindow) === window,
+              !playbackPower.suppressAutomaticPiP else { return }
         let isVisible = window.occlusionState.contains(.visible)
         let canPrepare = isFullscreenSettled && window.styleMask.contains(.fullScreen)
             && window.isVisible && window.isOnActiveSpace && NSApp.isActive
@@ -754,6 +820,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func scheduleSpaceCheck() {
+        guard !playbackPower.suppressAutomaticPiP else { return }
         spaceChangeTimer?.invalidate()
         spaceChangeTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: false) { [weak self] _ in
             guard let self else { return }
@@ -763,7 +830,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func checkFullscreenSpace() {
-        guard isFullscreenSettled, window.styleMask.contains(.fullScreen) else { return }
+        guard !playbackPower.suppressAutomaticPiP, isFullscreenSettled,
+              window.styleMask.contains(.fullScreen) else { return }
         let canOpen = !isPiPActive && AppSettings.autoPictureInPicture
             && hudOverlay.isFileLoaded && !isPaused
         let isOnSpace = window.isOnActiveSpace
@@ -776,18 +844,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
     }
 
-    private func exitPiP() {
+    private func exitPiP(forSleep: Bool = false) {
         guard isPiPActive, let pip = pipController else { return }
         let automatic = isAutomaticPiP
         let video = pipVideo
-        if !automatic || window.isOnActiveSpace {
+        if forSleep {
+            pip.replacementWindow = nil
+        } else if !automatic || window.isOnActiveSpace {
             pip.replacementWindow = window
             pip.replacementRect = window.frame
         }
         clearPiPState()
         if let video { pip.dismiss(video) }
-        restoreWindowHierarchy(bringForward: !automatic)
-        hudOverlay.showStateFeedback("Picture in Picture off", symbol: "pip.exit")
+        restoreWindowHierarchy(bringForward: !automatic && !forSleep)
+        if !forSleep { hudOverlay.showStateFeedback("Picture in Picture off", symbol: "pip.exit") }
     }
 
     private func clearPiPState() {
@@ -1625,7 +1695,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func applyOpeningPresentationIfReady(allowMissingVideoSize: Bool = false) {
-        guard hasShownWindow, let path = currentFilePath, loadedQueuePath == path,
+        guard !playbackPower.systemSleeping, hasShownWindow, let path = currentFilePath, loadedQueuePath == path,
               hudOverlay.isFileLoaded, homepageView.isPlaybackActive,
               fullscreenTransition == nil,
               currentVideoAspectRatio != nil || allowMissingVideoSize else { return }
@@ -1653,7 +1723,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private func finishFullscreenOpeningVisibility() {
         guard fullscreenOpeningVisibility.finish() else { return }
         if deferredLibraryReturn.maySettleOnFailure { window.alphaValue = 1 }
-        if pausedForFullscreenOpening == playbackLoad {
+        if pausedForFullscreenOpening == playbackLoad, !playbackPower.systemSleeping {
             playerView.unpause()
         }
         pausedForFullscreenOpening = nil
@@ -1674,6 +1744,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func playerDidUpdatePlaybackState(isPaused: Bool) {
+        if playbackPower.systemSleeping, !isPaused, currentFilePath != nil {
+            playerView.pause()
+            return
+        }
         self.isPaused = isPaused
         if isPaused { savePosition() }
         pipController?.playing = !isPaused
