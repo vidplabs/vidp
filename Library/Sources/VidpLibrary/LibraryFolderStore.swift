@@ -1012,37 +1012,53 @@ public actor LibraryFolderStore {
             guard rows.count == 1, let row = rows.first, let entry = try proof(row) else { return [] }
             return [entry]
         }
+        let completions = Dictionary(grouping: state.pending.filter { $0.eligibility.ruleID == rule.id && $0.eligibility.completionEnds != nil }, by: { $0.eligibility.proof.mediaID })
         let result = try Self.autoDeleteSeriesRun(rows, gap: rule.gap,
             deleted: state.deletedEpisodeNumbers(for: rule.id),
-            starts: state.seasonStarts?[rule.id] ?? [:],
-            classified: state.classificationBlocks?[rule.id] ?? [], entry: proof)
-        return result.sorted { ($0.season ?? 0, $0.episode ?? 0, $0.proof.mediaID) < ($1.season ?? 0, $1.episode ?? 0, $1.proof.mediaID) }
+            starts: state.seasonStarts?[rule.id] ?? [:], ends: state.seasonEnds?[rule.id] ?? [:],
+            classified: state.classificationBlocks?[rule.id] ?? [],
+            priorCompletion: { entry in
+                completions[entry.proof.mediaID]?.first { $0.eligibility.proof == entry.proof }?.eligibility.completionEnds
+            }, entry: proof)
+        return result.map { value, completion in
+            var value = value
+            value.completionEnds = completion
+            return value
+        }.sorted { ($0.season ?? 0, $0.episode ?? 0, $0.proof.mediaID) < ($1.season ?? 0, $1.episode ?? 0, $1.proof.mediaID) }
     }
 
-    /// Both physical and structural eligibility use the same ordering.
-    /// A rule's own confirmed deletion can bridge an absent slot, but never
-    /// override a live/missing/duplicate/range row and never counts toward
-    /// the number of watched files retained on disk.
+    /// The ordinary per-season retention rule remains unchanged until every
+    /// known local episode is complete. A prior terminal request can survive
+    /// newly added episodes, but only while its original watched prefix is
+    /// still valid. A missing slot requires a confirmed automatic receipt.
     private static func autoDeleteSeriesRun<Entry>(_ rows: [AutoDeleteIndexedState], gap: Int,
                                                     deleted: [Int: Set<Int>],
-                                                    starts: [Int: Int],
+                                                    starts: [Int: Int], ends: [Int: Int],
                                                     classified: Set<LibraryAutoDeleteState.ClassificationBlock>,
-                                                    entry: (AutoDeleteIndexedState) throws -> Entry?) rethrows -> [Entry] {
+                                                    priorCompletion: (Entry) -> [Int: Int]?,
+                                                    entry: (AutoDeleteIndexedState) throws -> Entry?) rethrows -> [(Entry, [Int: Int]?)] {
         guard !rows.contains(where: { $0.season == nil }),
               !classified.contains(where: { $0.season == nil }) else { return [] }
-        var result: [Entry] = []
-        for (season, members) in Dictionary(grouping: rows, by: { $0.season ?? 0 }) where season > 0 {
-            guard members.allSatisfy({ ($0.episode ?? 0) > 0 }) else { continue }
-            let byNumber = Dictionary(grouping: members, by: { $0.episode ?? 0 })
-            guard let first = byNumber.keys.min() else { continue }
+        let grouped = Dictionary(grouping: rows, by: { $0.season ?? 0 })
+        let seasons = Set(grouped.keys).union(starts.keys).union(ends.keys).union(deleted.keys)
+            .union(classified.compactMap(\.season))
+        var runs: [[Entry]] = []
+        var reached: [Int: Int] = [:]
+        var boundaries: [Int: Int] = [:]
+        var complete = !seasons.isEmpty
+        for season in seasons.sorted() {
+            let members = grouped[season] ?? []
             let exclusions = classified.filter { $0.season == season }
-            guard exclusions.allSatisfy({ ($0.episode ?? 0) > 0 }) else { continue }
+            guard season > 0, members.allSatisfy({ ($0.episode ?? 0) > 0 }),
+                  exclusions.allSatisfy({ ($0.episode ?? 0) > 0 }) else { complete = false; continue }
+            let byNumber = Dictionary(grouping: members, by: { $0.episode ?? 0 })
             let blockedNumbers = Set(exclusions.compactMap(\.episode))
-            // A known former leading episode changes the starting boundary,
-            // unlike a genuinely partial season that was registered at E2.
             let knownDeleted = deleted[season] ?? []
-            var number = min(first, blockedNumbers.min() ?? first, starts[season] ?? first,
-                             knownDeleted.min() ?? first)
+            let numbers = Set(byNumber.keys).union(blockedNumbers).union(knownDeleted)
+                .union([starts[season], ends[season]].compactMap { $0 })
+            guard let first = numbers.min(), let last = numbers.max() else { complete = false; continue }
+            boundaries[season] = last
+            var number = first
             var run: [Entry] = []
             while true {
                 guard !blockedNumbers.contains(number) else { break }
@@ -1050,15 +1066,29 @@ public actor LibraryFolderStore {
                     guard versions.count == 1, let row = versions.first,
                           row.end == nil || row.end == row.episode, let value = try entry(row) else { break }
                     run.append(value)
-                } else if !knownDeleted.contains(number) {
-                    break // Unknown gap is not authorization.
-                }
-                if number == Int.max { break }
+                } else if !knownDeleted.contains(number) { break }
+                reached[season] = number
+                if number == last { break }
                 number += 1
             }
-            result.append(contentsOf: run.dropLast(min(run.count, gap)))
+            if reached[season] != last { complete = false }
+            runs.append(run)
         }
-        return result
+        return runs.flatMap { run in
+            let count = max(0, run.count - gap)
+            return run.enumerated().compactMap { index, value -> (Entry, [Int: Int]?)? in
+                if let prior = priorCompletion(value), let lastSeason = prior.keys.max(),
+                   prior.allSatisfy({ reached[$0.key, default: 0] >= $0.value }),
+                   seasons.filter({ $0 < lastSeason }).allSatisfy({ season in
+                       if let end = boundaries[season] { return reached[season] == end }
+                       return false
+                   }) {
+                    return (value, prior)
+                }
+                if complete { return (value, boundaries) }
+                return index < count ? (value, nil) : nil
+            }
+        }
     }
 
     /// Structurally eligible watched identities ignoring temporary physical
@@ -1069,11 +1099,13 @@ public actor LibraryFolderStore {
         guard rule.scope.isSeries else {
             return Set(rows.filter { $0.kind == "movie" && $0.watched && $0.registeredVisible }.map(\.id))
         }
+        let completions = Dictionary(grouping: state.pending.filter { $0.eligibility.ruleID == rule.id && $0.eligibility.completionEnds != nil }, by: { $0.eligibility.proof.mediaID })
         return Set(autoDeleteSeriesRun(rows, gap: rule.gap, deleted: state.deletedEpisodeNumbers(for: rule.id),
-                                       starts: state.seasonStarts?[rule.id] ?? [:],
-                                       classified: state.classificationBlocks?[rule.id] ?? []) {
+                                       starts: state.seasonStarts?[rule.id] ?? [:], ends: state.seasonEnds?[rule.id] ?? [:],
+                                       classified: state.classificationBlocks?[rule.id] ?? [],
+                                       priorCompletion: { id in completions[id]?.first?.eligibility.completionEnds }) {
             $0.watched && $0.registeredVisible ? $0.id : nil
-        })
+        }.map { $0.0 })
     }
 
     /// Retain the original beginning even when a later scan, manual purge
@@ -1085,12 +1117,13 @@ public actor LibraryFolderStore {
         for row in rows {
             if let season = row.season, let episode = row.episode {
                 state.rememberSeasonStart(ruleID: rule.id, season: season, episode: episode)
+                if let end = row.end { state.rememberSeasonStart(ruleID: rule.id, season: season, episode: end) }
             }
         }
         // Preserve evidence from older scheduler records that predate the
         // explicit start boundary, without converting them to new receipts.
         for (season, episodes) in state.deletedEpisodeNumbers(for: rule.id) {
-            if let first = episodes.min() { state.rememberSeasonStart(ruleID: rule.id, season: season, episode: first) }
+            for episode in episodes { state.rememberSeasonStart(ruleID: rule.id, season: season, episode: episode) }
         }
         for block in state.classificationBlocks?[rule.id] ?? [] {
             if let season = block.season, let episode = block.episode {
@@ -1130,7 +1163,7 @@ public actor LibraryFolderStore {
         guard var state = try? LibraryAutoDeleteState.load(db) else { return }
         let previous = state
         try pruneAutoDeleteEpisodeReceipts(&state, in: db)
-        if state.seasonStarts != previous.seasonStarts || state.deletedEpisodes != previous.deletedEpisodes {
+        if state.seasonStarts != previous.seasonStarts || state.seasonEnds != previous.seasonEnds || state.deletedEpisodes != previous.deletedEpisodes {
             // Discovering an earlier unwatched episode can revoke an already
             // pending deadline before the scheduler observes the scan. Do not
             // let a quick rewatch or subsequent removal retain that deadline.
@@ -1316,7 +1349,8 @@ public actor LibraryFolderStore {
             // The durable suppression wins over any still-pending duplicate.
             if state.suppressions.contains(where: { $0.ruleID == request.eligibility.ruleID
                 && $0.proof.matchesSuppressedVersion(request.eligibility.proof) }) { continue }
-            if eligible.contains(where: { matches(request.eligibility, $0) }) {
+            if let current = eligible.first(where: { matches(request.eligibility, $0) }) {
+                request.eligibility.completionEnds = current.completionEnds
                 if request.detail == "Waiting for the original file or prerequisite episodes to return." {
                     request.detail = nil; request.blocked = false
                 }
@@ -1688,13 +1722,18 @@ public actor LibraryFolderStore {
                     }
                 }
             }
+            var autoDelete = try? LibraryAutoDeleteState.load(db)
+            if let automatic, ids.contains(automatic.proof.mediaID) {
+                autoDelete?.recordDeletedEpisode(automatic)
+            }
             var removedShows: Set<Int64> = []
             for showID in affectedShows {
+                if automatic != nil, try autoDelete?.preservesOrphanShow(showID, in: db) == true { continue }
                 try db.execute(sql: "DELETE FROM show WHERE id = ? AND NOT EXISTS(SELECT 1 FROM item WHERE show_id = ?)", arguments: [showID, showID])
                 if db.changesCount > 0 { removedShows.insert(showID) }
             }
-            if var autoDelete = try? LibraryAutoDeleteState.load(db) {
-                let previous = autoDelete
+            if var autoDelete {
+                let previous = try LibraryAutoDeleteState.load(db)
                 autoDelete.forgetDeleted(mediaIDs: Set(ids), removedShows: removedShows)
                 // This context is supplied only by the scheduler after the
                 // exact physical unlink succeeded. Persist the slot with
