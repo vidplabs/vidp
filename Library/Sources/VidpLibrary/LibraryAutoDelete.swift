@@ -155,10 +155,12 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         let episode: Int?
         let title: String
         let eligibleAt: Date
+        // The known completed boundaries when the terminal retention exception applied.
+        var completionEnds: [Int: Int]? = nil
     }
     struct Pending: Codable, Equatable, Sendable {
         let id: String
-        let eligibility: Eligibility
+        var eligibility: Eligibility
         let due: Date
         var detail: String?
         var blocked = false
@@ -206,9 +208,14 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
     // It conveys no permission to cross a missing slot; only a rule-confirmed
     // deletion receipt can do that. Optional for older scheduler records.
     var seasonStarts: [String: [Int: Int]]? = nil
+    // A known trailing episode cannot disappear and manufacture completion.
+    var seasonEnds: [String: [Int: Int]]? = nil
 
     mutating func rememberSeasonStart(ruleID: String, season: Int, episode: Int) {
         guard season > 0, episode > 0 else { return }
+        if seasonEnds == nil { seasonEnds = [:] }
+        let last = max(episode, seasonEnds?[ruleID]?[season] ?? episode)
+        seasonEnds?[ruleID, default: [:]][season] = last
         let previous = seasonStarts?[ruleID]?[season]
         guard previous.map({ episode < $0 }) ?? true else { return }
         if seasonStarts == nil { seasonStarts = [:] }
@@ -248,6 +255,7 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
             deletedEpisodes = nil
             classificationBlocks = nil
             seasonStarts = nil
+            seasonEnds = nil
         }
     }
 
@@ -281,6 +289,8 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         if classificationBlocks?.isEmpty == true { classificationBlocks = nil }
         seasonStarts?.removeValue(forKey: ruleID)
         if seasonStarts?.isEmpty == true { seasonStarts = nil }
+        seasonEnds?.removeValue(forKey: ruleID)
+        if seasonEnds?.isEmpty == true { seasonEnds = nil }
     }
     mutating func cancel(_ id: String, positionClock: Double? = nil, suppress: Bool = false) {
         if let rule = rules.first(where: { $0.id == id }) { disable(rule.id); return }
@@ -305,6 +315,27 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         let ids = Set(matches.map(\.id))
         pending.removeAll { ids.contains($0.id) }
     }
+    func preservesOrphanShow(_ id: Int64, in db: Database) throws -> Bool {
+        guard configuration.enabled, let rule = rules.first(where: {
+            $0.scope.showID == id && !(deletedEpisodes?[$0.id] ?? []).isEmpty
+        }), let row = try Row.fetchOne(db, sql: "SELECT local_group_key, provider, provider_id FROM show WHERE id = ?", arguments: [id]) else { return false }
+        return (row["local_group_key"] as String?) == rule.scope.localKey
+            && (row["provider"] as String?) == rule.scope.provider
+            && (row["provider_id"] as String?) == rule.scope.providerID
+    }
+
+    static func purgeUnenrolledOrphanLocalShows(in db: Database) throws {
+        guard let state = try? load(db) else { return }
+        let ids = try Int64.fetchAll(db, sql: """
+            SELECT id FROM show WHERE local_group_key IS NOT NULL AND provider IS NULL
+              AND user_hidden = 0 AND user_visibility_updated_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = show.id)
+            """)
+        for id in ids where try !state.preservesOrphanShow(id, in: db) {
+            try db.execute(sql: "DELETE FROM show WHERE id = ?", arguments: [id])
+        }
+    }
+
     mutating func forgetDeleted(mediaIDs: Set<Int64>, removedShows: Set<Int64>) {
         for rule in rules.filter({ rule in
             rule.movieProof.map { mediaIDs.contains($0.mediaID) } == true || rule.scope.showID.map { removedShows.contains($0) } == true
@@ -323,7 +354,7 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
             if rule.scope.isSeries {
                 let status = isScheduled ? "Future requests: " : "No episodes scheduled · "
                 let buffer = "Retain \(rule.gap) completed \(rule.gap == 1 ? "episode" : "episodes")"
-                detail = "\(status)\(rule.delayHours)-hour delay starts once watched and eligible · \(buffer)"
+                detail = "\(status)\(rule.delayHours)-hour delay starts once watched and eligible · \(buffer) until all local episodes are watched"
             } else if isScheduled {
                 // The pending row owns its actual deadline or hold reason;
                 // changing global defaults must not misdescribe that deadline.

@@ -503,10 +503,8 @@ enum LibraryScanIndex {
               AND NOT EXISTS (SELECT 1 FROM media_file WHERE item_id = item.id);
             DELETE FROM season WHERE show_id IN (SELECT id FROM show WHERE local_group_key IS NOT NULL AND provider IS NULL)
               AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = season.show_id AND season_number = season.number);
-            DELETE FROM show WHERE local_group_key IS NOT NULL AND provider IS NULL
-              AND user_hidden = 0 AND user_visibility_updated_at IS NULL
-              AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = show.id);
             """)
+        try LibraryAutoDeleteState.purgeUnenrolledOrphanLocalShows(in: db)
         let hasVisibilityDecision = try Bool.fetchOne(db, sql: """
             SELECT EXISTS(SELECT 1 FROM media_file WHERE user_visibility_updated_at IS NOT NULL)
                 OR EXISTS(SELECT 1 FROM item WHERE user_visibility_updated_at IS NOT NULL)
