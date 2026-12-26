@@ -165,6 +165,12 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         var executing = false
         var retryAfter: Date?
     }
+    /// A rule-confirmed completed unlink, not watch history or a file/path
+    /// tombstone. The exact live rows always override these coordinates.
+    struct DeletedEpisode: Codable, Hashable, Sendable {
+        let season: Int
+        let episode: Int
+    }
     struct Suppression: Codable, Equatable, Sendable {
         let ruleID: String
         let proof: LibraryAutoDeleteProof
@@ -182,6 +188,24 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
     var pending: [Pending] = []
     // Optional for backward decoding of existing persisted scheduler records.
     var eligibilityInvalidation: UUID? = nil
+    // Rule UUID -> season/episode slots successfully unlinked by that rule.
+    // Nil decodes existing scheduler records conservatively (no known gaps).
+    var deletedEpisodes: [String: Set<DeletedEpisode>]? = nil
+
+    func deletedEpisodeNumbers(for ruleID: String) -> [Int: Set<Int>] {
+        let slots = deletedEpisodes?[ruleID] ?? []
+        return Dictionary(grouping: slots, by: \.season).mapValues { Set($0.map(\.episode)) }
+    }
+
+    mutating func recordDeletedEpisode(_ eligibility: Eligibility) {
+        guard configuration.enabled,
+              rules.contains(where: { $0.id == eligibility.ruleID && $0.scope.isSeries }),
+              let season = eligibility.season, season > 0,
+              let episode = eligibility.episode, episode > 0 else { return }
+        if deletedEpisodes == nil { deletedEpisodes = [:] }
+        deletedEpisodes?[eligibility.ruleID, default: []].insert(.init(season: season, episode: episode))
+    }
+
 
     static func load(_ db: Database) throws -> Self {
         guard let encoded = try String.fetchOne(db, sql: "SELECT value FROM settings_kv WHERE key = ?", arguments: [key]) else { return .init() }
@@ -198,6 +222,7 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         configuration = .init(enabled: enabled, delayHours: configuration.delayHours, retainedEpisodes: configuration.retainedEpisodes)
         if !enabled {
             rules.removeAll(); suppressions.removeAll(); pending.removeAll(); scopeGenerations.removeAll()
+            deletedEpisodes = nil
         }
     }
 
@@ -225,6 +250,8 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         rules.removeAll { $0.id == ruleID }
         suppressions.removeAll { $0.ruleID == ruleID }
         pending.removeAll { $0.eligibility.ruleID == ruleID }
+        deletedEpisodes?.removeValue(forKey: ruleID)
+        if deletedEpisodes?.isEmpty == true { deletedEpisodes = nil }
     }
     mutating func cancel(_ id: String, positionClock: Double? = nil, suppress: Bool = false) {
         if let rule = rules.first(where: { $0.id == id }) { disable(rule.id); return }

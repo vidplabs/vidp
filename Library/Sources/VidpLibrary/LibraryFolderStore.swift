@@ -49,7 +49,8 @@ public actor LibraryFolderStore {
     // Only actual successful unlinks enter this in-memory retry queue. A
     // later scan retries the exact old identity; it must never purge a newer
     // occupant just because it uses the same filename.
-    private var pendingPermanentPurges: [(file: LibraryDiskPreparedFile, removedAt: Double)] = []
+    private var pendingPermanentPurges: [(file: LibraryDiskPreparedFile, removedAt: Double,
+                                          automatic: LibraryAutoDeleteState.Eligibility?)] = []
 
     public init(databaseURL: URL? = nil) {
         self.init(databaseURL: databaseURL, volumeUUID: {
@@ -371,7 +372,11 @@ public actor LibraryFolderStore {
 
     @discardableResult
     public func resetOtherClassification(_ id: String) async throws -> Int {
-        try await pool().write { try LibraryManualClassificationStore.resetOther(group: id, in: $0) }
+        try await pool().write { db in
+            let changed = try LibraryManualClassificationStore.resetOther(group: id, in: db)
+            if changed > 0 { try Self.pruneAutoDeleteEpisodeReceipts(in: db) }
+            return changed
+        }
     }
 
     /// Ordinary browse excludes missing and removed files. A known detail
@@ -591,6 +596,11 @@ public actor LibraryFolderStore {
     /// is reported per file; no claim of an atomic batch is made.
     public func removeDiskFiles(_ plan: LibraryDiskRemovalPlan,
                                 action: LibraryDiskRemovalAction) throws -> LibraryDiskRemovalResult {
+        try removeDiskFiles(plan, action: action, automatic: nil)
+    }
+
+    private func removeDiskFiles(_ plan: LibraryDiskRemovalPlan, action: LibraryDiskRemovalAction,
+                                 automatic: LibraryAutoDeleteState.Eligibility?) throws -> LibraryDiskRemovalResult {
         guard !scanActive else { throw FolderError.scanInProgress }
         let current = try diskManifest(plan.target)
         guard current == plan.manifest, try prepareDiskFiles(current) == plan.files else { throw LibraryDiskActionError.changed }
@@ -645,13 +655,13 @@ public actor LibraryFolderStore {
                 if action == .permanent {
                     permanentPaths.append(file.url.path)
                     let removedAt = Date().timeIntervalSince1970
-                    do { try purgePermanentDiskFile(file, removedAt: removedAt) }
+                    do { try purgePermanentDiskFile(file, removedAt: removedAt, automatic: automatic) }
                     catch {
                         // Retrying a transient SQLite failure is safe: version
                         // checks prevent purging any new path occupant.
-                        do { try purgePermanentDiskFile(file, removedAt: removedAt) }
+                        do { try purgePermanentDiskFile(file, removedAt: removedAt, automatic: automatic) }
                         catch {
-                            pendingPermanentPurges.append((file, removedAt))
+                            pendingPermanentPurges.append((file, removedAt, automatic))
                             cleanupFailures.append("\(file.url.lastPathComponent): file deleted, but Library history cleanup failed (\(error.localizedDescription)). Rescan while Vidp is open to retry; do not assume history was removed.")
                         }
                     }
@@ -924,51 +934,85 @@ public actor LibraryFolderStore {
             guard rows.count == 1, let row = rows.first, let entry = try proof(row) else { return [] }
             return [entry]
         }
-        // Unknown season membership cannot be safely ordered. Within each
-        // known season only the earliest remaining consecutive watched run
-        // participates. Duplicates, ranges, missing or unavailable files and
-        // unwatched episodes break that run; retain the most recent gap.
+        let result = try Self.autoDeleteSeriesRun(rows, gap: rule.gap,
+            deleted: state.deletedEpisodeNumbers(for: rule.id), entry: proof)
+        return result.sorted { ($0.season ?? 0, $0.episode ?? 0, $0.proof.mediaID) < ($1.season ?? 0, $1.episode ?? 0, $1.proof.mediaID) }
+    }
+
+    /// Both physical and structural eligibility use the same ordering.
+    /// A rule's own confirmed deletion can bridge an absent slot, but never
+    /// override a live/missing/duplicate/range row and never counts toward
+    /// the number of watched files retained on disk.
+    private static func autoDeleteSeriesRun<Entry>(_ rows: [AutoDeleteIndexedState], gap: Int,
+                                                    deleted: [Int: Set<Int>],
+                                                    entry: (AutoDeleteIndexedState) throws -> Entry?) rethrows -> [Entry] {
         guard !rows.contains(where: { $0.season == nil }) else { return [] }
-        let bySeason = Dictionary(grouping: rows, by: { $0.season ?? 0 })
-        var result: [LibraryAutoDeleteState.Eligibility] = []
-        for (season, members) in bySeason where season > 0 {
+        var result: [Entry] = []
+        for (season, members) in Dictionary(grouping: rows, by: { $0.season ?? 0 }) where season > 0 {
             guard members.allSatisfy({ ($0.episode ?? 0) > 0 }) else { continue }
             let byNumber = Dictionary(grouping: members, by: { $0.episode ?? 0 })
             guard var number = byNumber.keys.min() else { continue }
-            var run: [LibraryAutoDeleteState.Eligibility] = []
-            while let versions = byNumber[number], versions.count == 1, let row = versions.first,
-                  row.end == nil || row.end == row.episode, let entry = try proof(row) {
-                run.append(entry)
+            let knownDeleted = deleted[season] ?? []
+            var run: [Entry] = []
+            while true {
+                if let versions = byNumber[number] {
+                    guard versions.count == 1, let row = versions.first,
+                          row.end == nil || row.end == row.episode, let value = try entry(row) else { break }
+                    run.append(value)
+                } else if !knownDeleted.contains(number) {
+                    break // Unknown gap is not authorization.
+                }
                 if number == Int.max { break }
                 number += 1
             }
-            result.append(contentsOf: run.dropLast(min(rule.gap, run.count)))
+            result.append(contentsOf: run.dropLast(min(run.count, gap)))
         }
-        return result.sorted { ($0.season ?? 0, $0.episode ?? 0, $0.proof.mediaID) < ($1.season ?? 0, $1.episode ?? 0, $1.proof.mediaID) }
+        return result
     }
 
     /// Structurally eligible watched identities ignoring temporary physical
     /// unavailability. This can hold an existing request, never create one.
-    private static func autoDeletePotential(_ rule: LibraryAutoDeleteState.Rule, in db: Database) throws -> Set<Int64> {
+    private static func autoDeletePotential(_ rule: LibraryAutoDeleteState.Rule, state: LibraryAutoDeleteState,
+                                            in db: Database) throws -> Set<Int64> {
         let rows = try autoDeleteIndexedState(rule.scope, in: db)
         guard rule.scope.isSeries else {
             return Set(rows.filter { $0.watched && $0.registeredVisible }.map(\.id))
         }
-        guard !rows.contains(where: { $0.season == nil }) else { return [] }
-        var result = Set<Int64>()
-        for (season, members) in Dictionary(grouping: rows, by: { $0.season ?? 0 }) where season > 0 {
-            guard members.allSatisfy({ ($0.episode ?? 0) > 0 }) else { continue }
-            let byNumber = Dictionary(grouping: members, by: { $0.episode ?? 0 })
-            guard var n = byNumber.keys.min() else { continue }
-            var run: [Int64] = []
-            while let versions = byNumber[n], versions.count == 1, let row = versions.first,
-                  row.end == nil || row.end == row.episode, row.watched, row.registeredVisible {
-                run.append(row.id)
-                if n == Int.max { break }; n += 1
+        return Set(autoDeleteSeriesRun(rows, gap: rule.gap, deleted: state.deletedEpisodeNumbers(for: rule.id)) {
+            $0.watched && $0.registeredVisible ? $0.id : nil
+        })
+    }
+
+    /// Once a deleted episode slot is indexed again, it is new material:
+    /// the old receipt must not qualify a later manually removed replacement.
+    /// Retire occupied receipts in the same transaction as scanning/reset
+    /// or before purging any indexed rows.
+    private static func pruneAutoDeleteEpisodeReceipts(_ state: inout LibraryAutoDeleteState, in db: Database) throws {
+        guard let receipts = state.deletedEpisodes, !receipts.isEmpty else { return }
+        var remaining: [String: Set<LibraryAutoDeleteState.DeletedEpisode>] = [:]
+        for rule in state.rules where rule.scope.isSeries {
+            guard let slots = receipts[rule.id], !slots.isEmpty else { continue }
+            let rows = try autoDeleteIndexedState(rule.scope, in: db)
+            let occupied = Set(rows.compactMap { row -> LibraryAutoDeleteState.DeletedEpisode? in
+                guard let season = row.season, let episode = row.episode else { return nil }
+                return .init(season: season, episode: episode)
+            })
+            let ranges = rows.filter { $0.episode != nil && $0.end != nil && $0.end != $0.episode }
+            let valid = slots.filter { slot in
+                !occupied.contains(slot) && !ranges.contains { row in
+                    row.season == slot.season && (row.episode ?? Int.max) <= slot.episode && (row.end ?? Int.min) >= slot.episode
+                }
             }
-            result.formUnion(run.dropLast(min(run.count, rule.gap)))
+            if !valid.isEmpty { remaining[rule.id] = valid }
         }
-        return result
+        state.deletedEpisodes = remaining.isEmpty ? nil : remaining
+    }
+
+    private static func pruneAutoDeleteEpisodeReceipts(in db: Database) throws {
+        guard var state = try? LibraryAutoDeleteState.load(db) else { return }
+        let previous = state
+        try pruneAutoDeleteEpisodeReceipts(&state, in: db)
+        if state != previous { try state.save(db) }
     }
 
     /// A canonical watched -> unwatched transition must withdraw authorization
@@ -1006,7 +1050,7 @@ public actor LibraryFolderStore {
     private static func withdrawIneligibleAutoDeleteRequests(_ state: inout LibraryAutoDeleteState,
                                                              affected: [LibraryAutoDeleteState.Rule], in db: Database) throws {
         let potential = try Dictionary(uniqueKeysWithValues: affected.map {
-            ($0.id, try autoDeletePotential($0, in: db))
+            ($0.id, try autoDeletePotential($0, state: state, in: db))
         })
         state.pending.removeAll { request in
             !request.executing && potential[request.eligibility.ruleID].map {
@@ -1051,7 +1095,7 @@ public actor LibraryFolderStore {
         // execution; unwatched/ambiguous/changed identity cancels the request.
         // Interrupted unlink markers are never silently retried.
         let potential = try pool().read { db in
-            try Dictionary(uniqueKeysWithValues: state.rules.map { ($0.id, try Self.autoDeletePotential($0, in: db)) })
+            try Dictionary(uniqueKeysWithValues: state.rules.map { ($0.id, try Self.autoDeletePotential($0, state: state, in: db)) })
         }
         var retained: [LibraryAutoDeleteState.Pending] = []
         for var request in state.pending {
@@ -1219,7 +1263,7 @@ public actor LibraryFolderStore {
         guard stillWatched else { return .init(changed: reconciled, deletedPaths: [], warnings: []) }
         expectedState = state
         let result: LibraryDiskRemovalResult
-        do { result = try removeDiskFiles(plan, action: .permanent) }
+        do { result = try removeDiskFiles(plan, action: .permanent, automatic: request.eligibility) }
         catch { return try hold("Deletion not performed: \(error.localizedDescription)", blocked: true) }
         if result.succeededCount == 1 {
             // The permanent purge itself may already have removed this rule
@@ -1312,9 +1356,13 @@ public actor LibraryFolderStore {
     /// The physical file has already been permanently unlinked. Remove only
     /// its proven database identities (including aliases of the same path),
     /// their cascaded playback/binding rows and *safe* orphan logical records.
-    private func purgePermanentDiskFile(_ file: LibraryDiskPreparedFile, removedAt: Double) throws {
+    private func purgePermanentDiskFile(_ file: LibraryDiskPreparedFile, removedAt: Double,
+                                        automatic: LibraryAutoDeleteState.Eligibility?) throws {
         guard let row = file.rows.first else { throw LibraryDiskActionError.unsafePath }
         try pool().write { db in
+            // A later manual removal cannot resurrect an old receipt for a
+            // replacement occupying the same logical slot.
+            try Self.pruneAutoDeleteEpisodeReceipts(in: db)
             // A concurrently rescanned same pathname with a different resource
             // identity must never be purged. Overlapping roots and a verified
             // standalone duplicate of this exact path are the only extensions
@@ -1376,6 +1424,13 @@ public actor LibraryFolderStore {
             if var autoDelete = try? LibraryAutoDeleteState.load(db) {
                 let previous = autoDelete
                 autoDelete.forgetDeleted(mediaIDs: Set(ids), removedShows: removedShows)
+                // This context is supplied only by the scheduler after the
+                // exact physical unlink succeeded. Persist the slot with
+                // history purge, including a successful in-process retry.
+                if let automatic, ids.contains(automatic.proof.mediaID) {
+                    autoDelete.recordDeletedEpisode(automatic)
+                    try Self.pruneAutoDeleteEpisodeReceipts(&autoDelete, in: db)
+                }
                 if autoDelete != previous { try autoDelete.save(db) }
             }
             if !ids.isEmpty { try LibrarySchema.rebuildSearchIndex(in: db) }
@@ -1384,7 +1439,7 @@ public actor LibraryFolderStore {
 
     private func retryPermanentPurges() throws {
         while let pending = pendingPermanentPurges.first {
-            try purgePermanentDiskFile(pending.file, removedAt: pending.removedAt)
+            try purgePermanentDiskFile(pending.file, removedAt: pending.removedAt, automatic: pending.automatic)
             pendingPermanentPurges.removeFirst()
         }
     }
@@ -1670,7 +1725,11 @@ public actor LibraryFolderStore {
         }
         let discoveries = try await withTaskCancellationHandler { try await walk.value } onCancel: { walk.cancel() }
         try Task.checkCancellation()
-        let report = try await pool.write { try LibraryScanIndex.apply(discoveries, observationRevision: revision, in: $0) }
+        let report = try await pool.write { db in
+            let report = try LibraryScanIndex.apply(discoveries, observationRevision: revision, in: db)
+            try Self.pruneAutoDeleteEpisodeReceipts(in: db)
+            return report
+        }
         return ScanReport(indexedFiles: report.indexed, unavailableFolders: report.unreachable)
     }
 
