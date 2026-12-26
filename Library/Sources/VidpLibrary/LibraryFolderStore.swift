@@ -357,7 +357,7 @@ public actor LibraryFolderStore {
 
     @discardableResult
     public func markNotMovieOrShow(_ plan: ClassificationPlan) async throws -> ClassificationOverride? {
-        try await pool().write { try LibraryManualClassificationStore.markOther(plan, in: $0) }
+        try await pool().write { try Self.applyOtherClassification(plan, in: $0) }
     }
 
     /// Immediate exact-file classification for noninteractive callers only.
@@ -367,8 +367,21 @@ public actor LibraryFolderStore {
         guard case .video = target else { throw ClassificationSelectionChanged() }
         return try await pool().write { db in
             guard let plan = try LibraryManualClassificationStore.prepare(target, in: db) else { return nil }
-            return try LibraryManualClassificationStore.markOther(plan, in: db)
+            return try Self.applyOtherClassification(plan, in: db)
         }
+    }
+
+    private static func applyOtherClassification(_ plan: ClassificationPlan, in db: Database) throws -> ClassificationOverride? {
+        let result = try LibraryManualClassificationStore.markOther(plan, in: db)
+        if result != nil {
+            // The validated plan still contains the previous show memberships:
+            // classification clears those relationships in the database.
+            // A former episode may have been a retention prerequisite for
+            // another pending file, even if it had no pending action itself.
+            try invalidateAutoDeleteAfterStructuralLoss(ids: Set(plan.selection.map(\.mediaID)),
+                showIDs: Set(plan.selection.compactMap(\.showID)), classificationSelection: plan.selection, in: db)
+        }
+        return result
     }
 
     public func classificationOverrides() async throws -> [ClassificationOverride] {
@@ -378,8 +391,20 @@ public actor LibraryFolderStore {
     @discardableResult
     public func resetOtherClassification(_ id: String) async throws -> Int {
         try await pool().write { db in
+            // Old builds could retain a pending request on an Other video.
+            // Withdraw structurally ineligible requests while those rows
+            // still have their override, before reset can regain eligibility.
+            if try Bool.fetchOne(db, sql: """
+                SELECT EXISTS(SELECT 1 FROM item i JOIN media_file m ON m.item_id = i.id
+                    WHERE i.user_other_override = 1 AND i.user_other_override_group = ?)
+                """, arguments: [id]) == true {
+                try Self.invalidateAutoDeleteBeforeClassificationReset(in: db)
+            }
             let changed = try LibraryManualClassificationStore.resetOther(group: id, in: db)
-            if changed > 0 { try Self.pruneAutoDeleteEpisodeReceipts(in: db) }
+            if changed > 0 {
+                try Self.pruneAutoDeleteEpisodeReceipts(in: db)
+                try Self.pruneRestoredClassificationBlocks(in: db)
+            }
             return changed
         }
     }
@@ -980,7 +1005,8 @@ public actor LibraryFolderStore {
             return [entry]
         }
         let result = try Self.autoDeleteSeriesRun(rows, gap: rule.gap,
-            deleted: state.deletedEpisodeNumbers(for: rule.id), entry: proof)
+            deleted: state.deletedEpisodeNumbers(for: rule.id),
+            classified: state.classificationBlocks?[rule.id] ?? [], entry: proof)
         return result.sorted { ($0.season ?? 0, $0.episode ?? 0, $0.proof.mediaID) < ($1.season ?? 0, $1.episode ?? 0, $1.proof.mediaID) }
     }
 
@@ -990,16 +1016,25 @@ public actor LibraryFolderStore {
     /// the number of watched files retained on disk.
     private static func autoDeleteSeriesRun<Entry>(_ rows: [AutoDeleteIndexedState], gap: Int,
                                                     deleted: [Int: Set<Int>],
+                                                    classified: Set<LibraryAutoDeleteState.ClassificationBlock>,
                                                     entry: (AutoDeleteIndexedState) throws -> Entry?) rethrows -> [Entry] {
-        guard !rows.contains(where: { $0.season == nil }) else { return [] }
+        guard !rows.contains(where: { $0.season == nil }),
+              !classified.contains(where: { $0.season == nil }) else { return [] }
         var result: [Entry] = []
         for (season, members) in Dictionary(grouping: rows, by: { $0.season ?? 0 }) where season > 0 {
             guard members.allSatisfy({ ($0.episode ?? 0) > 0 }) else { continue }
             let byNumber = Dictionary(grouping: members, by: { $0.episode ?? 0 })
-            guard var number = byNumber.keys.min() else { continue }
+            guard let first = byNumber.keys.min() else { continue }
+            let exclusions = classified.filter { $0.season == season }
+            guard exclusions.allSatisfy({ ($0.episode ?? 0) > 0 }) else { continue }
+            let blockedNumbers = Set(exclusions.compactMap(\.episode))
+            // A known former leading episode changes the starting boundary,
+            // unlike a genuinely partial season that was registered at E2.
+            var number = min(first, blockedNumbers.min() ?? first)
             let knownDeleted = deleted[season] ?? []
             var run: [Entry] = []
             while true {
+                guard !blockedNumbers.contains(number) else { break }
                 if let versions = byNumber[number] {
                     guard versions.count == 1, let row = versions.first,
                           row.end == nil || row.end == row.episode, let value = try entry(row) else { break }
@@ -1021,9 +1056,10 @@ public actor LibraryFolderStore {
                                             in db: Database) throws -> Set<Int64> {
         let rows = try autoDeleteIndexedState(rule.scope, in: db)
         guard rule.scope.isSeries else {
-            return Set(rows.filter { $0.watched && $0.registeredVisible }.map(\.id))
+            return Set(rows.filter { $0.kind == "movie" && $0.watched && $0.registeredVisible }.map(\.id))
         }
-        return Set(autoDeleteSeriesRun(rows, gap: rule.gap, deleted: state.deletedEpisodeNumbers(for: rule.id)) {
+        return Set(autoDeleteSeriesRun(rows, gap: rule.gap, deleted: state.deletedEpisodeNumbers(for: rule.id),
+                                       classified: state.classificationBlocks?[rule.id] ?? []) {
             $0.watched && $0.registeredVisible ? $0.id : nil
         })
     }
@@ -1060,6 +1096,32 @@ public actor LibraryFolderStore {
         if state != previous { try state.save(db) }
     }
 
+    /// Clear a classification blocker only when the same indexed episode
+    /// returns to its original enrolled series and slot, whether immediately
+    /// on reset or after a later scan. A different or missing file must not
+    /// silently become a deletion receipt.
+    private static func pruneRestoredClassificationBlocks(in db: Database) throws {
+        guard var state = try? LibraryAutoDeleteState.load(db),
+              let blocks = state.classificationBlocks else { return }
+        var remaining: [String: Set<LibraryAutoDeleteState.ClassificationBlock>] = [:]
+        for rule in state.rules where rule.scope.isSeries {
+            guard let excluded = blocks[rule.id], !excluded.isEmpty else { continue }
+            let rows = try autoDeleteIndexedState(rule.scope, in: db)
+            let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+            let unresolved = excluded.filter { block in
+                guard let row = byID[block.mediaID] else { return true }
+                return row.season != block.season || row.episode != block.episode
+            }
+            if !unresolved.isEmpty { remaining[rule.id] = unresolved }
+        }
+        let previous = state
+        state.classificationBlocks = remaining.isEmpty ? nil : remaining
+        if state != previous {
+            state.eligibilityInvalidation = UUID()
+            try state.save(db)
+        }
+    }
+
     /// A canonical watched -> unwatched transition must withdraw authorization
     /// in the same database transaction. Deferred/coalesced reconciliation
     /// (including while scanning) may otherwise miss an entire loss of
@@ -1082,31 +1144,60 @@ public actor LibraryFolderStore {
     }
 
     private static func autoDeleteAffectedRules(_ state: LibraryAutoDeleteState, ids: Set<Int64>,
-                                                showID: Int64? = nil, in db: Database) throws -> [LibraryAutoDeleteState.Rule] {
+                                                showIDs: Set<Int64> = [], in db: Database) throws -> [LibraryAutoDeleteState.Rule] {
         var shows = try Set(ids.compactMap { id in
             try Int64.fetchOne(db, sql: """
                 SELECT i.show_id FROM media_file m JOIN item i ON i.id = m.item_id
                 WHERE m.id = ? AND i.kind = 'episode' AND i.show_id IS NOT NULL
                 """, arguments: [id])
         })
-        if let showID { shows.insert(showID) }
+        shows.formUnion(showIDs)
         return state.rules.filter { rule in
             rule.scope.showID.map(shows.contains) == true || rule.scope.movieID.map(ids.contains) == true
         }
     }
 
-    /// Visibility is structural eligibility, not temporary physical absence.
-    /// Invalidate in the same writer transaction as the hide/ignore decision,
-    /// retaining Cancel/replay suppressions and unrelated valid deadlines.
-    private static func invalidateAutoDeleteAfterVisibilityLoss(ids: Set<Int64> = [], showID: Int64? = nil,
+    /// Visibility and classification are structural eligibility, not
+    /// temporary physical absence. Invalidate in the same writer transaction
+    /// as the change, retaining Cancel/replay suppressions and valid deadlines.
+    private static func invalidateAutoDeleteAfterStructuralLoss(ids: Set<Int64> = [], showIDs: Set<Int64> = [],
+                                                               classificationSelection: [LibraryManualClassificationStore.Selection] = [],
                                                                in db: Database) throws {
         var state: LibraryAutoDeleteState
         do { state = try LibraryAutoDeleteState.load(db) }
         catch is DecodingError { return }
         guard state.configuration.enabled, !state.rules.isEmpty else { return }
-        let affected = try autoDeleteAffectedRules(state, ids: ids, showID: showID, in: db)
+        let affected = try autoDeleteAffectedRules(state, ids: ids, showIDs: showIDs, in: db)
         guard !affected.isEmpty else { return }
+        // Classification removes the row from the series query. Preserve
+        // its previous slot as a blocker so reclassifying an unwatched
+        // leading episode cannot newly qualify later files for deletion.
+        for rule in affected where rule.scope.isSeries {
+            let blocks = classificationSelection.filter { $0.kind == "episode" && $0.showID == rule.scope.showID }
+                .map { LibraryAutoDeleteState.ClassificationBlock(mediaID: $0.mediaID, season: $0.season, episode: $0.episode) }
+            if !blocks.isEmpty {
+                if state.classificationBlocks == nil { state.classificationBlocks = [:] }
+                state.classificationBlocks?[rule.id, default: []].formUnion(blocks)
+            }
+        }
         try withdrawIneligibleAutoDeleteRequests(&state, affected: affected, in: db)
+        state.eligibilityInvalidation = UUID()
+        try state.save(db)
+    }
+
+    private static func invalidateAutoDeleteBeforeClassificationReset(in db: Database) throws {
+        var state: LibraryAutoDeleteState
+        do { state = try LibraryAutoDeleteState.load(db) }
+        catch is DecodingError { return }
+        guard state.configuration.enabled, !state.pending.isEmpty else { return }
+        // The pre-override show ID is no longer on a classified Other row.
+        // Check only rules with pending requests; preserve everything still
+        // structurally eligible (including temporarily unavailable files).
+        let pendingRuleIDs = Set(state.pending.map { $0.eligibility.ruleID })
+        let affected = state.rules.filter { pendingRuleIDs.contains($0.id) }
+        let previous = state.pending
+        try withdrawIneligibleAutoDeleteRequests(&state, affected: affected, in: db)
+        guard state.pending != previous else { return }
         state.eligibilityInvalidation = UUID()
         try state.save(db)
     }
@@ -1689,11 +1780,11 @@ public actor LibraryFolderStore {
                 SELECT m.user_ignored FROM media_file m JOIN library_folder f ON f.id = m.folder_id
                 WHERE m.id = ? AND f.enabled = 1
                 """, arguments: [mediaID]) == true {
-                try Self.invalidateAutoDeleteAfterVisibilityLoss(ids: [mediaID], in: db)
+                try Self.invalidateAutoDeleteAfterStructuralLoss(ids: [mediaID], in: db)
             }
             let changed = try LibraryItemVisibilityStore.setIgnored(mediaID: mediaID, ignored: ignored, in: db)
             if changed && ignored {
-                try Self.invalidateAutoDeleteAfterVisibilityLoss(ids: [mediaID], in: db)
+                try Self.invalidateAutoDeleteAfterStructuralLoss(ids: [mediaID], in: db)
             }
             return changed
         }
@@ -1776,14 +1867,14 @@ public actor LibraryFolderStore {
         switch entry {
         case .file(let id):
             guard try Bool.fetchOne(db, sql: "SELECT user_ignored FROM media_file WHERE id = ?", arguments: [id]) == true else { return }
-            try invalidateAutoDeleteAfterVisibilityLoss(ids: [id], in: db)
+            try invalidateAutoDeleteAfterStructuralLoss(ids: [id], in: db)
         case .item(let id):
             guard try Bool.fetchOne(db, sql: "SELECT user_hidden FROM item WHERE id = ?", arguments: [id]) == true else { return }
             let ids = try Int64.fetchAll(db, sql: "SELECT id FROM media_file WHERE item_id = ?", arguments: [id])
-            try invalidateAutoDeleteAfterVisibilityLoss(ids: Set(ids), in: db)
+            try invalidateAutoDeleteAfterStructuralLoss(ids: Set(ids), in: db)
         case .show(let id):
             guard try Bool.fetchOne(db, sql: "SELECT user_hidden FROM show WHERE id = ?", arguments: [id]) == true else { return }
-            try invalidateAutoDeleteAfterVisibilityLoss(showID: id, in: db)
+            try invalidateAutoDeleteAfterStructuralLoss(showIDs: [id], in: db)
         }
     }
 
@@ -1900,6 +1991,7 @@ public actor LibraryFolderStore {
         let report = try await pool.write { db in
             let report = try LibraryScanIndex.apply(discoveries, observationRevision: revision, in: db)
             try Self.pruneAutoDeleteEpisodeReceipts(in: db)
+            try Self.pruneRestoredClassificationBlocks(in: db)
             return report
         }
         return ScanReport(indexedFiles: report.indexed, unavailableFolders: report.unreachable)

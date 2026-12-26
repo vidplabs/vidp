@@ -171,6 +171,14 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         let season: Int
         let episode: Int
     }
+    /// A previously registered episode explicitly classified as Other is
+    /// still a known missing prerequisite for its enrolled rule. It is not
+    /// proof of a successful automatic deletion or a new season beginning.
+    struct ClassificationBlock: Codable, Hashable, Sendable {
+        let mediaID: Int64
+        let season: Int?
+        let episode: Int?
+    }
     struct Suppression: Codable, Equatable, Sendable {
         let ruleID: String
         let proof: LibraryAutoDeleteProof
@@ -191,6 +199,10 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
     // Rule UUID -> season/episode slots successfully unlinked by that rule.
     // Nil decodes existing scheduler records conservatively (no known gaps).
     var deletedEpisodes: [String: Set<DeletedEpisode>]? = nil
+    // Only withdrawal/ordering evidence, scoped to the exact enrolled rule.
+    // Older records decode nil without creating any new authorization.
+    var classificationBlocks: [String: Set<ClassificationBlock>]? = nil
+
 
     func deletedEpisodeNumbers(for ruleID: String) -> [Int: Set<Int>] {
         let slots = deletedEpisodes?[ruleID] ?? []
@@ -223,6 +235,7 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         if !enabled {
             rules.removeAll(); suppressions.removeAll(); pending.removeAll(); scopeGenerations.removeAll()
             deletedEpisodes = nil
+            classificationBlocks = nil
         }
     }
 
@@ -252,6 +265,8 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         pending.removeAll { $0.eligibility.ruleID == ruleID }
         deletedEpisodes?.removeValue(forKey: ruleID)
         if deletedEpisodes?.isEmpty == true { deletedEpisodes = nil }
+        classificationBlocks?.removeValue(forKey: ruleID)
+        if classificationBlocks?.isEmpty == true { classificationBlocks = nil }
     }
     mutating func cancel(_ id: String, positionClock: Double? = nil, suppress: Bool = false) {
         if let rule = rules.first(where: { $0.id == id }) { disable(rule.id); return }
