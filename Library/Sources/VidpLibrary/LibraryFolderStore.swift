@@ -886,6 +886,9 @@ public actor LibraryFolderStore {
             state.advanceScopeGeneration(candidate.scope)
             state.rules.append(.init(id: UUID().uuidString, scope: current.scope, movieProof: current.isSeries ? nil : current.proof,
                                      delayHours: state.configuration.delayHours, gap: state.configuration.retainedEpisodes))
+            if let rule = state.rules.last, rule.scope.isSeries {
+                try Self.rememberAutoDeleteSeasonStarts(&state, rule: rule, rows: Self.autoDeleteIndexedState(rule.scope, in: db))
+            }
             try state.save(db)
         }
         _ = try? recomputeAutoDelete(now: now)
@@ -1006,6 +1009,7 @@ public actor LibraryFolderStore {
         }
         let result = try Self.autoDeleteSeriesRun(rows, gap: rule.gap,
             deleted: state.deletedEpisodeNumbers(for: rule.id),
+            starts: state.seasonStarts?[rule.id] ?? [:],
             classified: state.classificationBlocks?[rule.id] ?? [], entry: proof)
         return result.sorted { ($0.season ?? 0, $0.episode ?? 0, $0.proof.mediaID) < ($1.season ?? 0, $1.episode ?? 0, $1.proof.mediaID) }
     }
@@ -1016,6 +1020,7 @@ public actor LibraryFolderStore {
     /// the number of watched files retained on disk.
     private static func autoDeleteSeriesRun<Entry>(_ rows: [AutoDeleteIndexedState], gap: Int,
                                                     deleted: [Int: Set<Int>],
+                                                    starts: [Int: Int],
                                                     classified: Set<LibraryAutoDeleteState.ClassificationBlock>,
                                                     entry: (AutoDeleteIndexedState) throws -> Entry?) rethrows -> [Entry] {
         guard !rows.contains(where: { $0.season == nil }),
@@ -1030,8 +1035,9 @@ public actor LibraryFolderStore {
             let blockedNumbers = Set(exclusions.compactMap(\.episode))
             // A known former leading episode changes the starting boundary,
             // unlike a genuinely partial season that was registered at E2.
-            var number = min(first, blockedNumbers.min() ?? first)
             let knownDeleted = deleted[season] ?? []
+            var number = min(first, blockedNumbers.min() ?? first, starts[season] ?? first,
+                             knownDeleted.min() ?? first)
             var run: [Entry] = []
             while true {
                 guard !blockedNumbers.contains(number) else { break }
@@ -1059,9 +1065,33 @@ public actor LibraryFolderStore {
             return Set(rows.filter { $0.kind == "movie" && $0.watched && $0.registeredVisible }.map(\.id))
         }
         return Set(autoDeleteSeriesRun(rows, gap: rule.gap, deleted: state.deletedEpisodeNumbers(for: rule.id),
+                                       starts: state.seasonStarts?[rule.id] ?? [:],
                                        classified: state.classificationBlocks?[rule.id] ?? []) {
             $0.watched && $0.registeredVisible ? $0.id : nil
         })
+    }
+
+    /// Retain the original beginning even when a later scan, manual purge
+    /// or folder removal deletes its database row. Newly discovered earlier
+    /// episodes lower the boundary; an originally partial season stays valid.
+    private static func rememberAutoDeleteSeasonStarts(_ state: inout LibraryAutoDeleteState,
+                                                        rule: LibraryAutoDeleteState.Rule, rows: [AutoDeleteIndexedState]) {
+        guard rule.scope.isSeries else { return }
+        for row in rows {
+            if let season = row.season, let episode = row.episode {
+                state.rememberSeasonStart(ruleID: rule.id, season: season, episode: episode)
+            }
+        }
+        // Preserve evidence from older scheduler records that predate the
+        // explicit start boundary, without converting them to new receipts.
+        for (season, episodes) in state.deletedEpisodeNumbers(for: rule.id) {
+            if let first = episodes.min() { state.rememberSeasonStart(ruleID: rule.id, season: season, episode: first) }
+        }
+        for block in state.classificationBlocks?[rule.id] ?? [] {
+            if let season = block.season, let episode = block.episode {
+                state.rememberSeasonStart(ruleID: rule.id, season: season, episode: episode)
+            }
+        }
     }
 
     /// Once a deleted episode slot is indexed again, it is new material:
@@ -1069,11 +1099,13 @@ public actor LibraryFolderStore {
     /// Retire occupied receipts in the same transaction as scanning/reset
     /// or before purging any indexed rows.
     private static func pruneAutoDeleteEpisodeReceipts(_ state: inout LibraryAutoDeleteState, in db: Database) throws {
-        guard let receipts = state.deletedEpisodes, !receipts.isEmpty else { return }
+        let receipts = state.deletedEpisodes ?? [:]
+        let rules = state.rules.filter { $0.scope.isSeries }
         var remaining: [String: Set<LibraryAutoDeleteState.DeletedEpisode>] = [:]
-        for rule in state.rules where rule.scope.isSeries {
-            guard let slots = receipts[rule.id], !slots.isEmpty else { continue }
+        for rule in rules {
             let rows = try autoDeleteIndexedState(rule.scope, in: db)
+            rememberAutoDeleteSeasonStarts(&state, rule: rule, rows: rows)
+            guard let slots = receipts[rule.id], !slots.isEmpty else { continue }
             let occupied = Set(rows.compactMap { row -> LibraryAutoDeleteState.DeletedEpisode? in
                 guard let season = row.season, let episode = row.episode else { return nil }
                 return .init(season: season, episode: episode)
@@ -1093,6 +1125,13 @@ public actor LibraryFolderStore {
         guard var state = try? LibraryAutoDeleteState.load(db) else { return }
         let previous = state
         try pruneAutoDeleteEpisodeReceipts(&state, in: db)
+        if state.seasonStarts != previous.seasonStarts || state.deletedEpisodes != previous.deletedEpisodes {
+            // Discovering an earlier unwatched episode can revoke an already
+            // pending deadline before the scheduler observes the scan. Do not
+            // let a quick rewatch or subsequent removal retain that deadline.
+            try withdrawIneligibleAutoDeleteRequests(&state,
+                affected: state.rules.filter { $0.scope.isSeries }, in: db)
+        }
         if state != previous { try state.save(db) }
     }
 
@@ -1238,6 +1277,9 @@ public actor LibraryFolderStore {
         var state = input.state
         guard state.configuration.enabled, !state.rules.isEmpty else { return false }
         let previous = state
+        for (rule, rows) in zip(state.rules, input.rows) {
+            Self.rememberAutoDeleteSeasonStarts(&state, rule: rule, rows: rows)
+        }
         let eligible = try state.rules.flatMap { try autoDeleteEligible($0, state: state, now: now) }
         // Only a fresh canonical watched/position write can release an exact
         // replay/Cancel suppression. Track preferences never advance this clock.
@@ -1652,6 +1694,9 @@ public actor LibraryFolderStore {
                 if let automatic, ids.contains(automatic.proof.mediaID) {
                     autoDelete.recordDeletedEpisode(automatic)
                     try Self.pruneAutoDeleteEpisodeReceipts(&autoDelete, in: db)
+                } else {
+                    try Self.withdrawIneligibleAutoDeleteRequests(&autoDelete,
+                        affected: autoDelete.rules.filter { $0.scope.isSeries }, in: db)
                 }
                 if autoDelete != previous { try autoDelete.save(db) }
             }
@@ -1989,6 +2034,7 @@ public actor LibraryFolderStore {
         let discoveries = try await withTaskCancellationHandler { try await walk.value } onCancel: { walk.cancel() }
         try Task.checkCancellation()
         let report = try await pool.write { db in
+            try Self.pruneAutoDeleteEpisodeReceipts(in: db)
             let report = try LibraryScanIndex.apply(discoveries, observationRevision: revision, in: db)
             try Self.pruneAutoDeleteEpisodeReceipts(in: db)
             try Self.pruneRestoredClassificationBlocks(in: db)
@@ -2016,6 +2062,7 @@ public actor LibraryFolderStore {
         try pool().write { db in
             guard let root = try String.fetchOne(db, sql: "SELECT last_known_path FROM library_folder WHERE id = ?",
                                                 arguments: [id]) else { return }
+            try Self.pruneAutoDeleteEpisodeReceipts(in: db)
             let files = try Row.fetchAll(db, sql: """
                 SELECT m.id, m.rel_path, m.fingerprint, m.item_id, p.media_file_id AS history_id,
                     m.user_visibility_updated_at IS NOT NULL AS has_visibility_decision,

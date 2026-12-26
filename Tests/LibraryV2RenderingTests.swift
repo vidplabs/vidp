@@ -326,14 +326,14 @@ final class LibraryV2RenderingTests: XCTestCase {
                 for (destination, query, label): (LibraryDestination, String, String) in [(.movies, "", "movies"), (.folder(folderID), "", "folder"), (.search, "QA Film", "search")] {
                     let shell = LibraryWindowShellView(playerContainer: NSView(), scanner: scanner, startLocation: .library,
                         initialDestination: destination, initialSearchQuery: query) { _ in XCTFail("Rendering cannot play") }
-                    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 720),
+                    let window = SettingsLayoutTestWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 720),
                         styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
                     window.isReleasedWhenClosed = false
                     window.titleVisibility = .hidden; window.titlebarAppearsTransparent = true
                     window.appearance = NSAppearance(named: mode == .dark ? .darkAqua : .aqua)
                     window.contentView = shell
-                    window.setContentSize(CGSize(width: width, height: 720))
                     window.alphaValue = 0; window.orderBack(nil)
+                    window.setContentSize(CGSize(width: width, height: 720))
                     defer { window.close() }
                     let deadline = ContinuousClock.now + .seconds(5)
                     while rightScroll(in: shell) == nil && ContinuousClock.now < deadline {
@@ -346,25 +346,48 @@ final class LibraryV2RenderingTests: XCTestCase {
                     let scrollRect = window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
                     let headerHeight = shellRect.maxY - scrollRect.maxY + scroll.contentInsets.top
                     XCTAssertGreaterThan(headerHeight, 32, label)
+                    // Give the native lazy grid time to mount and render its
+                    // initial visible cells after the scroll document appears.
+                    try await Task.sleep(for: .milliseconds(120))
+                    shell.layoutSubtreeIfNeeded()
+                    window.displayIfNeeded()
                     let before = try bitmap(shell)
                     let origin = scroll.contentView.bounds.origin
                     let delta: CGFloat = doc.isFlipped ? 140 : -140
                     scroll.contentView.scroll(to: CGPoint(x: origin.x, y: origin.y + delta))
                     scroll.reflectScrolledClipView(scroll.contentView)
-                    try await Task.sleep(for: .milliseconds(80))
                     XCTAssertGreaterThan(abs(scroll.contentView.bounds.minY - origin.y), 80, label)
-                    let after = try bitmap(shell)
+                    // cacheDisplay can observe an old layer backing on the
+                    // offscreen macOS 26 host. Refresh the native document
+                    // and poll for real painted movement, not just its offset.
                     let scale = CGFloat(before.pixelsWide) / shell.bounds.width
-                    var changedHeaderSamples = 0, totalHeaderSamples = 0, changedContentSamples = 0
+                    func changedContent(_ after: NSBitmapImageRep) -> Int {
+                        var count = 0
+                        for y in stride(from: Int((headerHeight + 20) * scale), to: before.pixelsHigh - 10, by: 20) {
+                            for x in stride(from: Int(260 * scale), to: before.pixelsWide - Int(30 * scale), by: 20) {
+                                if colorDistance(before, after, x: x, y: y) > 0.08 { count += 1 }
+                            }
+                        }
+                        return count
+                    }
+                    let paintedDeadline = ContinuousClock.now + .seconds(2)
+                    var after = before
+                    var changedContentSamples = 0
+                    repeat {
+                        doc.needsDisplay = true
+                        scroll.contentView.needsDisplay = true
+                        shell.needsDisplay = true
+                        try await Task.sleep(for: .milliseconds(80))
+                        shell.layoutSubtreeIfNeeded()
+                        window.displayIfNeeded()
+                        after = try bitmap(shell)
+                        changedContentSamples = changedContent(after)
+                    } while changedContentSamples <= 10 && ContinuousClock.now < paintedDeadline
+                    var changedHeaderSamples = 0, totalHeaderSamples = 0
                     for y in stride(from: 4, to: Int((headerHeight - 3) * scale), by: 6) {
                         for x in stride(from: Int(235 * scale), to: before.pixelsWide - Int(20 * scale), by: 8) {
                             totalHeaderSamples += 1
                             if colorDistance(before, after, x: x, y: y) > 0.08 { changedHeaderSamples += 1 }
-                        }
-                    }
-                    for y in stride(from: Int((headerHeight + 20) * scale), to: before.pixelsHigh - 10, by: 20) {
-                        for x in stride(from: Int(260 * scale), to: before.pixelsWide - Int(30 * scale), by: 20) {
-                            if colorDistance(before, after, x: x, y: y) > 0.08 { changedContentSamples += 1 }
                         }
                     }
                     XCTAssertGreaterThan(changedContentSamples, 10, "Real poster content moved")

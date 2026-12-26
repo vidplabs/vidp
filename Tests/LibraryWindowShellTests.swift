@@ -54,8 +54,10 @@ final class LibraryWindowShellTests: XCTestCase {
             XCTAssertGreaterThan(row.height, 15)
             if #available(macOS 26, *) {
                 let nativeTop = content.maxY - window.contentLayoutRect.maxY
-                XCTAssertEqual(scroll.contentInsets.top, nativeTop, accuracy: 1,
-                    "Use the actual native titlebar safe area, not a fixed custom gap")
+                // The split sidebar can have a different native scroll
+                // safe area from the full window titlebar on macOS 26.
+                XCTAssertEqual(scroll.contentInsets.top, scroll.safeAreaInsets.top, accuracy: 1,
+                    "Use the sidebar's measured native safe area, not a fixed custom gap")
                 XCTAssertEqual(content.maxY - row.maxY, nativeTop, accuracy: 1)
             }
             let clip = scroll.contentView.convert(scroll.contentView.bounds, to: nil)

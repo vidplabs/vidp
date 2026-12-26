@@ -308,6 +308,56 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertTrue(try state(db).pending.allSatisfy { $0.due == now.addingTimeInterval(7220) })
     }
 
+    func testManuallyRemovingKnownLeadingEpisodeDoesNotAuthorizeLaterDeletion() async throws {
+        let (_, db, store, files) = try await fixture((1...3).map { "QA Show/Season 01/QA Show S01E0\($0).mkv" })
+        let first = try await candidate(store, files[0])
+        try await store.enableAutoDelete(first, now: completion)
+        try await mark(store, Array(files.dropFirst()), at: completion)
+        XCTAssertTrue(try state(db).pending.isEmpty)
+        let rows = try await store.indexedVideos()
+        let leading = try XCTUnwrap(rows.first { $0.id == first.proof.mediaID })
+        let folders = try await store.folders()
+        let plan = try await store.prepareDiskRemoval(.video(leading.id), expected: [leading],
+            folderPaths: Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.path) }))
+        let manual = try await store.removeDiskFiles(plan, action: .permanent)
+        XCTAssertEqual(manual.succeededCount, 1)
+        let reopened = LibraryFolderStore(databaseURL: db)
+        _ = try await reopened.scan()
+        _ = try await reopened.recomputeAutoDelete(now: completion.addingTimeInterval(10))
+        XCTAssertTrue(try state(db).pending.isEmpty, "Manual removal is not evidence that unwatched E1 completed")
+        let result = try await reopened.processAutoDeleteDue(now: completion.addingTimeInterval(10_000))
+        XCTAssertTrue(result.deletedPaths.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[1].path))
+    }
+
+    func testNewlyDiscoveredLeadingEpisodeRemainsKnownAfterManualRemoval() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show/Season 01/QA Show S01E02.mkv", "QA Show/Season 01/QA Show S01E03.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        try await mark(store, files, at: completion)
+        XCTAssertEqual(try state(db).pending.compactMap { $0.eligibility.episode }, [2])
+        let first = files[0].deletingLastPathComponent().appendingPathComponent("QA Show S01E01.mkv")
+        try Data(repeating: 0x77, count: 1_200_000).write(to: first)
+        _ = try await store.scan()
+        let rule = try XCTUnwrap(try state(db).rules.first)
+        XCTAssertEqual(try state(db).seasonStarts?[rule.id]?[1], 1)
+        XCTAssertTrue(try state(db).pending.isEmpty, "Scan transaction revokes the obsolete deadline")
+        let leading = try await candidate(store, first)
+        let rows = try await store.indexedVideos()
+        let video = try XCTUnwrap(rows.first { $0.id == leading.proof.mediaID })
+        let folders = try await store.folders()
+        let plan = try await store.prepareDiskRemoval(.video(video.id), expected: [video],
+            folderPaths: Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.path) }))
+        let manual = try await store.removeDiskFiles(plan, action: .permanent)
+        XCTAssertEqual(manual.succeededCount, 1)
+        XCTAssertTrue(try state(db).pending.isEmpty, "Withdrawal must survive removal before the next poll")
+        let reopened = LibraryFolderStore(databaseURL: db)
+        let result = try await reopened.processAutoDeleteDue(now: completion.addingTimeInterval(10_000))
+        XCTAssertTrue(result.deletedPaths.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].path))
+        try await reopened.setAutoDeleteMasterEnabled(false)
+        XCTAssertNil(try state(db).seasonStarts)
+    }
+
     func testOriginallyPartialSeasonStillStartsAtFirstRegisteredEpisode() async throws {
         let (_, db, store, files) = try await fixture(["QA Show/Season 01/QA Show S01E02.mkv", "QA Show/Season 01/QA Show S01E03.mkv"])
         try await store.enableAutoDelete(candidate(store, files[0]), now: completion)

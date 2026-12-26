@@ -202,7 +202,18 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
     // Only withdrawal/ordering evidence, scoped to the exact enrolled rule.
     // Older records decode nil without creating any new authorization.
     var classificationBlocks: [String: Set<ClassificationBlock>]? = nil
+    // The lowest indexed episode ever observed for each season of this rule.
+    // It conveys no permission to cross a missing slot; only a rule-confirmed
+    // deletion receipt can do that. Optional for older scheduler records.
+    var seasonStarts: [String: [Int: Int]]? = nil
 
+    mutating func rememberSeasonStart(ruleID: String, season: Int, episode: Int) {
+        guard season > 0, episode > 0 else { return }
+        let previous = seasonStarts?[ruleID]?[season]
+        guard previous.map({ episode < $0 }) ?? true else { return }
+        if seasonStarts == nil { seasonStarts = [:] }
+        seasonStarts?[ruleID, default: [:]][season] = episode
+    }
 
     func deletedEpisodeNumbers(for ruleID: String) -> [Int: Set<Int>] {
         let slots = deletedEpisodes?[ruleID] ?? []
@@ -236,6 +247,7 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
             rules.removeAll(); suppressions.removeAll(); pending.removeAll(); scopeGenerations.removeAll()
             deletedEpisodes = nil
             classificationBlocks = nil
+            seasonStarts = nil
         }
     }
 
@@ -267,6 +279,8 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         if deletedEpisodes?.isEmpty == true { deletedEpisodes = nil }
         classificationBlocks?.removeValue(forKey: ruleID)
         if classificationBlocks?.isEmpty == true { classificationBlocks = nil }
+        seasonStarts?.removeValue(forKey: ruleID)
+        if seasonStarts?.isEmpty == true { seasonStarts = nil }
     }
     mutating func cancel(_ id: String, positionClock: Double? = nil, suppress: Bool = false) {
         if let rule = rules.first(where: { $0.id == id }) { disable(rule.id); return }
