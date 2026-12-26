@@ -284,6 +284,67 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertNotEqual(renewed.id, original.id)
     }
 
+    func testScanAddingDuplicateEpisodeWithdrawsDeadlineBeforeManualRemoval() async throws {
+        let (_, db, store, files) = try await fixture([
+            "QA Show/Season 01/QA Show S01E01.mkv", "QA Show/Season 01/QA Show S01E02.mkv"
+        ])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        try await mark(store, files, at: completion)
+        let old = try XCTUnwrap(try state(db).pending.first)
+        let duplicate = files[1].deletingLastPathComponent().appendingPathComponent("QA Show S01E02 1080p.mkv")
+        try Data(repeating: 0x71, count: 1_200_000).write(to: duplicate)
+        _ = try await store.scan()
+        XCTAssertTrue(try state(db).pending.isEmpty, "A scan introducing a duplicate revokes the old deadline immediately")
+        let rows = try await store.indexedVideos()
+        let restored = try XCTUnwrap(rows.first { $0.relativePath.hasSuffix(duplicate.lastPathComponent) })
+        let folders = try await store.folders()
+        let plan = try await store.prepareDiskRemoval(.video(restored.id), expected: [restored],
+            folderPaths: Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.path) }))
+        let manual = try await store.removeDiskFiles(plan, action: .permanent)
+        XCTAssertEqual(manual.succeededCount, 1)
+        let now = old.due.addingTimeInterval(10)
+        let result = try await store.processAutoDeleteDue(now: now)
+        XCTAssertTrue(result.deletedPaths.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].path))
+        let fresh = try XCTUnwrap(try state(db).pending.first)
+        XCTAssertNotEqual(fresh.id, old.id)
+        XCTAssertEqual(fresh.due, now.addingTimeInterval(3600))
+    }
+
+    func testResettingDuplicateEpisodeWithdrawsDeadlineBeforeManualRemoval() async throws {
+        let (_, db, store, files) = try await fixture([
+            "QA Show/Season 01/QA Show S01E01.mkv",
+            "QA Show/Season 01/QA Show S01E02.mkv",
+            "QA Show/Season 01/QA Show S01E02 1080p.mkv",
+            "QA Movie (2024).mkv"
+        ])
+        let duplicate = try await candidate(store, files[2])
+        let changed = try await store.markNotMovieOrShow(.video(duplicate.proof.mediaID))
+        let override = try XCTUnwrap(changed)
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        try await store.enableAutoDelete(candidate(store, files[3]), now: completion)
+        try await mark(store, [files[0], files[1], files[3]], at: completion)
+        let old = try XCTUnwrap(try state(db).pending.first { $0.eligibility.episode == 1 })
+        let movie = try XCTUnwrap(try state(db).pending.first { $0.eligibility.episode == nil })
+        _ = try await store.resetOtherClassification(override.id)
+        XCTAssertEqual(try state(db).pending, [movie], "Duplicate must withdraw only the affected pending deadline inside reset")
+        let rows = try await store.indexedVideos()
+        let restored = try XCTUnwrap(rows.first { $0.id == duplicate.proof.mediaID })
+        XCTAssertEqual(restored.episodeNumber, 2)
+        let folders = try await store.folders()
+        let plan = try await store.prepareDiskRemoval(.video(restored.id), expected: [restored],
+            folderPaths: Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.path) }))
+        let manual = try await store.removeDiskFiles(plan, action: .permanent)
+        XCTAssertEqual(manual.succeededCount, 1)
+        let now = old.due.addingTimeInterval(10)
+        let result = try await store.processAutoDeleteDue(now: now)
+        XCTAssertFalse(result.deletedPaths.contains(files[0].resolvingSymlinksInPath().path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].path))
+        let fresh = try XCTUnwrap(try state(db).pending.first { $0.eligibility.episode == 1 })
+        XCTAssertNotEqual(fresh.id, old.id)
+        XCTAssertEqual(fresh.due, now.addingTimeInterval(3600))
+    }
+
     func testClassifyingLeadingUnwatchedEpisodeCannotAuthorizeLaterDeletion() async throws {
         let (_, db, store, files) = try await fixture((1...3).map { "QA Show/Season 01/QA Show S01E0\($0).mkv" })
         let first = try await candidate(store, files[0])

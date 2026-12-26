@@ -398,12 +398,17 @@ public actor LibraryFolderStore {
                 SELECT EXISTS(SELECT 1 FROM item i JOIN media_file m ON m.item_id = i.id
                     WHERE i.user_other_override = 1 AND i.user_other_override_group = ?)
                 """, arguments: [id]) == true {
-                try Self.invalidateAutoDeleteBeforeClassificationReset(in: db)
+                try Self.invalidateAutoDeleteAfterIndexMutation(in: db)
             }
             let changed = try LibraryManualClassificationStore.resetOther(group: id, in: db)
             if changed > 0 {
                 try Self.pruneAutoDeleteEpisodeReceipts(in: db)
                 try Self.pruneRestoredClassificationBlocks(in: db)
+                // Restoring an episode can introduce a duplicate or an
+                // ambiguous range without changing its season start or any
+                // deletion receipt. Recheck the resulting index before a
+                // second mutation can make it eligible again.
+                try Self.invalidateAutoDeleteAfterIndexMutation(in: db)
             }
             return changed
         }
@@ -1224,14 +1229,17 @@ public actor LibraryFolderStore {
         try state.save(db)
     }
 
-    private static func invalidateAutoDeleteBeforeClassificationReset(in db: Database) throws {
+    /// Recheck pending requests against an index mutation's complete
+    /// resulting membership, independent of boundary or receipt changes.
+    /// This is SQL-only and keeps continuously eligible deadlines intact.
+    private static func invalidateAutoDeleteAfterIndexMutation(in db: Database) throws {
         var state: LibraryAutoDeleteState
         do { state = try LibraryAutoDeleteState.load(db) }
         catch is DecodingError { return }
         guard state.configuration.enabled, !state.pending.isEmpty else { return }
-        // The pre-override show ID is no longer on a classified Other row.
-        // Check only rules with pending requests; preserve everything still
-        // structurally eligible (including temporarily unavailable files).
+        // Membership may have moved between shows or changed from Other
+        // to episode. Check only rules with pending requests; preserve
+        // structurally eligible (including temporarily unavailable) files.
         let pendingRuleIDs = Set(state.pending.map { $0.eligibility.ruleID })
         let affected = state.rules.filter { pendingRuleIDs.contains($0.id) }
         let previous = state.pending
@@ -2038,6 +2046,9 @@ public actor LibraryFolderStore {
             let report = try LibraryScanIndex.apply(discoveries, observationRevision: revision, in: db)
             try Self.pruneAutoDeleteEpisodeReceipts(in: db)
             try Self.pruneRestoredClassificationBlocks(in: db)
+            // A newly indexed duplicate or range can revoke authorization
+            // even if the earliest episode and all receipts are unchanged.
+            try Self.invalidateAutoDeleteAfterIndexMutation(in: db)
             return report
         }
         return ScanReport(indexedFiles: report.indexed, unavailableFolders: report.unreachable)
@@ -2138,6 +2149,7 @@ public actor LibraryFolderStore {
                 }
                 try LibrarySchema.rebuildSearchIndex(in: db)
             }
+            try Self.invalidateAutoDeleteAfterIndexMutation(in: db)
         }
     }
 
