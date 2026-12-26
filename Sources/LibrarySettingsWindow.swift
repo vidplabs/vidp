@@ -521,6 +521,7 @@ struct LibraryEmbeddedSettingsPane: View {
     @State private var pendingRemoval: LibraryFolderStore.Folder?
     @State private var dropTarget = false
     @AppStorage(LibraryStartLocation.defaultsKey) private var startLocation = LibraryStartLocation.library
+    @AppStorage(LibraryPlaybackRequest.folderPlaylistDefaultsKey) private var automaticFolderPlaylists = false
     private var busy: Bool { edits.isBusy || scanner.isAutoDeleteExecuting }
 
     var body: some View {
@@ -633,6 +634,14 @@ struct LibraryEmbeddedSettingsPane: View {
                         Text("Player").tag(LibraryStartLocation.player)
                     }
                 }
+            }
+            separator
+            paddedRow {
+                Toggle("Automatic folder playlists", isOn: $automaticFolderPlaylists)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .disabled(busy)
+                    .help("Play neighboring files when opening a movie or other video from the Library. TV series always follow episode order.")
             }
             separator
             paddedRow {

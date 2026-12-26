@@ -195,6 +195,9 @@ final class HUDOverlayView: NSView {
     var isDraggingProgress: Bool { isScrubbing }
     var onScrubEnded: (() -> Void)?
     var queueSnapshot: (() -> HUDQueueSnapshot?)?
+    var playlistAvailable = true {
+        didSet { needsLayout = true }
+    }
     var onQueueSelection: ((String) -> Void)?
     private var muteGlass: HUDControlSurface!
     // These SF Symbol names are counterintuitive: the first draws outward arrows.
@@ -508,7 +511,7 @@ final class HUDOverlayView: NSView {
         queueSidebarFrame = sidebarFrame
         let nextWidth = nextGlass.view.isHidden ? 0 : nextGlass.widthConstraint.constant
         let withQueue = nextWidth + queueGlass.widthConstraint.constant + (nextWidth > 0 ? HUDMetrics.smallGap : 0)
-        let canShowQueue = isFileLoaded && sidebarFrame != nil
+        let canShowQueue = isFileLoaded && playlistAvailable && sidebarFrame != nil
             && HUDBottomDock.availableVolumeWidth(windowWidth: bounds.width, nextWidth: withQueue, trackWidth: 0)
                 >= HUDBottomDock.minimumVolumeWidth
         if queueGlass.view.isHidden == canShowQueue { queueGlass.view.isHidden = !canShowQueue }
@@ -1009,7 +1012,7 @@ final class HUDOverlayView: NSView {
 
     func toggleQueueSidebar() {
         if isQueueOpen { dismissQueueSidebar(); return }
-        guard isFileLoaded, !isPlaybackMenuOpen, let snapshot = queueSnapshot?() else { return }
+        guard isFileLoaded, playlistAvailable, !isPlaybackMenuOpen, let snapshot = queueSnapshot?() else { return }
         layoutSubtreeIfNeeded()
         guard !queueGlass.view.isHidden, let frame = queueSidebarFrame else { return }
         dismissSettingsPopover()
