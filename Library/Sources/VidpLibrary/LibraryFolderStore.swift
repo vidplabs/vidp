@@ -748,7 +748,15 @@ public actor LibraryFolderStore {
         guard (1...720).contains(delayHours), (1...20).contains(retainedEpisodes) else { throw LibraryDiskActionError.changed }
         try pool().write { db in
             var state = try LibraryAutoDeleteState.load(db)
+            let previousGap = state.configuration.retainedEpisodes
             state.setDefaults(delayHours: delayHours, retainedEpisodes: retainedEpisodes)
+            // A stricter retention setting can revoke eligibility before a
+            // deferred scan/physical refresh observes it. Atomically remove
+            // those requests using the new gap, preserving eligible deadlines.
+            if state.configuration.enabled, retainedEpisodes > previousGap {
+                let seriesRules = state.rules.filter { $0.scope.isSeries }
+                try Self.withdrawIneligibleAutoDeleteRequests(&state, affected: seriesRules, in: db)
+            }
             try state.save(db)
         }
         _ = try? recomputeAutoDelete(now: now)
@@ -984,6 +992,19 @@ public actor LibraryFolderStore {
             rule.scope.showID.map(shows.contains) == true || rule.scope.movieID.map(ids.contains) == true
         }
         guard !affected.isEmpty else { return }
+        try withdrawIneligibleAutoDeleteRequests(&state, affected: affected, in: db)
+        state.suppressions.removeAll { ids.contains($0.proof.mediaID) }
+        // Reject a physical reconciliation snapshot begun before this
+        // transition even if there was not yet a request to withdraw.
+        state.eligibilityInvalidation = UUID()
+        try state.save(db)
+    }
+
+    /// Withdraw only nonexecuting requests that have lost structural
+    /// eligibility. Call inside the same writer transaction as a watched
+    /// or retention change; temporarily unavailable files may remain held.
+    private static func withdrawIneligibleAutoDeleteRequests(_ state: inout LibraryAutoDeleteState,
+                                                             affected: [LibraryAutoDeleteState.Rule], in db: Database) throws {
         let potential = try Dictionary(uniqueKeysWithValues: affected.map {
             ($0.id, try autoDeletePotential($0, in: db))
         })
@@ -992,11 +1013,6 @@ public actor LibraryFolderStore {
                 !$0.contains(request.eligibility.proof.mediaID)
             } == true
         }
-        state.suppressions.removeAll { ids.contains($0.proof.mediaID) }
-        // Reject a physical reconciliation snapshot begun before this
-        // transition even if there was not yet a request to withdraw.
-        state.eligibilityInvalidation = UUID()
-        try state.save(db)
     }
 
     private func autoDeleteIndexMatches(_ proof: LibraryAutoDeleteProof) throws -> Bool {

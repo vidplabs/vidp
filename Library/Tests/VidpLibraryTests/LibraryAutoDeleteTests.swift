@@ -453,6 +453,73 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertTrue(result.deletedPaths.isEmpty)
         XCTAssertTrue(files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
     }
+    func testIncreasingRetentionDuringPausedScanRequiresFreshGracePeriod() async throws {
+        let (_, db, store, files) = try await fixture((1...3).map { "QA Show/Season 01/QA Show S01E0\($0).mkv" })
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        try await mark(store, Array(files.prefix(2)), at: completion)
+        let original = try XCTUnwrap(try state(db).pending.first)
+        let control = LibraryScanControl(); control.setPaused(true)
+        let scan = Task { try await store.scan(control: control) }
+        defer { control.setPaused(false); scan.cancel() }
+        var active = false
+        for _ in 0..<100 {
+            if try await store.hasDueAutoDelete(now: original.due, reconcile: false) == false { active = true; break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(active)
+        try await store.setAutoDeleteDefaults(delayHours: 1, retainedEpisodes: 2, now: original.due.addingTimeInterval(-10))
+        XCTAssertTrue(try state(db).pending.isEmpty, "The new retention setting must withdraw E1's authorization even during scanning")
+        let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        let playback = LibraryPlaybackStore(pool: database.pool)
+        let watchedAt = original.due.addingTimeInterval(10)
+        XCTAssertTrue(try playback.savePosition(for: files[2].resolvingSymlinksInPath().path, position: 950, duration: 1000,
+                                               now: watchedAt, trackAutoDeleteChange: true))
+        _ = try await store.recomputeAutoDelete(now: watchedAt)
+        control.setPaused(false); _ = try await scan.value
+        let reconciledAt = watchedAt.addingTimeInterval(10)
+        let result = try await store.processAutoDeleteDue(now: reconciledAt)
+        XCTAssertTrue(result.deletedPaths.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].path))
+        let fresh = try XCTUnwrap(try state(db).pending.first)
+        XCTAssertNotEqual(fresh.id, original.id)
+        XCTAssertEqual(fresh.due, reconciledAt.addingTimeInterval(3600))
+    }
+
+    func testRetentionAndDelayChangesDuringScanPreserveContinuouslyEligibleDeadlines() async throws {
+        let names = (1...3).map { "QA Show/Season 01/QA Show S01E0\($0).mkv" } + ["QA Movie (2024).mkv"]
+        let (_, db, store, files) = try await fixture(names)
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        try await store.enableAutoDelete(candidate(store, files[3]), now: completion)
+        try await mark(store, files, at: completion)
+        let original = try state(db).pending
+        let withdrawn = try XCTUnwrap(original.first { $0.eligibility.episode == 2 })
+        let unaffected = original.filter { $0.id != withdrawn.id }
+        XCTAssertEqual(unaffected.count, 2)
+        let control = LibraryScanControl(); control.setPaused(true)
+        let scan = Task { try await store.scan(control: control) }
+        defer { control.setPaused(false); scan.cancel() }
+        var active = false
+        for _ in 0..<100 {
+            if try await store.hasDueAutoDelete(now: withdrawn.due, reconcile: false) == false { active = true; break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(active)
+        try await store.setAutoDeleteDefaults(delayHours: 3, retainedEpisodes: 1, now: completion.addingTimeInterval(5))
+        XCTAssertEqual(try state(db).pending, original, "A delay-only change does not reschedule existing requests")
+        try await store.setAutoDeleteDefaults(delayHours: 3, retainedEpisodes: 2, now: completion.addingTimeInterval(10))
+        XCTAssertEqual(try state(db).pending, unaffected)
+        try await store.setAutoDeleteDefaults(delayHours: 2, retainedEpisodes: 1, now: completion.addingTimeInterval(20))
+        XCTAssertEqual(try state(db).pending, unaffected, "No new physical proof during the scan")
+        control.setPaused(false); _ = try await scan.value
+        let reconciledAt = completion.addingTimeInterval(30)
+        _ = try await store.recomputeAutoDelete(now: reconciledAt)
+        let current = try state(db).pending
+        XCTAssertTrue(unaffected.allSatisfy { current.contains($0) })
+        let renewed = try XCTUnwrap(current.first { $0.eligibility.episode == 2 })
+        XCTAssertNotEqual(renewed.id, withdrawn.id)
+        XCTAssertEqual(renewed.due, reconciledAt.addingTimeInterval(7200), "Renewed request uses the latest delay")
+    }
+
     func testWatchedTransitionsDuringPausedScanRequireFreshGracePeriod() async throws {
         let (_, db, store, files) = try await fixture((1...2).map { "QA Show/Season 01/QA Show S01E0\($0).mkv" })
         try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
