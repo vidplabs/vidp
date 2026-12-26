@@ -33,7 +33,7 @@ final class LibraryEmbeddedSettingsShellTests: XCTestCase {
         let scanner = LibraryScanActions(store: store), player = NSView()
         let shell = LibraryWindowShellView(playerContainer: player, scanner: scanner, startLocation: .player,
                                            browseChromePolicy: chrome, settingsSuggestedPlaces: { [] }) { _ in XCTFail("Settings navigation must not open playback") }
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: LibraryHomeLayout.windowSize),
+        let window = SettingsLayoutTestWindow(contentRect: NSRect(origin: .zero, size: LibraryHomeLayout.windowSize),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -96,15 +96,13 @@ final class LibraryEmbeddedSettingsShellTests: XCTestCase {
         XCTAssertNotNil(window.toolbar)
         let initialSplit = try XCTUnwrap(nativeSplit(host))
         try assertHeader(chrome, detail: try XCTUnwrap(initialSplit.arrangedSubviews.last))
-        let screen = try XCTUnwrap(window.screen ?? NSScreen.main)
         for size in [NSSize(width: 1220, height: 720), NSSize(width: 760, height: 510)] {
-            let expected = window.constrainFrameRect(NSRect(origin: window.frame.origin, size: size), to: screen).size
             window.setContentSize(size)
             try await settle()
             for destination: LibraryDestination in [.movies, .settings, .home, .settings] {
                 shell.selectLibraryDestination(destination); try await settle()
-                XCTAssertEqual(window.frame.width, expected.width, accuracy: 1)
-                XCTAssertEqual(window.frame.height, expected.height, accuracy: 1)
+                XCTAssertEqual(window.frame.width, size.width, accuracy: 1)
+                XCTAssertEqual(window.frame.height, size.height, accuracy: 1)
                 XCTAssertEqual(host.frame.size.width, shell.bounds.width, accuracy: 1)
                 XCTAssertEqual(host.frame.size.height, shell.bounds.height, accuracy: 1)
                 let split = try XCTUnwrap(nativeSplit(host))

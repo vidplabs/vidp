@@ -251,6 +251,10 @@ final class LibraryV2SettingsTests: XCTestCase {
             fixture.view.cacheDisplay(in: fixture.view.bounds, to: bitmap)
             let scale = CGFloat(bitmap.pixelsWide) / fixture.view.bounds.width
             let inset = compact ? LibraryEmbeddedSettingsLayout.compactInset : LibraryEmbeddedSettingsLayout.horizontalInset
+            let scroll = try XCTUnwrap(fixture.scrollViews.first)
+            // A legacy non-overlay scrollbar consumes horizontal space. Sample
+            // the actual native clip viewport rather than the host's right edge.
+            let viewport = fixture.view.convert(scroll.contentView.bounds, from: scroll.contentView)
             func color(_ x: CGFloat, _ y: CGFloat) throws -> NSColor {
                 try XCTUnwrap(bitmap.colorAt(x: Int(x*scale), y: Int(y*scale))?.usingColorSpace(.deviceRGB))
             }
@@ -260,10 +264,10 @@ final class LibraryV2SettingsTests: XCTestCase {
             // Sample the blank side insets of the first General group, not
             // text or buttons. Both sides must be the same group surface;
             // both outer margins must remain the same canvas.
-            let left = try color(inset + 8, 80)
-            let right = try color(width - inset - 8, 80)
-            let marginLeft = try color(inset / 2, 80)
-            let marginRight = try color(width - inset / 2, 80)
+            let left = try color(viewport.minX + inset + 8, 80)
+            let right = try color(viewport.maxX - inset - 8, 80)
+            let marginLeft = try color(viewport.minX + inset / 2, 80)
+            let marginRight = try color(viewport.maxX - inset / 2, 80)
             XCTAssertLessThan(distance(left, right), 0.008, "Group fills entire pane width \(width)")
             XCTAssertLessThan(distance(marginLeft, marginRight), 0.008, "Outer margins remain equal")
             XCTAssertGreaterThan(distance(left, marginLeft), 0.012, "Sample detects the actual group surface")
@@ -412,6 +416,15 @@ final class LibraryV2SettingsTests: XCTestCase {
     }
 }
 
+/// Offscreen layout fixtures deliberately exercise widths larger than some
+/// hosted CI displays. Prevent AppKit from constraining their requested frames
+/// to the physical screen; never use this subclass for production windows.
+final class SettingsLayoutTestWindow: NSWindow {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+}
+
 /// A native fixture for the embedded right pane, not a production Settings
 /// window. It hosts only synthetic data and never brings a window forward.
 @MainActor
@@ -438,13 +451,13 @@ final class EmbeddedSettingsFixture {
             contentInset: compact ? LibraryEmbeddedSettingsLayout.compactInset : LibraryEmbeddedSettingsLayout.horizontalInset,
             compact: compact, suggestedPlaces: suggestions, data: model))
         host.sizingOptions = []
-        window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
+        window = SettingsLayoutTestWindow(contentRect: CGRect(origin: .zero, size: size),
                           styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.alphaValue = 0
         window.contentViewController = host
-        window.setContentSize(size)
         window.orderBack(nil)
+        window.setContentSize(size)
         view.layoutSubtreeIfNeeded()
     }
 
