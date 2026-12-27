@@ -19,6 +19,18 @@ enum LibraryHomeLayout {
     static let homeHeroHeight: CGFloat = 400
 }
 
+/// Home is a preview of an existing destination, never its entire catalog.
+struct LibraryHomeShelfPreview<Entry> {
+    static var contentLimit: Int { 9 }
+    let entries: [Entry]
+    let showsSeeAll: Bool
+
+    init(_ entries: [Entry], contentLimit: Int = Self.contentLimit) {
+        self.entries = Array(entries.prefix(contentLimit))
+        showsSeeAll = entries.count > contentLimit
+    }
+}
+
 /// Shared margins and gaps for Library content. Native chrome and
 /// full-bleed artwork keep their own geometry.
 enum LibrarySpacing {
@@ -375,7 +387,7 @@ struct LibraryHomeView: View {
             EmptyView()
         } shelves: {
             if !watching.isEmpty {
-            LibraryCardShelf(title: "Continue Watching", heading: .system(size: 18, weight: .semibold)) {
+            LibraryCardShelf(title: "Continue Watching", heading: LibraryHeadingTypography.sectionFont) {
                 ForEach(watching) { entry in
                     LibraryContinueWatchingCard(entry: entry, canPlay: canPlay(entry.video), loadTracks: loadTracks,
                                                 updateContinueWatching: updateContinueWatching) { play(entry.video) }
@@ -397,11 +409,112 @@ struct LibraryHomeView: View {
     }
 
     private func posterShelf(_ title: String, entries: [LibraryPosterEntry], emptyMessage: String, destination: LibraryDestination) -> some View {
-        LibraryCardShelf(title: title, heading: .system(size: 18, weight: .semibold), emptyMessage: entries.isEmpty ? emptyMessage : nil,
-                         openSection: { openDestination(destination) }) {
-            ForEach(entries) { entry in
+        let preview = LibraryHomeShelfPreview(entries)
+        let openSection = { openDestination(destination) }
+        return LibraryCardShelf(title: title, heading: LibraryHeadingTypography.sectionFont, emptyMessage: entries.isEmpty ? emptyMessage : nil,
+                                openSection: openSection) {
+            ForEach(preview.entries) { entry in
                 LibraryPortraitCard(entry: entry, showType: destination.showsCardType, canPlay: canPlay(entry.video),
                                     loadTracks: loadTracks, markWatched: markPortraitWatched) { openPoster(entry) }
+            }
+            if preview.showsSeeAll {
+                LibraryHomeSeeAllCard(sectionTitle: title, action: openSection)
+            }
+        }
+    }
+}
+
+/// A navigation tile has the same footprint as a poster, but no media
+/// artwork, playback data, badges, context menu or duration probes.
+struct LibraryHomeSeeAllCard: View {
+    let sectionTitle: String
+    let action: () -> Void
+
+    var body: some View {
+        LibraryNavigationPosterCard(kind: .seeAll(sectionTitle), action: action)
+    }
+}
+
+/// Media-free destinations reuse the poster footprint and standard card
+/// chrome without inventing media records or playback actions.
+struct LibraryNavigationPosterCard: View {
+    enum Kind {
+        case seeAll(String)
+        case genre(String)
+    }
+
+    let kind: Kind
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var focused: Bool
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: LibraryHomeLayout.posterLabelGap) {
+                artwork
+                .frame(width: LibraryHomeLayout.posterCard.width, height: LibraryHomeLayout.posterCard.height)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(LibraryV2Theme.hairline(scheme), lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+                .overlay {
+                    if focused {
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(LibraryV2Theme.focus(scheme), lineWidth: 2)
+                            .padding(-3).allowsHitTesting(false)
+                    }
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 12))
+                Color.clear
+                    .frame(width: LibraryHomeLayout.posterCard.width, height: LibraryHomeLayout.posterLabelHeight)
+                    .accessibilityHidden(true)
+            }
+        }
+        .buttonStyle(LibraryV2CardButtonStyle())
+        .focused($focused)
+        .onHover { hovered = $0 }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: hovered)
+        .libraryActionCursor()
+        .accessibilityLabel(accessibilityTitle)
+        .accessibilityHint("Open section")
+    }
+
+    private var accessibilityTitle: String {
+        switch kind {
+        case .seeAll(let title): "See All \(title)"
+        case .genre(let name): name
+        }
+    }
+
+    @ViewBuilder private var artwork: some View {
+        switch kind {
+        case .seeAll:
+            VStack(spacing: 12) {
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 23, weight: .medium))
+                    .accessibilityHidden(true)
+                Text("See All")
+                    .font(.system(size: 15, weight: .semibold))
+            }
+            .foregroundStyle(LibraryV2Theme.primary(scheme))
+            .frame(width: LibraryHomeLayout.posterCard.width, height: LibraryHomeLayout.posterCard.height)
+            .background(hovered ? LibraryV2Theme.hover(scheme) : LibraryV2Theme.elevated(scheme))
+        case .genre(let name):
+            LibraryArtworkViewport(size: LibraryHomeLayout.posterCard, hovered: hovered, reduceMotion: reduceMotion) {
+                ZStack {
+                    LibraryPosterStyle(displayTitle: name).background
+                    Text(name)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(LibraryV2Theme.primary(scheme))
+                        .lineLimit(5)
+                        .minimumScaleFactor(0.75)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                }
             }
         }
     }
@@ -923,7 +1036,7 @@ struct LibraryCardShelf<Content: View>: View {
                 if let openSection {
                     Button(action: openSection) {
                         HStack(spacing: 6) {
-                            Text(title).font(heading).tracking(-0.18)
+                            Text(title).font(heading).tracking(LibraryHeadingTypography.sectionTracking)
                             Image(systemName: "chevron.right")
                                 .font(heading)
                                 .accessibilityHidden(true)
@@ -934,9 +1047,10 @@ struct LibraryCardShelf<Content: View>: View {
                     .accessibilityLabel(title)
                     .accessibilityHint("Open section")
                 } else {
-                    Text(title).font(heading).tracking(-0.18)
+                    Text(title).font(heading).tracking(LibraryHeadingTypography.sectionTracking)
                 }
         }
+        .foregroundStyle(LibraryHeadingTypography.color)
         .accessibilityAddTraits(.isHeader)
     }
 
@@ -1056,7 +1170,6 @@ struct LibraryRecentlyAddedView: View {
     let markPortraitWatched: ([Int64], Bool) -> Void
     var loadTracks: ((LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?)? = nil
     var titleFilter = LibraryTitleFilter()
-    var filterField: AnyView? = nil
     var emptyLibraryAction: AnyView? = nil
     var allShowVideos: [LibraryFolderStore.IndexedVideo]? = nil
 
@@ -1071,10 +1184,9 @@ struct LibraryRecentlyAddedView: View {
                         let emptyMessage: String = !original.isEmpty && titleFilter.hasQuery
                             ? "No matching titles in this period."
                             : (shelf == .thisWeek && emptyLibraryAction != nil ? "Add a folder to bring in more videos." : "No additions in this period.")
-                        LibraryCardShelf(title: shelf.rawValue, heading: .system(size: 18, weight: .semibold),
-                                         emptyMessage: entries.isEmpty ? emptyMessage : nil,
-                                         trailingHeader: shelf == .thisWeek ? filterField : nil,
-                                         emptyAction: shelf == .thisWeek ? emptyLibraryAction : nil) {
+                        LibraryRecentPeriodGrid(title: shelf.rawValue,
+                                                emptyMessage: entries.isEmpty ? emptyMessage : nil,
+                                                emptyAction: shelf == .thisWeek ? emptyLibraryAction : nil) {
                             ForEach(entries) { entry in
                                 LibraryPortraitCard(entry: entry, canPlay: canPlay(entry.video),
                                                     loadTracks: loadTracks, markWatched: markPortraitWatched) { openPoster(entry) }
@@ -1083,9 +1195,39 @@ struct LibraryRecentlyAddedView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, LibraryV2BrowsePresentation.topInset).padding(.bottom, LibrarySpacing.verticalInset)
+                .padding(.bottom, LibrarySpacing.verticalInset)
             }
         }
+    }
+}
+
+/// Recently Added periods are full browse grids, not Home's horizontally
+/// scrolling previews. Share the exact adaptive poster layout with Movies/TV.
+struct LibraryRecentPeriodGrid<Content: View>: View {
+    let title: String
+    var emptyMessage: String?
+    var emptyAction: AnyView?
+    @ViewBuilder let content: () -> Content
+    @Environment(\.libraryContentInset) private var contentInset
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
+            Text(title)
+                .font(LibraryHeadingTypography.sectionFont)
+                .tracking(LibraryHeadingTypography.sectionTracking)
+                .foregroundStyle(LibraryHeadingTypography.color)
+                .accessibilityAddTraits(.isHeader)
+            if let emptyMessage {
+                VStack(alignment: .leading, spacing: LibrarySpacing.controlGap) {
+                    Text(emptyMessage).foregroundStyle(.secondary)
+                    if let emptyAction { emptyAction }
+                }
+            } else {
+                LibraryPosterGrid(content: content)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, contentInset)
     }
 }
 
@@ -1159,14 +1301,14 @@ struct LibrarySeriesPage: View {
         } top: {
             LibrarySeriesBackButton(action: back)
                 .padding(.leading, contentInset)
-                .padding(.top, 24)
+                .padding(.top, LibrarySpacing.verticalInset)
         } shelves: {
             if let episode = featured {
                 LibraryDetailFacts(fileInfo: fileInfo(episode),
                                    tracks: LibraryMediaTrackSnapshot.value(trackSnapshot, video: episode, canPlay: canPlay(episode))).id(episode.id)
             }
             ForEach(Self.seasons(for: episodes)) { season in
-                LibraryCardShelf(title: season.title, heading: .system(size: 18, weight: .semibold)) {
+                LibraryCardShelf(title: season.title, heading: LibraryHeadingTypography.sectionFont) {
                     ForEach(season.episodes) { episode in
                         LibraryEpisodeCard(episode: episode, canPlay: canPlay(episode),
                                            markWatched: markWatched, loadTracks: loadTracks) { play(episode) }
@@ -1309,7 +1451,7 @@ struct LibraryMoviePage: View {
         } top: {
             LibrarySeriesBackButton(action: back)
                 .padding(.leading, contentInset)
-                .padding(.top, 24)
+                .padding(.top, LibrarySpacing.verticalInset)
         } shelves: {
             if let video {
                 LibraryDetailFacts(fileInfo: fileInfo(video),

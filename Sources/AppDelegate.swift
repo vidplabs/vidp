@@ -69,7 +69,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var isPiPActive = false
     private var isAutomaticPiP = false
     private var isFullscreenSettled = false
+    private enum FullscreenTransition { case entering, exiting }
+    private var fullscreenTransition: FullscreenTransition?
+    private var openingPresentation = PlaybackOpeningPresentation()
+    private var fullscreenOpeningVisibility = FullscreenOpeningVisibilityGate()
+    private var pausedForFullscreenOpening: UUID?
+    private var resizeAfterOpeningFullscreenExit = false
     private var autoPiPSpace = AutoPiPSpace()
+    private var playbackPower = PlaybackPowerState()
+    private var sleepPlaybackLoad: UUID?
     private var spaceChangeTimer: Timer?
     private var pipController: PIPViewController?
     private var pipDismissal = PiPNativeDismissal()
@@ -143,10 +151,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         window.isOpaque = false
         window.backgroundColor = .clear
         window.delegate = self
-        NSWorkspace.shared.notificationCenter.addObserver(
+        let workspaceNotifications = NSWorkspace.shared.notificationCenter
+        workspaceNotifications.addObserver(
             self, selector: #selector(activeSpaceDidChange),
             name: NSWorkspace.activeSpaceDidChangeNotification, object: nil
         )
+        workspaceNotifications.addObserver(self, selector: #selector(systemWillSleep),
+            name: NSWorkspace.willSleepNotification, object: nil)
+        workspaceNotifications.addObserver(self, selector: #selector(systemDidWake),
+            name: NSWorkspace.didWakeNotification, object: nil)
+        workspaceNotifications.addObserver(self, selector: #selector(displaysDidSleep),
+            name: NSWorkspace.screensDidSleepNotification, object: nil)
+        workspaceNotifications.addObserver(self, selector: #selector(displaysDidWake),
+            name: NSWorkspace.screensDidWakeNotification, object: nil)
 
         homepageView = LibraryWindowShellView(playerContainer: playerContainer, scanner: libraryScanner,
                                                settingsAppActions: librarySettingsActions,
@@ -474,12 +491,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         return alert
     }
 
-    /// App-modal alerts pause the video, then resume only if it was playing.
+    /// App-modal alerts pause the video. Resume only the same playback
+    /// if it was playing and no system sleep occurred during the modal.
     @discardableResult
     private func runModalPaused<T>(_ body: () -> T) -> T {
-        let wasPlaying = playerView?.boolProperty("pause") == false
-        if wasPlaying { playerView?.cyclePause() }
-        defer { if wasPlaying { playerView?.unpause() } }
+        let wasPlaying = currentFilePath != nil && playerView?.boolProperty("pause") == false
+        let load = playbackLoad
+        let generation = playbackPower.sleepGeneration
+        if wasPlaying { playerView?.pause() }
+        defer {
+            if wasPlaying, playbackLoad == load,
+               playbackPower.permitsModalResume(capturedGeneration: generation) {
+                playerView?.unpause()
+            }
+        }
         return body()
     }
 
@@ -692,7 +717,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func enterPiP(automatic: Bool = false) {
-        guard !isPiPActive, pipController == nil else { return }
+        guard !isPiPActive, pipController == nil,
+              !automatic || !playbackPower.suppressAutomaticPiP else { return }
         isPiPActive = true
         isAutomaticPiP = automatic
         pipDismissal = PiPNativeDismissal()
@@ -717,13 +743,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         if !automatic { window.orderOut(nil) }
     }
 
+    @objc private func systemWillSleep() {
+        playbackPower.systemWillSleep()
+        sleepPlaybackLoad = currentFilePath == nil ? nil : playbackLoad
+        pausePlaybackForSleep()
+        suspendAutomaticPiPForSleep()
+    }
+
+    @objc private func systemDidWake() {
+        playbackPower.systemDidWake()
+        // Do not resume here. Reassert pause for the exact playback that
+        // was active before sleep, even if mpv's notification arrived late.
+        if sleepPlaybackLoad == playbackLoad { pausePlaybackForSleep() }
+        sleepPlaybackLoad = nil
+        rebaseAutomaticPiPAfterSleep()
+    }
+
+    @objc private func displaysDidSleep() {
+        playbackPower.displaysDidSleep()
+        suspendAutomaticPiPForSleep()
+    }
+
+    @objc private func displaysDidWake() {
+        playbackPower.displaysDidWake()
+        rebaseAutomaticPiPAfterSleep()
+    }
+
+    private func pausePlaybackForSleep() {
+        guard currentFilePath != nil else { return }
+        // Neither fullscreen nor a held scrub may resume sleeping media.
+        hudOverlay.invalidatePendingScrubResume()
+        pausedForFullscreenOpening = nil
+        openingPresentation.cancel()
+        finishFullscreenOpeningVisibility()
+        if playerView.boolProperty("pause") != true { playerView.pause() }
+        savePosition()
+        updateSleepActivity(paused: true)
+    }
+
+    private func suspendAutomaticPiPForSleep() {
+        spaceChangeTimer?.invalidate()
+        spaceChangeTimer = nil
+        // A display occlusion may arrive just before willSleep. Dismiss
+        // that automatic PiP without raising the player or animating back.
+        if isAutomaticPiP { exitPiP(forSleep: true) }
+        autoPiPSpace = AutoPiPSpace()
+    }
+
+    private func rebaseAutomaticPiPAfterSleep() {
+        guard !playbackPower.suppressAutomaticPiP else { return }
+        autoPiPSpace = AutoPiPSpace(wasOnSpace: window.isOnActiveSpace)
+        if isFullscreenSettled { scheduleSpaceCheck() }
+    }
+
     @objc private func activeSpaceDidChange() {
-        guard isFullscreenSettled, isAutomaticPiP || !isPiPActive else { return }
+        guard !playbackPower.suppressAutomaticPiP, isFullscreenSettled,
+              isAutomaticPiP || !isPiPActive else { return }
         scheduleSpaceCheck()
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
-        guard (notification.object as? NSWindow) === window else { return }
+        guard (notification.object as? NSWindow) === window,
+              !playbackPower.suppressAutomaticPiP else { return }
         let isVisible = window.occlusionState.contains(.visible)
         let canPrepare = isFullscreenSettled && window.styleMask.contains(.fullScreen)
             && window.isVisible && window.isOnActiveSpace && NSApp.isActive
@@ -748,6 +829,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func scheduleSpaceCheck() {
+        guard !playbackPower.suppressAutomaticPiP else { return }
         spaceChangeTimer?.invalidate()
         spaceChangeTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: false) { [weak self] _ in
             guard let self else { return }
@@ -757,7 +839,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func checkFullscreenSpace() {
-        guard isFullscreenSettled, window.styleMask.contains(.fullScreen) else { return }
+        guard !playbackPower.suppressAutomaticPiP, isFullscreenSettled,
+              window.styleMask.contains(.fullScreen) else { return }
         let canOpen = !isPiPActive && AppSettings.autoPictureInPicture
             && hudOverlay.isFileLoaded && !isPaused
         let isOnSpace = window.isOnActiveSpace
@@ -770,18 +853,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
     }
 
-    private func exitPiP() {
+    private func exitPiP(forSleep: Bool = false) {
         guard isPiPActive, let pip = pipController else { return }
         let automatic = isAutomaticPiP
         let video = pipVideo
-        if !automatic || window.isOnActiveSpace {
+        if forSleep {
+            pip.replacementWindow = nil
+        } else if !automatic || window.isOnActiveSpace {
             pip.replacementWindow = window
             pip.replacementRect = window.frame
         }
         clearPiPState()
         if let video { pip.dismiss(video) }
-        restoreWindowHierarchy(bringForward: !automatic)
-        hudOverlay.showStateFeedback("Picture in Picture off", symbol: "pip.exit")
+        restoreWindowHierarchy(bringForward: !automatic && !forSleep)
+        if !forSleep { hudOverlay.showStateFeedback("Picture in Picture off", symbol: "pip.exit") }
     }
 
     private func clearPiPState() {
@@ -1104,6 +1189,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         savePosition()
         recordQueueDeparture()
         resetPlaybackLoad(startOver: startOver)
+        let prefersFullscreen = UserDefaults.standard.bool(forKey: PlaybackOpeningPresentation.defaultsKey)
+        openingPresentation.begin(fullscreen: prefersFullscreen, advancingPlaylist: advancingPlaylist)
+        if prefersFullscreen, !advancingPlaylist, !window.styleMask.contains(.fullScreen),
+           fullscreenTransition == nil, !isPiPActive {
+            beginFullscreenOpeningVisibility()
+        }
         // Capture the homepage size only when opening from it while windowed;
         // overwriting here with a video-sized or fullscreen frame is what leaked
         // the video size into the homepage.
@@ -1172,34 +1263,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         libraryPlaybackMode = nil
         updateRemoteQueueCommands()
         reopenQueueAfterLoad = false
-        let needsFullscreenExit = window.styleMask.contains(.fullScreen) && savedWindowSize != nil
+        let needsFullscreenExit = savedWindowSize != nil
+            && (window.styleMask.contains(.fullScreen) || fullscreenTransition != nil)
         homepageView.setPlaybackActive(false, deferLibraryToolbar: needsFullscreenExit)
         libraryScanner.reloadAfterPlayback(using: playbackLibrary)
         // Fullscreen can't resize in place. Exit it only when the homepage was
         // windowed; windowDidExitFullScreen restores its size.
-        if window.styleMask.contains(.fullScreen) {
-            if savedWindowSize != nil {
-                // Hide the transition: AppKit restores the pre-fullscreen frame
-                // before windowDidExitFullScreen resizes, flashing the wrong size.
-                window.alphaValue = 0
-                let transition = deferredLibraryReturn.begin()
-                window.toggleFullScreen(nil)
-                // Native fullscreen can fail silently. A bounded fallback
-                // restores the Library toolbar and the window's visibility.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                    guard let self, self.deferredLibraryReturn.isCurrent(transition) else { return }
-                    let isFullscreen = self.window.styleMask.contains(.fullScreen)
-                    if isFullscreen {
-                        self.resumeTrackingFullscreenSpace()
-                    } else if self.currentFilePath == nil {
-                        self.restoreDeferredLibrarySize()
-                    }
-                    self.homepageView.setLibraryFullscreenToolbarSuppressed(isFullscreen)
-                    self.finishDeferredLibraryReturn()
+        if needsFullscreenExit {
+            // Do not toggle a native transition already in flight. If entering,
+            // didEnter requests the exit; if exiting, didExit completes the return.
+            window.alphaValue = 0
+            let transition = deferredLibraryReturn.begin()
+            if fullscreenTransition == nil { window.toggleFullScreen(nil) }
+            // Native fullscreen can fail silently. A bounded fallback
+            // restores the Library toolbar and the window's visibility.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, self.deferredLibraryReturn.isCurrent(transition) else { return }
+                let isFullscreen = self.window.styleMask.contains(.fullScreen)
+                self.fullscreenTransition = nil
+                self.resizeAfterOpeningFullscreenExit = false
+                if isFullscreen {
+                    self.resumeTrackingFullscreenSpace()
+                } else if self.currentFilePath == nil {
+                    self.restoreDeferredLibrarySize()
                 }
+                self.homepageView.setLibraryFullscreenToolbarSuppressed(isFullscreen)
+                self.finishDeferredLibraryReturn()
             }
             return
         }
+        if window.styleMask.contains(.fullScreen) { return }
         if let size = savedWindowSize {
             window.setContentSize(size)
             window.center()
@@ -1208,17 +1301,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
+        openingPresentation.nativeTransitionWillBegin()
+        fullscreenTransition = .entering
         homepageView.setLibraryFullscreenToolbarSuppressed(true)
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
+        fullscreenTransition = nil
         homepageView.setLibraryFullscreenToolbarSuppressed(true)
         hudOverlay.updateFullscreenControl(isFullscreen: true, showFeedback: true)
         hudOverlay.needsLayout = true
         resumeTrackingFullscreenSpace()
+        if fullscreenOpeningVisibility.isHidden {
+            // Let the loaded player draw at fullscreen size before exposing
+            // the window. This never changes the windowed opening path.
+            playerView.playerLayer?.setNeedsDisplay()
+            playerView.playerLayer?.displayIfNeeded()
+            finishFullscreenOpeningVisibility()
+        }
+        if currentFilePath == nil, !deferredLibraryReturn.maySettleOnFailure {
+            window.toggleFullScreen(nil)
+            return
+        }
+        applyOpeningPresentationIfReady()
     }
 
     func windowWillExitFullScreen(_ notification: Notification) {
+        openingPresentation.nativeTransitionWillBegin()
+        fullscreenTransition = .exiting
         isFullscreenSettled = false
         spaceChangeTimer?.invalidate()
         spaceChangeTimer = nil
@@ -1231,14 +1341,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
+        fullscreenTransition = nil
         hudOverlay.updateFullscreenControl(isFullscreen: false, showFeedback: true)
         hudOverlay.needsLayout = true
         // Restore the windowed frame before mounting the native Library
         // toolbar. Attaching it in fullscreen briefly shows the title-bar
         // window independently of the hidden player window.
         if currentFilePath == nil { restoreDeferredLibrarySize() }
+        else if resizeAfterOpeningFullscreenExit, let aspect = currentVideoAspectRatio {
+            // If the Library itself was fullscreen, capture its restored
+            // windowed geometry before fitting the newly opened video.
+            if savedWindowSize == nil { savedWindowSize = window.contentView?.bounds.size }
+            resizeWindowedVideo(aspect: aspect)
+        }
+        resizeAfterOpeningFullscreenExit = false
         homepageView.setLibraryFullscreenToolbarSuppressed(false)
         finishDeferredLibraryReturn()
+        applyOpeningPresentationIfReady()
     }
 
     private func restoreDeferredLibrarySize() {
@@ -1252,12 +1371,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let needsLayout = homepageView.hasDeferredLibraryToolbar
         homepageView.finishDeferredLibraryToolbar()
         if needsLayout { homepageView.layoutSubtreeIfNeeded() }
-        window.alphaValue = 1
+        if !fullscreenOpeningVisibility.isHidden { window.alphaValue = 1 }
         deferredLibraryReturn.finish()
     }
 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
-        homepageView.setLibraryFullscreenToolbarSuppressed(window.styleMask.contains(.fullScreen))
+        fullscreenTransition = nil
+        finishFullscreenOpeningVisibility()
+        let isFullscreen = window.styleMask.contains(.fullScreen)
+        if !isFullscreen, currentFilePath == nil, !deferredLibraryReturn.maySettleOnFailure {
+            restoreDeferredLibrarySize()
+            homepageView.setLibraryFullscreenToolbarSuppressed(false)
+            finishDeferredLibraryReturn()
+        } else {
+            homepageView.setLibraryFullscreenToolbarSuppressed(isFullscreen)
+        }
     }
 
     // Takes NSWindow, not Notification, or AppKit never calls it — and a mismatch
@@ -1268,6 +1396,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         // can already be clear, but the window has not regained Library size.
         // A pending Library return must wait for didExit or its watchdog.
         guard deferredLibraryReturn.maySettleOnFailure else { return }
+        fullscreenTransition = nil
+        resizeAfterOpeningFullscreenExit = false
         let isFullscreen = window.styleMask.contains(.fullScreen)
         if isFullscreen { resumeTrackingFullscreenSpace() }
         homepageView.setLibraryFullscreenToolbarSuppressed(isFullscreen)
@@ -1281,7 +1411,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     func windowDidBecomeKey(_ notification: Notification) {
         // A key callback can precede completion of the native fullscreen
         // animation. Keep the toolbar and window hidden until it completes.
-        guard window.alphaValue < 1, deferredLibraryReturn.maySettleOnFailure else { return }
+        guard window.alphaValue < 1, deferredLibraryReturn.maySettleOnFailure,
+              !fullscreenOpeningVisibility.isHidden else { return }
         window.alphaValue = 1
     }
 
@@ -1293,7 +1424,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     private func resetPlaybackLoad(startOver: Bool = false) {
+        finishFullscreenOpeningVisibility()
         playbackLoad = UUID()
+        openingPresentation.cancel()
         currentLibraryMetadata = nil
         autoDeleteCandidateRefresh = UUID()
         autoDeleteCandidate = nil
@@ -1487,15 +1620,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private func saveVolume() {
         guard let playerView else { return }
         if let vol = playerView.doubleProperty("volume") {
-            UserDefaults.standard.set(Int(vol), forKey: "volume")
+            UserDefaults.standard.set(PlayerVolumePolicy.globalLevel(Int(vol)), forKey: "volume")
         }
     }
 
     private func restoreVolume() {
         guard let playerView else { return }
-        let vol = UserDefaults.standard.integer(forKey: "volume")
-        guard vol > 0 else { return }
-        playerView.setProperty("volume", "\(min(100, vol))")
+        guard UserDefaults.standard.object(forKey: "volume") != nil else { return }
+        let vol = PlayerVolumePolicy.globalLevel(UserDefaults.standard.integer(forKey: "volume"))
+        playerView.setProperty("volume", "\(vol)")
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -1551,11 +1684,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         let aspect = CGFloat(width) / CGFloat(height)
         currentVideoAspectRatio = aspect
         if isAutomaticPiP { pipController?.aspectRatio = NSSize(width: aspect, height: 1) }
-        guard let screen = window.screen ?? NSScreen.main else { return }
         playerView.hideOverlay()
-        // In fullscreen mpv letterboxes the new aspect ratio itself; resizing here
-        // would shrink the fullscreen window to windowed size, leaving blank space.
-        guard !window.styleMask.contains(.fullScreen) else { return }
+        // Avoid resizing the native window in either fullscreen animation.
+        if fullscreenTransition == nil, !window.styleMask.contains(.fullScreen) {
+            resizeWindowedVideo(aspect: aspect)
+            revealHomepage()
+        }
+        applyOpeningPresentationIfReady()
+    }
+
+    private func resizeWindowedVideo(aspect: CGFloat) {
+        guard let screen = window.screen ?? NSScreen.main else { return }
         let maxW = max(320, screen.visibleFrame.width * 0.9)
         let maxH = screen.visibleFrame.height * 0.9
         var size = CGSize(width: maxW, height: maxW / aspect)
@@ -1564,8 +1703,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
         window.setContentSize(size)
         window.center()
-        // Deferred cold-start open: appear once, directly at video size.
-        revealHomepage()
+    }
+
+    private func applyOpeningPresentationIfReady(allowMissingVideoSize: Bool = false) {
+        guard !playbackPower.systemSleeping, hasShownWindow, let path = currentFilePath, loadedQueuePath == path,
+              hudOverlay.isFileLoaded, homepageView.isPlaybackActive,
+              fullscreenTransition == nil,
+              currentVideoAspectRatio != nil || allowMissingVideoSize else { return }
+        let isFullscreen = window.styleMask.contains(.fullScreen)
+        guard openingPresentation.takeToggle(isFullscreen: isFullscreen, isPiPActive: isPiPActive) else { return }
+        resizeAfterOpeningFullscreenExit = isFullscreen
+        if !isFullscreen, fullscreenOpeningVisibility.isHidden, playerView.boolProperty("pause") == false {
+            pausedForFullscreenOpening = playbackLoad
+            playerView.pause()
+        }
+        window.toggleFullScreen(nil)
+    }
+
+    private func beginFullscreenOpeningVisibility() {
+        let token = fullscreenOpeningVisibility.begin()
+        window.alphaValue = 0
+        // Failed loads/Space animations may not deliver their completion.
+        // Never leave the only app window hidden indefinitely.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.fullscreenOpeningVisibility.isCurrent(token) else { return }
+            self.finishFullscreenOpeningVisibility()
+        }
+    }
+
+    private func finishFullscreenOpeningVisibility() {
+        guard fullscreenOpeningVisibility.finish() else { return }
+        if deferredLibraryReturn.maySettleOnFailure { window.alphaValue = 1 }
+        if pausedForFullscreenOpening == playbackLoad, !playbackPower.systemSleeping {
+            playerView.unpause()
+        }
+        pausedForFullscreenOpening = nil
     }
 
     private func updateNowPlayingInfo() {
@@ -1583,6 +1755,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func playerDidUpdatePlaybackState(isPaused: Bool) {
+        if playbackPower.systemSleeping, !isPaused, currentFilePath != nil {
+            playerView.pause()
+            return
+        }
         self.isPaused = isPaused
         if isPaused { savePosition() }
         pipController?.playing = !isPaused
@@ -1718,12 +1894,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             hudOverlay.showStateFeedback("Playing · \(item.title)", symbol: "play.fill")
         }
         updateNowPlayingInfo()
+        applyOpeningPresentationIfReady()
         // Fallback when no size event arrives (audio-only); delayed so it can't
         // race the size event and reintroduce the flash.
-        if !hasShownWindow {
+        if !hasShownWindow || currentVideoAspectRatio == nil {
+            let load = playbackLoad
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                guard let self, self.currentFilePath != nil else { return }
+                guard let self, self.playbackLoad == load, self.currentFilePath == path else { return }
                 self.revealHomepage()
+                self.applyOpeningPresentationIfReady(allowMissingVideoSize: true)
             }
         }
     }
@@ -1779,4 +1958,52 @@ struct LibraryFullscreenReturnGate {
 
     func isCurrent(_ candidate: UUID) -> Bool { token == candidate }
     mutating func finish() { token = nil }
+}
+
+/// One explicit open consumes one presentation preference, only after the
+/// current video is loaded and the native window is ready. Queue advances
+/// never force a view, and cancellation invalidates unconsumed preferences.
+struct PlaybackOpeningPresentation {
+    static let defaultsKey = "openVideosInFullscreen"
+    private var desiredFullscreen: Bool?
+
+    mutating func begin(fullscreen: Bool, advancingPlaylist: Bool) {
+        desiredFullscreen = advancingPlaylist ? nil : fullscreen
+    }
+
+    mutating func cancel() { desiredFullscreen = nil }
+
+    /// Native will-enter/exit catches the menu, shortcut, green button and
+    /// other native fullscreen entry points before completion. An automatic
+    /// opening request already consumed its preference before toggling, so
+    /// this only invalidates a still-pending choice on a newer transition.
+    mutating func nativeTransitionWillBegin() { cancel() }
+
+    mutating func takeToggle(isFullscreen: Bool, isPiPActive: Bool) -> Bool {
+        guard let desiredFullscreen else { return false }
+        self.desiredFullscreen = nil
+        return !isPiPActive && desiredFullscreen != isFullscreen
+    }
+}
+
+/// Independent of the existing fullscreen-to-Library return gate: a stale
+/// opening watchdog must never reveal a different playback's hidden window.
+struct FullscreenOpeningVisibilityGate {
+    private var token: UUID?
+    var isHidden: Bool { token != nil }
+
+    mutating func begin() -> UUID {
+        let next = UUID()
+        token = next
+        return next
+    }
+
+    func isCurrent(_ candidate: UUID) -> Bool { candidate == token }
+
+    @discardableResult
+    mutating func finish() -> Bool {
+        guard token != nil else { return false }
+        token = nil
+        return true
+    }
 }

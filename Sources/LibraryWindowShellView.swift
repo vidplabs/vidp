@@ -394,7 +394,7 @@ private struct LibraryShellContent: View {
     private var selectedFolderVisitID: Int64? { navigation.detail == nil ? folder?.id : nil }
     private var canAddFolder: Bool { !edits.isBusy && !scanner.isScanning && !scanner.isAutoDeleteExecuting }
     private var contentInset: CGFloat { LibrarySpacing.contentInset(forWindowWidth: windowWidth) }
-    private var genreNames: [String] { Set(videos.flatMap(\.genres)).sorted() }
+    private var genreNames: [String] { LibraryV2BrowsePresentation.genreNames(in: videos) }
 
     private var videos: [LibraryFolderStore.IndexedVideo] { indexedRows.browse }
     private var detailVideos: [LibraryFolderStore.IndexedVideo] { indexedRows.detail(for: navigation.detail) }
@@ -427,10 +427,12 @@ private struct LibraryShellContent: View {
                 detailContent
                     .background {
                         LibrarySwipeNavigation(canGoBack: navigation.canGoBack, canGoForward: navigation.canGoForward) { direction in
+                            let previous = navigation.destination
                             switch direction {
                             case .back: navigation.goBack()
                             case .forward: navigation.goForward()
                             }
+                            if navigation.destination != previous { clearDestinationContext() }
                         }
                     }
                     // Modern chrome and artwork stay full-bleed. Classic
@@ -536,7 +538,7 @@ private struct LibraryShellContent: View {
                 LibraryNativeWindowBackdrop()
                 LibraryHomeView(videos: videos, hasFolders: !folders.isEmpty, canAddFolder: canAddFolder,
                                 heroHeight: $heroHeight, scrollOffset: $homeOffset,
-                                play: play, addFolder: chooseFolder, openPoster: openPoster, openInfo: openInfo, loadTracks: loadTracks, openDestination: selectDestination,
+                                play: play, addFolder: chooseFolder, openPoster: openPoster, openInfo: openInfo, loadTracks: loadTracks, openDestination: openHomeSection,
                                 updateContinueWatching: updateContinueWatching, markPortraitWatched: markPortraitWatched,
                                 fileInfo: heroFileInfo, canPlay: canPlay, isScanning: scanner.isScanning,
                                 allFoldersOffline: !folders.isEmpty && folders.allSatisfy { !$0.isAvailable },
@@ -547,14 +549,18 @@ private struct LibraryShellContent: View {
                         LibraryV2Theme.canvas(colorScheme).ignoresSafeArea(.container, edges: .top)
                     }
             } else if navigation.destination == .recentlyAdded {
-                LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openPoster: openPoster,
-                                         markPortraitWatched: markPortraitWatched, loadTracks: loadTracks, titleFilter: titleFilter, filterField: AnyView(titleFilterField),
-                                         emptyLibraryAction: folders.isEmpty ? AnyView(Button("Add Folder", systemImage: "plus", action: chooseFolder)
-                                            .libraryActionCursor().disabled(!canAddFolder)) : nil,
-                                         allShowVideos: indexedRows.members)
-                    .background {
-                        LibraryV2Theme.canvas(colorScheme).ignoresSafeArea(.container, edges: .top)
-                    }
+                LibraryBrowseLayout(spacing: LibraryV2BrowsePresentation.headerGap(for: .recentlyAdded)) {
+                    contextualActions.padding(.horizontal, contentInset)
+                } content: {
+                    LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openPoster: openPoster,
+                                             markPortraitWatched: markPortraitWatched, loadTracks: loadTracks, titleFilter: titleFilter,
+                                             emptyLibraryAction: folders.isEmpty ? AnyView(Button("Add Folder", systemImage: "plus", action: chooseFolder)
+                                                .libraryActionCursor().disabled(!canAddFolder)) : nil,
+                                             allShowVideos: indexedRows.members)
+                }
+                .background {
+                    LibraryV2Theme.canvas(colorScheme).ignoresSafeArea(.container, edges: .top)
+                }
             } else {
                 nonHomeContent
                     .background {
@@ -581,7 +587,9 @@ private struct LibraryShellContent: View {
             .safeAreaInset(edge: .top, spacing: 0) {
                 HStack(spacing: 8) {
                     Text("Settings")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(LibraryHeadingTypography.tabFont)
+                        .tracking(LibraryHeadingTypography.tabTracking)
+                        .foregroundStyle(LibraryHeadingTypography.color)
                         .accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 0)
                     if scanner.isScanning {
@@ -597,7 +605,9 @@ private struct LibraryShellContent: View {
                     }
                 }
                 .padding(.horizontal, inset)
-                .frame(height: 52)
+                .frame(height: LibrarySpacing.compactControlHeight)
+                .padding(.top, LibraryEmbeddedSettingsLayout.headerTopInset)
+                .padding(.bottom, LibraryEmbeddedSettingsLayout.firstSectionGap)
                 .background { LibraryV2Theme.canvas(colorScheme) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -605,6 +615,7 @@ private struct LibraryShellContent: View {
 
     private var browseSectionTitle: String? {
         switch navigation.destination {
+        case .recentlyAdded: "Recently Added"
         case .movies: "Movies"
         case .tvShows: "TV Shows"
         case .otherVideos: "Other Videos"
@@ -626,7 +637,7 @@ private struct LibraryShellContent: View {
                     .padding(.horizontal, contentInset)
             } else if let folder {
                 VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
-                    folderHeader(folder, itemCount: displayed.count)
+                    folderHeader(folder, inventory: .init(sizes: displayed.map(\.fileSize)))
                         .padding(.horizontal, contentInset)
                     if let feedback = folderScanVisit.feedback(for: folder.id, current: scanner.scopedFeedback) {
                         scanBanner(for: folder, feedback: feedback)
@@ -634,7 +645,7 @@ private struct LibraryShellContent: View {
                     }
                 }
             } else if navigation.destination == .genres && selectedGenre == nil && !genreNames.isEmpty {
-                browseHeading("Genres")
+                browseHeading("Genres", isTabTitle: true)
                     .padding(.horizontal, contentInset)
             } else {
                 contextualActions
@@ -693,11 +704,13 @@ private struct LibraryShellContent: View {
                     }
                 }
             } else if navigation.destination == .genres && selectedGenre == nil && !genreNames.isEmpty {
-                List(genreNames, id: \.self) { genre in
-                    Button(genre) { selectedGenre = genre }.libraryActionCursor()
+                LibraryBrowseScroll {
+                    LibraryPosterGrid {
+                        ForEach(genreNames, id: \.self) { genre in
+                            LibraryNavigationPosterCard(kind: .genre(genre)) { selectedGenre = genre }
+                        }
+                    }
                 }
-                .scrollContentBackground(.hidden)
-                .contentMargins(.horizontal, contentInset, for: .scrollContent)
             } else {
                 if visibleEntries.isEmpty {
                     browseEmptyState(hasUnfilteredTitles: !entries.isEmpty)
@@ -727,9 +740,9 @@ private struct LibraryShellContent: View {
         VStack(alignment: .leading, spacing: LibrarySpacing.headingGap) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("Search")
-                    .font(.system(size: 16, weight: .semibold))
-                    .tracking(-0.16)
-                    .foregroundStyle(LibraryV2Theme.primary(colorScheme))
+                    .font(LibraryHeadingTypography.tabFont)
+                    .tracking(LibraryHeadingTypography.tabTracking)
+                    .foregroundStyle(LibraryHeadingTypography.color)
                     .accessibilityAddTraits(.isHeader)
                 if !searchQuery.isEmpty {
                     Text(LibraryV2BrowsePresentation.matchCount(matchCount))
@@ -742,28 +755,28 @@ private struct LibraryShellContent: View {
         }
     }
 
-    private func browseHeading(_ title: String) -> some View {
+    private func browseHeading(_ title: String, isTabTitle: Bool = false) -> some View {
         Text(title)
-            .font(.system(size: 18, weight: .semibold))
-            .tracking(-0.18)
-            .foregroundStyle(LibraryV2Theme.primary(colorScheme))
+            .font(isTabTitle ? LibraryHeadingTypography.tabFont : LibraryHeadingTypography.sectionFont)
+            .tracking(isTabTitle ? LibraryHeadingTypography.tabTracking : LibraryHeadingTypography.sectionTracking)
+            .foregroundStyle(LibraryHeadingTypography.color)
             .lineLimit(1)
             .truncationMode(.tail)
             .help(title)
             .accessibilityAddTraits(.isHeader)
     }
 
-    private func folderHeader(_ folder: LibraryFolderStore.Folder, itemCount: Int) -> some View {
+    private func folderHeader(_ folder: LibraryFolderStore.Folder, inventory: LibraryFolderStore.VideoInventory) -> some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: LibrarySpacing.controlGap) {
-                folderHeading(folder, itemCount: itemCount)
+                folderHeading(folder, inventory: inventory)
                     .fixedSize(horizontal: true, vertical: true)
                 Spacer(minLength: 0)
                 folderControls(folder)
                     .fixedSize(horizontal: true, vertical: false)
             }
             VStack(alignment: .leading, spacing: LibrarySpacing.controlGap) {
-                folderHeading(folder, itemCount: itemCount)
+                folderHeading(folder, inventory: inventory)
                 HStack {
                     Spacer(minLength: 0)
                     folderControls(folder)
@@ -772,17 +785,17 @@ private struct LibraryShellContent: View {
         }
     }
 
-    private func folderHeading(_ folder: LibraryFolderStore.Folder, itemCount: Int) -> some View {
+    private func folderHeading(_ folder: LibraryFolderStore.Folder, inventory: LibraryFolderStore.VideoInventory) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(folder.name)
-                .font(.system(size: 16, weight: .semibold))
-                .tracking(-0.16)
-                .foregroundStyle(LibraryV2Theme.primary(colorScheme))
+                .font(LibraryHeadingTypography.tabFont)
+                .tracking(LibraryHeadingTypography.tabTracking)
+                .foregroundStyle(LibraryHeadingTypography.color)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .help(folder.name)
                 .accessibilityAddTraits(.isHeader)
-            Text(LibraryV2BrowsePresentation.folderSummary(itemCount: itemCount, hint: folder.hint))
+            Text(LibraryV2BrowsePresentation.folderSummary(itemCount: inventory.count, totalBytes: inventory.totalBytes, hint: folder.hint))
                 .font(.system(size: 12))
                 .monospacedDigit()
                 .foregroundStyle(LibraryV2Theme.secondary(colorScheme))
@@ -977,12 +990,22 @@ private struct LibraryShellContent: View {
 
     private func selectDestination(_ destination: LibraryDestination) {
         guard destination != navigation.destination else { return }
+        clearDestinationContext()
+        navigation.select(destination)
+    }
+
+    private func openHomeSection(_ destination: LibraryDestination) {
+        let previous = navigation.destination
+        navigation.openHomeSection(destination)
+        if navigation.destination != previous { clearDestinationContext() }
+    }
+
+    private func clearDestinationContext() {
         selectedGenre = nil
         focusedItem = nil
         titleFilter.clear()
         titleFilterFocused = false
         homeOffset = 0
-        navigation.select(destination)
     }
 
     private var contextualActions: some View {
@@ -1011,14 +1034,14 @@ private struct LibraryShellContent: View {
                     .libraryActionCursor()
                     .accessibilityLabel("Back to genres")
             }
-            browseHeading(selectedGenre ?? browseSectionTitle ?? "Videos")
+            browseHeading(selectedGenre ?? browseSectionTitle ?? "Videos", isTabTitle: true)
         }
     }
 
     private var browseContextControls: some View {
         HStack(spacing: LibrarySpacing.controlGap) {
             if showsTitleFilter { titleFilterField }
-            if !displayedVideos.isEmpty || showsTitleFilter { sortMenu }
+            if navigation.destination != .recentlyAdded && (!displayedVideos.isEmpty || showsTitleFilter) { sortMenu }
         }
     }
 
@@ -1098,7 +1121,7 @@ private struct LibraryShellContent: View {
             case .movies: video.kind == "movie"
             case .tvShows: video.kind == "episode"
             case .otherVideos: video.kind == "other"
-            case .genres: selectedGenre.map(video.genres.contains) ?? false
+            case .genres: LibraryV2BrowsePresentation.matchesGenre(selectedGenre, video: video)
             case .needsReview: video.needsReview
             case .folder(let id): video.folderID == id
             case .search:
@@ -1625,9 +1648,15 @@ struct LibraryFolderScanVisit {
 }
 
 enum LibraryV2BrowsePresentation {
-    static let topInset: CGFloat = 16
+    static let topInset = LibrarySpacing.verticalInset
     static func headerGap(for destination: LibraryDestination) -> CGFloat {
         LibrarySpacing.headingGap
+    }
+    static func genreNames(in videos: [LibraryFolderStore.IndexedVideo]) -> [String] {
+        Set(videos.flatMap(\.displayGenres)).sorted()
+    }
+    static func matchesGenre(_ genre: String?, video: LibraryFolderStore.IndexedVideo) -> Bool {
+        genre.map(video.displayGenres.contains) ?? false
     }
     static let searchGuidance = "Try searching by title, folder name, or local filename."
     static let offlineGuidance = "Reconnect the external volume or folder to resume playback."
@@ -1652,8 +1681,27 @@ enum LibraryV2BrowsePresentation {
     static func offlineTitle(folderName: String) -> String { "“\(folderName)” Is Unavailable" }
     static func matchCount(_ count: Int) -> String { "\(count) \(count == 1 ? "match" : "matches")" }
 
-    static func folderSummary(itemCount: Int, hint: LibraryFolderStore.Hint) -> String {
-        "\(itemCount) \(itemCount == 1 ? "item" : "items") · \(hint.title)"
+    static func sizeLabel(_ totalBytes: Int64?) -> String? {
+        totalBytes.flatMap { $0 >= 0 ? ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) : nil }
+    }
+
+    static func folderSummary(itemCount: Int, totalBytes: Int64? = nil, hint: LibraryFolderStore.Hint) -> String {
+        var fields = ["\(itemCount) \(itemCount == 1 ? "item" : "items")"]
+        if let size = sizeLabel(totalBytes) { fields.append(size) }
+        fields.append(hint.title)
+        return fields.joined(separator: " · ")
+    }
+
+    static func settingsFolderSummary(_ inventory: LibraryFolderStore.VideoInventory) -> String {
+        ["\(inventory.count) \(inventory.count == 1 ? "video" : "videos")", sizeLabel(inventory.totalBytes)]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    static func scanSummary(_ report: LibraryFolderStore.ScanReport) -> String {
+        var fields = ["\(report.indexedFiles) videos checked"]
+        if let size = sizeLabel(report.indexedBytes) { fields.append(size) }
+        if report.unavailableFolders > 0 { fields.append("\(report.unavailableFolders) offline") }
+        return fields.joined(separator: " · ")
     }
 
     static func matches(query: String, title: String, showTitle: String?, relativePath: String, folderName: String?) -> Bool {
@@ -1737,7 +1785,7 @@ struct LibraryBrowseScroll<Content: View>: View {
 
 /// A persistent sibling header covers the native scroll's promoted titlebar
 /// area. Its native editors must outlive the empty/results content branch.
-/// Home, Recently Added and details use their own layouts.
+/// Home and details use their own artwork-backed layouts.
 struct LibraryBrowseLayout<Header: View, Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     let spacing: CGFloat

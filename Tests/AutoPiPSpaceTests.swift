@@ -5,6 +5,63 @@ import XCTest
 @testable import Vidp
 
 final class AutoPiPSpaceTests: XCTestCase {
+    func testModalResumeCannotSurviveSystemSleepButFreshModalCanResume() {
+        var power = PlaybackPowerState()
+        let openedWhilePlaying = power.sleepGeneration
+        XCTAssertTrue(power.permitsModalResume(capturedGeneration: openedWhilePlaying))
+        power.systemWillSleep()
+        XCTAssertFalse(power.permitsModalResume(capturedGeneration: openedWhilePlaying))
+        XCTAssertFalse(power.permitsModalResume(capturedGeneration: power.sleepGeneration))
+        power.systemDidWake()
+        XCTAssertFalse(power.permitsModalResume(capturedGeneration: openedWhilePlaying))
+        XCTAssertTrue(power.permitsModalResume(capturedGeneration: power.sleepGeneration))
+        // A display event alone is not system sleep.
+        let fresh = power.sleepGeneration
+        power.displaysDidSleep()
+        power.displaysDidWake()
+        XCTAssertTrue(power.permitsModalResume(capturedGeneration: fresh))
+    }
+
+    func testSleepSuppressesSpaceEventsUntilBothPowerTransitionsHaveEnded() {
+        var power = PlaybackPowerState()
+        XCTAssertFalse(power.suppressAutomaticPiP)
+        power.displaysDidSleep()
+        XCTAssertTrue(power.suppressAutomaticPiP)
+        power.systemWillSleep()
+        XCTAssertTrue(power.systemSleeping)
+        power.displaysDidWake()
+        XCTAssertTrue(power.suppressAutomaticPiP)
+        power.systemDidWake()
+        XCTAssertFalse(power.suppressAutomaticPiP)
+
+        power.systemWillSleep()
+        power.displaysDidSleep()
+        power.systemDidWake()
+        XCTAssertTrue(power.suppressAutomaticPiP)
+        power.displaysDidWake()
+        XCTAssertFalse(power.suppressAutomaticPiP)
+    }
+
+    func testSleepRebasesOcclusionAndResumingAllowsRealNextSpaceDeparture() {
+        var power = PlaybackPowerState()
+        var spaces = AutoPiPSpace(wasOnSpace: true)
+        // The existing early PiP callback may race the sleep notification.
+        XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: !power.suppressAutomaticPiP))
+        power.systemWillSleep()
+        // AppDelegate dismisses automatic PiP, cancels timers and drops the
+        // provisional departure while the system sleeps.
+        spaces = AutoPiPSpace()
+        XCTAssertFalse(spaces.observeVisibility(isVisible: false, canPrepare: !power.suppressAutomaticPiP))
+        XCTAssertEqual(spaces.update(isOnSpace: false, automaticPiPIsOpen: false,
+                                     canOpen: !power.suppressAutomaticPiP), .none)
+        power.systemDidWake()
+        spaces = AutoPiPSpace(wasOnSpace: true)
+        // Wake does not resume playback or open a PiP.
+        XCTAssertEqual(spaces.update(isOnSpace: true, isVisible: true, automaticPiPIsOpen: false, canOpen: false), .none)
+        // After an explicit resume, a real subsequent swipe still works.
+        XCTAssertTrue(spaces.observeVisibility(isVisible: false, canPrepare: !power.suppressAutomaticPiP))
+    }
+
     func testDepartureOpensOnceAndReturnCloses() {
         var space = AutoPiPSpace(wasOnSpace: true)
         XCTAssertEqual(space.update(isOnSpace: false, automaticPiPIsOpen: false, canOpen: true), .open)

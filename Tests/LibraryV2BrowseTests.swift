@@ -285,6 +285,9 @@ final class LibraryV2BrowseTests: XCTestCase {
                 let placeholder = destination == .search ? "Search titles, folders, and filenames" : destination.titleFilterPlaceholder
                 func currentField() throws -> NSTextField { try XCTUnwrap(fields(shell).first { $0.isEditable && $0.placeholderString == placeholder }) }
                 let field = try currentField()
+                if destination == .recentlyAdded {
+                    XCTAssertNil(field.enclosingScrollView, "The Recently Added title filter belongs to the pinned header, not a period grid")
+                }
                 let chromeView = try XCTUnwrap(window.contentView?.superview)
                 let center = field.convert(NSPoint(x: field.bounds.midX, y: field.bounds.midY), to: chromeView.superview)
                 XCTAssertTrue(chromeView.hitTest(center) === field || chromeView.hitTest(center)?.isDescendant(of: field) == true)
@@ -386,7 +389,7 @@ final class LibraryV2BrowseTests: XCTestCase {
 
     @MainActor
     func testFolderAndSearchHeadersUseEqualNativeLayoutGaps() throws {
-        for (destination, hasFeedback) in [(LibraryDestination.folder(42), false), (.folder(42), true), (.search, false)] {
+        for (destination, hasFeedback) in [(LibraryDestination.folder(42), false), (.folder(42), true), (.search, false), (.recentlyAdded, false)] {
             // This is the actual browse layout used by folder and search routes, with
             // fixed synthetic blocks in place of the real header/banner/grid.
             let host = NSHostingView(rootView: LibraryBrowseLayout(spacing: LibraryV2BrowsePresentation.headerGap(for: destination)) {
@@ -420,17 +423,25 @@ final class LibraryV2BrowseTests: XCTestCase {
     }
 
     func testContractCopyAndKnownCounts() {
+        XCTAssertEqual(LibraryHeadingTypography.tabSize, 16)
+        XCTAssertEqual(LibraryHeadingTypography.sectionSize, 18)
+        XCTAssertEqual(LibraryHeadingTypography.tabTracking, -0.16, accuracy: 0.001)
+        XCTAssertEqual(LibraryHeadingTypography.sectionTracking, -0.18, accuracy: 0.001)
         XCTAssertEqual(LibraryV2BrowsePresentation.topInset, 16)
         XCTAssertEqual(LibraryV2BrowsePresentation.headerGap(for: .folder(42)), 16)
         XCTAssertEqual(LibraryV2BrowsePresentation.headerGap(for: .folder(43)), 16)
         XCTAssertEqual(LibraryV2BrowsePresentation.headerGap(for: .search), 16)
         XCTAssertEqual(LibraryV2BrowsePresentation.headerGap(for: .movies), 16)
+        XCTAssertEqual(LibraryV2BrowsePresentation.headerGap(for: .recentlyAdded), 16)
         XCTAssertEqual(LibrarySpacing.sectionGap, 36, "Folder header and scan banner spacing must not change section spacing elsewhere")
         XCTAssertEqual(LibraryV2BrowsePresentation.matchCount(0), "0 matches")
         XCTAssertEqual(LibraryV2BrowsePresentation.matchCount(1), "1 match")
         XCTAssertEqual(LibraryV2BrowsePresentation.matchCount(12), "12 matches")
         XCTAssertEqual(LibraryV2BrowsePresentation.noResultsTitle(query: "Sci-fi"), "No Results for “Sci-fi”")
         XCTAssertEqual(LibraryV2BrowsePresentation.folderSummary(itemCount: 1, hint: .movies), "1 item · Movies")
+        let size = try! XCTUnwrap(LibraryV2BrowsePresentation.sizeLabel(1_000_000_000))
+        XCTAssertEqual(LibraryV2BrowsePresentation.folderSummary(itemCount: 1, totalBytes: 1_000_000_000, hint: .movies), "1 item · \(size) · Movies")
+        XCTAssertEqual(LibraryV2BrowsePresentation.settingsFolderSummary(.init(sizes: [1_000_000_000])), "1 video · \(size)")
         XCTAssertEqual(LibraryV2BrowsePresentation.folderSummary(itemCount: 3, hint: .tv), "3 items · TV Shows")
         XCTAssertEqual(LibraryV2BrowsePresentation.folderSummary(itemCount: 0, hint: .mixed), "0 items · Mixed")
         XCTAssertEqual(LibraryV2BrowsePresentation.offlineTitle(folderName: "Archive"), "“Archive” Is Unavailable")

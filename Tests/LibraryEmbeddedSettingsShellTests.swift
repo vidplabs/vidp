@@ -61,7 +61,7 @@ final class LibraryEmbeddedSettingsShellTests: XCTestCase {
             let scrollOnScreen = window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
             let shellOnScreen = window.convertToScreen(shell.convert(shell.bounds, to: nil))
             let reservedTop = shellOnScreen.maxY - scrollOnScreen.maxY
-            let expectedTop = 52 + (chrome.respectsNativeTopSafeArea ? detail.safeAreaInsets.top : 0)
+            let expectedTop = LibraryEmbeddedSettingsLayout.headerHeight + (chrome.respectsNativeTopSafeArea ? detail.safeAreaInsets.top : 0)
             let effectiveTop = reservedTop + scroll.contentInsets.top
             print("Settings scroll reserve: frame \(reservedTop), native content inset \(scroll.contentInsets.top), expected \(expectedTop), clip \(scroll.contentView.bounds)")
             XCTAssertGreaterThanOrEqual(effectiveTop, expectedTop - 1,
@@ -116,14 +116,14 @@ final class LibraryEmbeddedSettingsShellTests: XCTestCase {
                 // geometry above is unconditional; only compositor-level AX
                 // hit testing is conditional on exposed actual elements.
                 let shellOnScreen = window.convertToScreen(shell.convert(shell.bounds, to: nil))
-                // The exact 52pt toolbar and 28pt footer gear are visible in
+                // The pinned Settings header and 28pt footer gear are visible in
                 // the native bitmap even if the offscreen AX tree is absent.
                 // Hit the interior of those controls through the titlebar's
                 // actual native view hierarchy, independent of AX visibility.
                 let inset: CGFloat = size.width < 900 ? 24 : 40
                 let topSafe = chrome.respectsNativeTopSafeArea ? detail.safeAreaInsets.top : 0
                 let chromeFrame = try XCTUnwrap(window.contentView?.superview)
-                for (name, location) in [("Rescan All", NSPoint(x: shellOnScreen.maxX - inset - 42, y: shellOnScreen.maxY - topSafe - 26)),
+                for (name, location) in [("Rescan All", NSPoint(x: shellOnScreen.maxX - inset - 42, y: shellOnScreen.maxY - topSafe - LibraryEmbeddedSettingsLayout.headerTopInset - LibrarySpacing.compactControlHeight / 2)),
                                          ("Settings gear", NSPoint(x: shellOnScreen.minX + 192, y: shellOnScreen.minY + 22))] {
                     let windowPoint = window.convertPoint(fromScreen: location)
                     let point = chromeFrame.superview?.convert(windowPoint, from: nil) ?? windowPoint

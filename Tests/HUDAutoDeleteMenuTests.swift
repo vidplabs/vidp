@@ -39,7 +39,8 @@ final class HUDAutoDeleteMenuTests: XCTestCase {
         XCTAssertEqual(panel.frame.height, panel.fittedHeight, accuracy: 0.5)
         XCTAssertGreaterThan(panel.fittedHeight, initial.fittedHeight)
         XCTAssertTrue(panel.nextKeyView?.nextKeyView === toggle)
-        XCTAssertEqual(toggle.nextKeyView?.accessibilityLabel(), "Playback speed")
+        XCTAssertEqual(toggle.nextKeyView?.accessibilityLabel(), "Volume Boost")
+        XCTAssertEqual(toggle.nextKeyView?.nextKeyView?.accessibilityLabel(), "Playback speed")
         var requests = 0
         hud.onAutoDeleteToggle = { requests += 1; XCTAssertTrue(hud.isSettingsPopoverOpen) }
         toggle.state = .on
@@ -66,7 +67,8 @@ final class HUDAutoDeleteMenuTests: XCTestCase {
         let hidden = descendants(ineligible).compactMap { $0 as? NSSwitch }
             .first { $0.accessibilityLabel() == "Auto-delete after watching" }
         XCTAssertTrue(hidden == nil || hidden?.isHiddenOrHasHiddenAncestor == true)
-        XCTAssertEqual(ineligible.nextKeyView?.nextKeyView?.accessibilityLabel(), "Playback speed")
+        XCTAssertEqual(ineligible.nextKeyView?.nextKeyView?.accessibilityLabel(), "Volume Boost")
+        XCTAssertEqual(ineligible.nextKeyView?.nextKeyView?.nextKeyView?.accessibilityLabel(), "Playback speed")
     }
 
     @MainActor

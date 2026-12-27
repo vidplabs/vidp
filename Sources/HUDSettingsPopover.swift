@@ -6,7 +6,7 @@ import AppKit
 /// In-window, anchored above the gear. AppKit draws the glass and controls.
 final class HUDSettingsPopover: NSView {
     static let width: CGFloat = 320
-    static let playbackHeight: CGFloat = 105
+    static let playbackHeight: CGFloat = 133
     static let height = playbackHeight + HUDSubtitleSettingsView.visibleHeight
     static let gap: CGFloat = 12
     static let radius: CGFloat = 16
@@ -16,6 +16,7 @@ final class HUDSettingsPopover: NSView {
 
     private let autoPiPSwitch = HUDPointingSwitch()
     private let autoDeleteSwitch = HUDPointingSwitch()
+    private let volumeBoostSwitch = HUDPointingSwitch()
     private let autoDeleteRow = NSStackView()
     private let stack = NSStackView()
     private var autoDeleteRowWidth: NSLayoutConstraint?
@@ -37,6 +38,7 @@ final class HUDSettingsPopover: NSView {
     private let surface: NSView
     var onAutoPiPChange: ((Bool) -> Void)?
     var onAutoDeleteToggle: (() -> Void)?
+    var onVolumeBoostChange: ((Bool) -> Void)?
     var onSpeedChange: ((Double) -> Void)?
     override var acceptsFirstResponder: Bool { true }
 
@@ -108,6 +110,19 @@ final class HUDSettingsPopover: NSView {
         autoDeleteRow.alignment = .centerY
         autoDeleteRow.spacing = Self.spacing
 
+        volumeBoostSwitch.controlSize = .small
+        volumeBoostSwitch.target = self
+        volumeBoostSwitch.action = #selector(volumeBoostChanged)
+        volumeBoostSwitch.setAccessibilityLabel("Volume Boost")
+        volumeBoostSwitch.setAccessibilityHelp("Allows volume up to 200 percent for this video only. Higher levels may distort audio.")
+        volumeBoostSwitch.toolTip = "Allow volume up to 200% for this video only"
+        volumeBoostSwitch.setContentHuggingPriority(.required, for: .horizontal)
+        let boostLabel = NSTextField(labelWithString: "Volume Boost")
+        boostLabel.setAccessibilityHidden(true)
+        let boostRow = NSStackView(views: [boostLabel, NSView(), volumeBoostSwitch])
+        boostRow.alignment = .centerY
+        boostRow.spacing = Self.spacing
+
         let speedLabels = ["0.5x", "1x", "1.25x", "1.5x", "2x"]
         speedControl.segmentCount = speedLabels.count
         speedControl.trackingMode = .selectOne
@@ -122,10 +137,11 @@ final class HUDSettingsPopover: NSView {
         let speedLabel = NSTextField(labelWithString: "Playback speed")
         speedLabel.setAccessibilityHidden(true)
         let pipHeight = max(pipLabel.intrinsicContentSize.height, autoPiPSwitch.intrinsicContentSize.height)
-        baseContentHeight = max(Self.height, ceil(2 * Self.padding + 3 * Self.spacing + pipHeight
+        let boostHeight = max(boostLabel.intrinsicContentSize.height, volumeBoostSwitch.intrinsicContentSize.height)
+        baseContentHeight = max(Self.height, ceil(2 * Self.padding + 4 * Self.spacing + pipHeight + boostHeight
             + speedLabel.intrinsicContentSize.height + speedControl.intrinsicContentSize.height
             + HUDSubtitleSettingsView.visibleHeight - Self.spacing))
-        [pipRow, speedLabel, speedControl, subtitleSettings].forEach { stack.addArrangedSubview($0) }
+        [pipRow, boostRow, speedLabel, speedControl, subtitleSettings].forEach { stack.addArrangedSubview($0) }
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = Self.spacing
@@ -153,6 +169,7 @@ final class HUDSettingsPopover: NSView {
             stack.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -Self.padding),
             stack.bottomAnchor.constraint(lessThanOrEqualTo: document.bottomAnchor, constant: -Self.padding),
             pipRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            boostRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             speedControl.widthAnchor.constraint(equalTo: stack.widthAnchor),
             subtitleSettings.widthAnchor.constraint(equalTo: stack.widthAnchor),
             subtitleSettings.heightAnchor.constraint(equalToConstant: HUDSubtitleSettingsView.visibleHeight - Self.spacing),
@@ -164,7 +181,7 @@ final class HUDSettingsPopover: NSView {
         nextKeyView = autoPiPSwitch
         var controls = [autoPiPSwitch] as [NSView]
         if autoDeleteEnabled != nil { controls.append(autoDeleteSwitch) }
-        controls += [speedControl, subtitleSettings.resetButton] + subtitleSettings.keyboardControls
+        controls += [volumeBoostSwitch, speedControl, subtitleSettings.resetButton] + subtitleSettings.keyboardControls
         for (control, next) in zip(controls, controls.dropFirst() + [autoPiPSwitch]) {
             control.nextKeyView = next
         }
@@ -239,6 +256,12 @@ final class HUDSettingsPopover: NSView {
         autoPiPSwitch.state = enabled ? .on : .off
         subtitleSettings.refresh()
     }
+
+    func updateVolumeBoost(_ enabled: Bool) {
+        volumeBoostSwitch.state = enabled ? .on : .off
+    }
+
+    @objc private func volumeBoostChanged() { onVolumeBoostChange?(volumeBoostSwitch.state == .on) }
 
     func updateSpeed(_ speed: Double) {
         speedControl.selectedSegment = Self.speeds.firstIndex { abs($0 - speed) < 0.0001 } ?? -1

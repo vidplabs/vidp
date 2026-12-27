@@ -11,22 +11,60 @@ import VidpLibrary
 enum LibraryEmbeddedSettingsLayout {
     static let horizontalInset: CGFloat = 40
     static let compactInset: CGFloat = 24
-    static let verticalInset: CGFloat = 24
-    static let sectionGap: CGFloat = 28
+    static let verticalInset = LibrarySpacing.verticalInset
+    static let headerTopInset = LibraryV2BrowsePresentation.topInset
+    static let firstSectionGap = LibraryV2BrowsePresentation.headerGap(for: .settings)
+    static let headerHeight = headerTopInset + LibrarySpacing.compactControlHeight + firstSectionGap
+    static let sectionGap: CGFloat = 24
     static let headingGap: CGFloat = 10
     static let rowHorizontalInset: CGFloat = 16
     static let rowVerticalInset: CGFloat = 12
     static let radius: CGFloat = 12
-    static let folderRowGap: CGFloat = 10
+    static let folderRowGap = headingGap
+    static let metadataGap: CGFloat = 3
+    static let controlGap: CGFloat = 8
+    static let episodeRowGap = controlGap
     static let folderRowHorizontalInset = rowHorizontalInset
     static let folderRowVerticalInset = rowVerticalInset
     static let folderRowMinimumHeight: CGFloat = 48
     static let folderActionSize: CGFloat = 28
-    static let suggestionRowGap: CGFloat = 8
-    static let removeFooterGap: CGFloat = 32
+    static let suggestionRowGap = controlGap
 }
 
 typealias LibrarySettingsLayout = LibraryEmbeddedSettingsLayout
+
+/// Settings content roles are separate from tab/section headings.
+/// Native button, switch and menu chrome remains system-controlled.
+enum LibrarySettingsTextRole: CaseIterable {
+    case subheader, itemTitle, settingLabel, subtitle, information, status
+
+    var size: CGFloat {
+        switch self {
+        case .subheader, .itemTitle, .settingLabel: 13
+        case .subtitle, .information, .status: 12
+        }
+    }
+    var weight: Font.Weight {
+        switch self {
+        case .subheader: .semibold
+        case .itemTitle: .medium
+        default: .regular
+        }
+    }
+    var muted: Bool {
+        switch self {
+        case .subtitle, .information, .status: true
+        default: false
+        }
+    }
+}
+
+extension View {
+    func librarySettingsText(_ role: LibrarySettingsTextRole) -> some View {
+        font(.system(size: role.size, weight: role.weight))
+            .foregroundStyle(role.muted ? Color.secondary : Color.primary)
+    }
+}
 
 /// Preserve native control chrome and its full intrinsic label. Metadata may
 /// wrap/truncate as before, but actionable labels never compete with titles.
@@ -36,8 +74,7 @@ extension View {
     }
 }
 
-/// Same semantic 1pt hairline as the Folder section. A list inserts it
-/// only between distinct logical rows, never before or after the list.
+/// Same semantic 1pt hairline as the Folder section.
 struct LibrarySettingsDivider: View {
     @Environment(\.colorScheme) private var colorScheme
     var body: some View {
@@ -48,12 +85,16 @@ struct LibrarySettingsDivider: View {
 
 struct LibrarySettingsSeparatedRows<Item: Identifiable, Row: View>: View {
     let items: [Item]
+    var subsection = false
     @ViewBuilder let row: (Item) -> Row
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                if index > 0 { LibrarySettingsDivider() }
+                if index > 0 || subsection {
+                    LibrarySettingsDivider()
+                        .padding(.horizontal, subsection ? LibrarySettingsLayout.rowHorizontalInset : 0)
+                }
                 row(item)
             }
         }
@@ -123,6 +164,15 @@ final class LibrarySettingsAppActions: ObservableObject {
     }
 
     static var unavailable: LibrarySettingsAppActions { .init() }
+
+    static func versionLine(version: String?, build: String?) -> String? {
+        let version = version?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let build = build?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !version.isEmpty && !build.isEmpty { return "Version \(version) (Build \(build))" }
+        if !version.isEmpty { return "Version \(version)" }
+        if !build.isEmpty { return "Build \(build)" }
+        return nil
+    }
 }
 
 /// Serialize accepted edits, including callbacks that arrive after a native
@@ -227,9 +277,7 @@ final class LibraryScanActions: ObservableObject {
             let phase: LibraryScopedScanFeedback.Phase
             do {
                 let result = try await store.scan(id, control: handle)
-                let message = result.unavailableFolders > 0
-                    ? "\(result.indexedFiles) videos checked · \(result.unavailableFolders) offline"
-                    : "\(result.indexedFiles) videos checked"
+                let message = LibraryV2BrowsePresentation.scanSummary(result)
                 summary = message
                 phase = result.unavailableFolders > 0 ? .failed(message) : .completed(message)
             } catch {
@@ -369,7 +417,7 @@ final class LibrarySettingsData: ObservableObject {
     @Published private(set) var visibilityLoaded = false
     @Published private(set) var visibilityLoadFailed = false
     @Published private(set) var suggestions: [URL] = []
-    @Published private(set) var counts: [Int64: Int] = [:]
+    @Published private(set) var inventories: [Int64: LibraryFolderStore.VideoInventory] = [:]
     @Published private(set) var counting: Set<Int64> = []
     @Published private(set) var generation = UUID()
     @Published private(set) var initialLoaded = false
@@ -398,20 +446,21 @@ final class LibrarySettingsData: ObservableObject {
             guard generation == token else { return false }
             folders = latest
             let available = latest.filter(\.isAvailable)
-            counts.removeAll()
+            inventories.removeAll()
             counting = Set(available.map(\.id))
             countTask = Task {
-                for folder in available {
-                    guard !Task.isCancelled, token == generation else { return }
-                    let count = try? await store.videoCount(for: folder.id)
-                    guard !Task.isCancelled, token == generation else { return }
-                    counting.remove(folder.id)
-                    counts[folder.id] = count
+                let indexed = try? await store.folderVideoInventories()
+                guard !Task.isCancelled, token == generation else { return }
+                counting.removeAll()
+                if let indexed {
+                    inventories = Dictionary(uniqueKeysWithValues: available.map {
+                        ($0.id, indexed[$0.id] ?? .init(sizes: []))
+                    })
                 }
             }
         } catch {
             guard generation == token else { return false }
-            counts.removeAll()
+            inventories.removeAll()
             counting.removeAll()
             errorMessage = error.localizedDescription
         }
@@ -516,11 +565,12 @@ struct LibraryEmbeddedSettingsPane: View {
     private var classificationOverrides: [LibraryFolderStore.ClassificationOverride] { data.classificationOverrides }
     private var visibilityLoaded: Bool { data.visibilityLoaded }
     private var visibilityLoadFailed: Bool { data.visibilityLoadFailed }
-    private var counts: [Int64: Int] { data.counts }
+    private var inventories: [Int64: LibraryFolderStore.VideoInventory] { data.inventories }
     private var counting: Set<Int64> { data.counting }
     @State private var pendingRemoval: LibraryFolderStore.Folder?
     @State private var dropTarget = false
     @AppStorage(LibraryStartLocation.defaultsKey) private var startLocation = LibraryStartLocation.library
+    @AppStorage(PlaybackOpeningPresentation.defaultsKey) private var openVideosInFullscreen = false
     @AppStorage(LibraryPlaybackRequest.folderPlaylistDefaultsKey) private var automaticFolderPlaylists = false
     private var busy: Bool { edits.isBusy || scanner.isAutoDeleteExecuting }
 
@@ -531,7 +581,7 @@ struct LibraryEmbeddedSettingsPane: View {
                 .accessibilityIdentifier("library-settings-form")
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, contentInset)
-                .padding(.vertical, LibraryEmbeddedSettingsLayout.verticalInset)
+                .padding(.bottom, LibraryEmbeddedSettingsLayout.verticalInset)
         }
         .scrollBounceBehavior(.basedOnSize)
         .background { LibraryV2Theme.canvas(colorScheme) }
@@ -574,32 +624,25 @@ struct LibraryEmbeddedSettingsPane: View {
             if !eligibleSuggestions.isEmpty { suggestedSection }
             autoDeleteSection
             hiddenAndIgnoredSection
-            VStack(alignment: .leading, spacing: LibraryEmbeddedSettingsLayout.sectionGap) {
-                separator
-                appAndSupportSection
+            separator
+            appAndSupportSection
+            separator
+            HStack(spacing: LibrarySettingsLayout.controlGap) {
+                Text("Remove Vidp").librarySettingsText(.settingLabel)
+                Spacer()
+                Button("Remove Vidp…", action: appActions.removeApp)
+                    .librarySettingsIntrinsicControl()
+                    .disabled(!appActions.canManageAppBundle || busy)
             }
-            VStack(alignment: .leading, spacing: LibraryEmbeddedSettingsLayout.removeFooterGap) {
-                separator
-                HStack {
-                    Text("Remove Vidp")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(LibraryV2Theme.secondary(colorScheme))
-                    Spacer()
-                    Button("Remove Vidp…", action: appActions.removeApp)
-                        .librarySettingsIntrinsicControl()
-                        .disabled(!appActions.canManageAppBundle || busy)
-                }
-            }
-            .padding(.top, LibraryEmbeddedSettingsLayout.removeFooterGap - LibraryEmbeddedSettingsLayout.sectionGap)
         }
     }
 
     private func section<Rows: View>(_ title: String, @ViewBuilder rows: () -> Rows) -> some View {
         VStack(alignment: .leading, spacing: LibraryEmbeddedSettingsLayout.headingGap) {
             Text(title)
-                .font(.system(size: 18, weight: .semibold))
-                .tracking(-0.18)
-                .foregroundStyle(LibraryV2Theme.primary(colorScheme))
+                .font(LibraryHeadingTypography.sectionFont)
+                .tracking(LibraryHeadingTypography.sectionTracking)
+                .foregroundStyle(LibraryHeadingTypography.color)
                 .accessibilityAddTraits(.isHeader)
             VStack(alignment: .leading, spacing: 0, content: rows)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -624,8 +667,8 @@ struct LibraryEmbeddedSettingsPane: View {
     private var generalSection: some View {
         section("General") {
             paddedRow {
-                HStack {
-                    Text("Start in")
+                HStack(spacing: LibrarySettingsLayout.controlGap) {
+                    Text("Start in").librarySettingsText(.settingLabel)
                     Spacer(minLength: 8)
                     LibrarySettingsSelectionMenu(title: "Start in",
                         valueTitle: startLocation == .library ? "Library Home" : "Player",
@@ -637,16 +680,30 @@ struct LibraryEmbeddedSettingsPane: View {
             }
             separator
             paddedRow {
-                Toggle("Automatic folder playlists", isOn: $automaticFolderPlaylists)
+                Toggle(isOn: $openVideosInFullscreen) {
+                    Text("Open videos in fullscreen").librarySettingsText(.settingLabel)
+                }
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .libraryActionCursor()
+                .disabled(busy)
+                .help("Open newly selected videos in fullscreen. Playlist changes retain the current view.")
+            }
+            separator
+            paddedRow {
+                Toggle(isOn: $automaticFolderPlaylists) {
+                    Text("Automatic folder playlists").librarySettingsText(.settingLabel)
+                }
                     .toggleStyle(.switch)
                     .controlSize(.mini)
+                    .libraryActionCursor()
                     .disabled(busy)
                     .help("Play neighboring files when opening a movie or other video from the Library. TV series always follow episode order.")
             }
             separator
             paddedRow {
-                HStack {
-                    Text("Default video player")
+                HStack(spacing: LibrarySettingsLayout.controlGap) {
+                    Text("Default video player").librarySettingsText(.settingLabel)
                     Spacer()
                     Button("Make Default Player", action: appActions.makeDefaultPlayer)
                         .librarySettingsIntrinsicControl()
@@ -659,14 +716,12 @@ struct LibraryEmbeddedSettingsPane: View {
     private var foldersSection: some View {
         section("Folders") {
             paddedRow {
-                Text("Vidp only looks in folders you add. Removing a folder doesn’t delete its files or playback history.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(LibraryV2Theme.secondary(colorScheme))
+                Text("Vidp only looks in folders you add. Removing a folder doesn’t delete its files or playback history.").librarySettingsText(.information)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if folders.isEmpty {
                 separator
-                paddedRow { Text("No folders added").foregroundStyle(.secondary) }
+                paddedRow { Text("No folders added").librarySettingsText(.status) }
             }
             ForEach(folders) { folder in
                 separator
@@ -674,10 +729,10 @@ struct LibraryEmbeddedSettingsPane: View {
             }
             separator
             paddedRow {
-                HStack {
+                HStack(spacing: LibrarySettingsLayout.controlGap) {
                     Button("Add Folder…") { chooseFolders() }
                         .librarySettingsIntrinsicControl().disabled(busy)
-                    Text("or drop folders here").foregroundStyle(.secondary)
+                    Text("or drop folders here").librarySettingsText(.information)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                     if busy {
@@ -690,7 +745,7 @@ struct LibraryEmbeddedSettingsPane: View {
                 separator
                 paddedRow {
                     Text(scanner.isScanning ? (scanner.isPaused ? "Scan paused" : "Scanning Library…") : (scanner.summary ?? ""))
-                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                        .librarySettingsText(.status)
                 }
             }
         }
@@ -709,10 +764,10 @@ struct LibraryEmbeddedSettingsPane: View {
             if compact {
                 VStack(alignment: .leading, spacing: LibraryEmbeddedSettingsLayout.headingGap) {
                     folderDetails(folder)
-                    HStack { folderControls(folder); Spacer(minLength: 0) }
+                    HStack(spacing: LibrarySettingsLayout.controlGap) { folderControls(folder); Spacer(minLength: 0) }
                 }
             } else {
-                HStack(alignment: .center, spacing: 8) {
+                HStack(alignment: .center, spacing: LibrarySettingsLayout.controlGap) {
                     folderDetails(folder)
                     Spacer(minLength: 8)
                     folderControls(folder)
@@ -723,20 +778,20 @@ struct LibraryEmbeddedSettingsPane: View {
     }
 
     private func folderDetails(_ folder: LibraryFolderStore.Folder) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(folder.name).font(.system(size: 13, weight: .medium))
+        VStack(alignment: .leading, spacing: LibrarySettingsLayout.metadataGap) {
+            Text(folder.name).librarySettingsText(.itemTitle)
                 .lineLimit(1).help(folder.name)
-            Text(folder.path).font(.system(size: 12)).foregroundStyle(.secondary)
+            Text(folder.path).librarySettingsText(.subtitle)
                 .lineLimit(1).truncationMode(.middle).help(folder.path)
             if let status = status(for: folder) {
-                Text(status).font(.system(size: 12)).monospacedDigit().foregroundStyle(.secondary)
+                Text(status).librarySettingsText(.status)
             }
         }
     }
 
     private func folderControls(_ folder: LibraryFolderStore.Folder) -> some View {
-        HStack(spacing: 8) {
-            Text("Contains")
+        HStack(spacing: LibrarySettingsLayout.controlGap) {
+            Text("Contains").librarySettingsText(.settingLabel)
             LibrarySettingsSelectionMenu(title: "Content type for \(folder.name)",
                 valueTitle: folder.hint.title, selection: Binding(
                 get: { folder.hint },
@@ -775,8 +830,8 @@ struct LibraryEmbeddedSettingsPane: View {
             ForEach(suggestions, id: \.path) { url in
                 if url.path != suggestions.first?.path { separator }
                 paddedRow {
-                    HStack {
-                        Label(url.lastPathComponent, systemImage: "folder")
+                    HStack(spacing: LibrarySettingsLayout.controlGap) {
+                        Label(url.lastPathComponent, systemImage: "folder").librarySettingsText(.itemTitle)
                         Spacer()
                         Button("Add") { add([url]) }
                             .librarySettingsIntrinsicControl()
@@ -786,7 +841,7 @@ struct LibraryEmbeddedSettingsPane: View {
                 }
             }
             separator
-            paddedRow { Text("Vidp counts videos after you choose a folder.").font(.caption).foregroundStyle(.secondary) }
+            paddedRow { Text("Vidp counts videos after you choose a folder.").librarySettingsText(.information) }
         }
     }
 
@@ -817,13 +872,13 @@ struct LibraryEmbeddedSettingsPane: View {
     private var appAndSupportSection: some View {
         section("App & Support") {
             paddedRow {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("About Vidp").font(.system(size: 13, weight: .medium))
-                    if let version = appActions.version, !version.isEmpty { Text("Version \(version)").font(.system(size: 12)).foregroundStyle(.secondary) }
-                    if let build = appActions.build, !build.isEmpty { Text("Build \(build)").font(.system(size: 12)).foregroundStyle(.secondary) }
-                    if let copyright = appActions.copyright, !copyright.isEmpty { Text(copyright).font(.system(size: 12)).foregroundStyle(.secondary) }
-                    Text("Licensed under GPL-3.0-or-later. Vidp comes with no warranty.")
-                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: LibrarySettingsLayout.metadataGap) {
+                    Text("About Vidp").librarySettingsText(.itemTitle)
+                    if let versionLine = LibrarySettingsAppActions.versionLine(version: appActions.version, build: appActions.build) {
+                        Text(versionLine).librarySettingsText(.subtitle)
+                    }
+                    if let copyright = appActions.copyright, !copyright.isEmpty { Text(copyright).librarySettingsText(.subtitle) }
+                    Text("Licensed under GPL-3.0-or-later. Vidp comes with no warranty.").librarySettingsText(.information)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -840,8 +895,8 @@ struct LibraryEmbeddedSettingsPane: View {
 
     private func commandRow(_ title: String, button: String, enabled: Bool = true,
                             action: @escaping () -> Void) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            Text(title)
+        HStack(alignment: .center, spacing: LibrarySettingsLayout.controlGap) {
+            Text(title).librarySettingsText(.settingLabel)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
             // Native button intrinsic sizes preserve the entire action label
@@ -871,9 +926,7 @@ struct LibraryEmbeddedSettingsPane: View {
         section("Hidden & Ignored") {
             VStack(alignment: .leading, spacing: LibrarySettingsLayout.folderRowGap) {
                 paddedRow {
-                    Text("Items removed from library or files excluded from rescans")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                    Text("Items removed from library or files excluded from rescans").librarySettingsText(.information)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
@@ -883,23 +936,23 @@ struct LibraryEmbeddedSettingsPane: View {
                             .accessibilityLabel("Loading hidden and ignored items")
                     }
                 } else if visibilityLoadFailed {
-                    paddedRow { Text("Could not load hidden and ignored items.").font(.system(size: 12)).foregroundStyle(.secondary) }
+                    paddedRow { Text("Could not load hidden and ignored items.").librarySettingsText(.status) }
                 } else if hiddenEntries.isEmpty && ignoredEntries.isEmpty && classificationOverrides.isEmpty {
-                    paddedRow { Text("No hidden, ignored, or overridden items.").font(.system(size: 12)).foregroundStyle(.secondary) }
+                    paddedRow { Text("No hidden, ignored, or overridden items.").librarySettingsText(.status) }
                 } else {
                     if !hiddenEntries.isEmpty {
                         visibilityHeading("Hidden")
-                        LibrarySettingsSeparatedRows(items: hiddenEntries) { entry in visibilityRow(entry) }
+                        LibrarySettingsSeparatedRows(items: hiddenEntries, subsection: true) { entry in visibilityRow(entry) }
                     }
                     if !ignoredEntries.isEmpty {
                         if !hiddenEntries.isEmpty { Divider() }
                         visibilityHeading("Ignored")
-                        LibrarySettingsSeparatedRows(items: ignoredEntries) { entry in visibilityRow(entry) }
+                        LibrarySettingsSeparatedRows(items: ignoredEntries, subsection: true) { entry in visibilityRow(entry) }
                     }
                     if !classificationOverrides.isEmpty {
                         if !hiddenEntries.isEmpty || !ignoredEntries.isEmpty { Divider() }
                         visibilityHeading("Other Videos")
-                        LibrarySettingsSeparatedRows(items: classificationOverrides) { entry in
+                        LibrarySettingsSeparatedRows(items: classificationOverrides, subsection: true) { entry in
                             restorationRow(title: entry.title,
                                            subtitle: "\(entry.fileCount) \(entry.fileCount == 1 ? "file" : "files")",
                                            actionTitle: "Reset") {
@@ -915,7 +968,7 @@ struct LibraryEmbeddedSettingsPane: View {
 
     private func visibilityHeading(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 13, weight: .semibold))
+            .librarySettingsText(.subheader)
             .accessibilityAddTraits(.isHeader)
             .padding(.horizontal, LibraryEmbeddedSettingsLayout.rowHorizontalInset)
     }
@@ -948,18 +1001,16 @@ struct LibraryEmbeddedSettingsPane: View {
 
     private func restorationRow(title: String, subtitle: String?, actionTitle: String,
                                 action: @escaping () -> Void) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            VStack(alignment: .leading, spacing: 3) {
+        HStack(alignment: .center, spacing: LibrarySettingsLayout.controlGap) {
+            VStack(alignment: .leading, spacing: LibrarySettingsLayout.metadataGap) {
                 Text(title)
-                    .font(.system(size: 13, weight: .medium))
+                    .librarySettingsText(.itemTitle)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .help(title)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                        .librarySettingsText(.subtitle)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .help(subtitle)
@@ -978,8 +1029,8 @@ struct LibraryEmbeddedSettingsPane: View {
 
     private func status(for folder: LibraryFolderStore.Folder) -> String? {
         guard folder.isAvailable else { return "Offline" }
-        if let count = counts[folder.id] {
-            return "\(count) \(count == 1 ? "video" : "videos")"
+        if let inventory = inventories[folder.id] {
+            return LibraryV2BrowsePresentation.settingsFolderSummary(inventory)
         }
         if counting.contains(folder.id) { return "Counting videos…" }
         return nil
@@ -1102,27 +1153,26 @@ struct LibraryAutoDeleteMasterControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: LibrarySettingsLayout.folderRowGap) {
-            Toggle("Enable Auto-delete after watching", isOn: Binding(
+            Toggle(isOn: Binding(
                 get: { enabled },
                 set: { value in
                     guard !controlsDisabled, enabled != value else { return }
                     requestMasterChange(value)
                 }
-            ))
+            )) {
+                Text("Enable Auto-delete after watching").librarySettingsText(.settingLabel)
+            }
             .toggleStyle(.switch)
             .controlSize(.mini)
+            .libraryActionCursor()
             .disabled(controlsDisabled)
             .accessibilityLabel("Enable Auto-delete after watching")
 
-            Text("Permanently deletes opted-in watched files. No Trash or Undo. Turning off cancels all rules and pending deletions.")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+            Text("Permanently deletes opted-in watched files. No Trash or Undo. Turning off cancels all rules and pending deletions.").librarySettingsText(.information)
                 .fixedSize(horizontal: false, vertical: true)
 
             if loadFailed {
-                Text("Could not refresh auto-delete settings.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                Text("Could not refresh auto-delete settings.").librarySettingsText(.status)
             }
 
             // The default-off state stays compact. Timing controls become
@@ -1155,12 +1205,10 @@ struct LibraryAutoDeleteMasterControls: View {
                     .disabled(defaultsDisabled)
                 }
 
-                Text("Defaults apply to future eligibility. Existing eligible pending due dates do not move earlier.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                Text("Defaults apply to future eligibility. Existing eligible pending due dates do not move earlier.").librarySettingsText(.information)
                     .fixedSize(horizontal: false, vertical: true)
 
-                HStack {
+                HStack(spacing: LibrarySettingsLayout.controlGap) {
                     Spacer(minLength: 0)
                     Button("Apply defaults") {
                         guard !defaultsDisabled, changedDefaults,
@@ -1183,12 +1231,12 @@ struct LibraryAutoDeleteMasterControls: View {
     private func timingRow<Control: View>(_ title: String, @ViewBuilder control: () -> Control) -> some View {
         if compact {
             VStack(alignment: .leading, spacing: LibraryEmbeddedSettingsLayout.headingGap) {
-                Text(title)
+                Text(title).librarySettingsText(.settingLabel)
                 control()
             }
         } else {
-            HStack(spacing: 8) {
-                Text(title)
+            HStack(spacing: LibrarySettingsLayout.controlGap) {
+                Text(title).librarySettingsText(.settingLabel)
                 control()
             }
         }
@@ -1276,22 +1324,18 @@ struct LibraryAutoDeleteSettingsSection: View {
             VStack(alignment: .leading, spacing: LibrarySettingsLayout.folderRowGap) {
                 VStack(alignment: .leading, spacing: LibrarySettingsLayout.folderRowGap) {
                     Text("Rules and pending deletions")
-                        .font(.system(size: 13, weight: .semibold))
+                        .librarySettingsText(.subheader)
                         .accessibilityAddTraits(.isHeader)
-                    Text("Pending deletions show their due time or hold status. Canceling a movie also disables its rule. Canceling an individual episode leaves the series rule enabled; Disable rule cancels all its pending episodes.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                    Text("Pending deletions show their due time or hold status. Canceling a movie also disables its rule. Canceling an individual episode leaves the series rule enabled; Disable rule cancels all its pending episodes.").librarySettingsText(.information)
                         .fixedSize(horizontal: false, vertical: true)
                     if loadFailed {
-                        Text("Could not refresh auto-delete entries.")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
+                        Text("Could not refresh auto-delete entries.").librarySettingsText(.status)
                     }
                 }
                 .padding(.horizontal, LibrarySettingsLayout.folderRowHorizontalInset)
 
-                LibrarySettingsSeparatedRows(items: Self.groupedEntries(entries)) { group in
-                    VStack(alignment: .leading, spacing: 6) {
+                LibrarySettingsSeparatedRows(items: Self.groupedEntries(entries), subsection: true) { group in
+                    VStack(alignment: .leading, spacing: LibrarySettingsLayout.episodeRowGap) {
                         if let rule = group.rule, let pending = group.combinedMoviePending {
                             entryRow(rule, title: rule.title, combinedPending: pending)
                         } else {
@@ -1300,7 +1344,7 @@ struct LibraryAutoDeleteSettingsSection: View {
                             }
                             ForEach(group.pending) { pending in
                                 entryRow(pending, title: group.pendingTitle(for: pending))
-                                    .padding(.leading, group.rule != nil && pending.episodeLabel != nil ? 12 : 0)
+                                    .padding(.top, group.rule != nil && pending.episodeLabel != nil && pending.id == group.pending.first?.id ? LibrarySettingsLayout.headingGap - LibrarySettingsLayout.episodeRowGap : 0)
                             }
                         }
                     }
@@ -1316,11 +1360,11 @@ struct LibraryAutoDeleteSettingsSection: View {
     private func entryRow(_ entry: LibraryAutoDeleteEntry, title: String?, showAction: Bool = true,
                           combinedPending: LibraryAutoDeleteEntry? = nil) -> some View {
         let action = combinedPending ?? entry
-        return HStack(alignment: .center, spacing: 8) {
-            VStack(alignment: .leading, spacing: 3) {
+        return HStack(alignment: .center, spacing: LibrarySettingsLayout.controlGap) {
+            VStack(alignment: .leading, spacing: LibrarySettingsLayout.metadataGap) {
                 if let title {
                     Text(title)
-                        .font(.system(size: entry.isRule ? 13 : 12, weight: .medium))
+                        .librarySettingsText(.itemTitle)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .help(entry.title)
@@ -1329,22 +1373,19 @@ struct LibraryAutoDeleteSettingsSection: View {
                 // row only repeats it when no parent header is available.
                 if title != nil, let location = Self.movieLocation(for: entry) {
                     Text(location)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                        .librarySettingsText(.subtitle)
                         .fixedSize(horizontal: false, vertical: true)
                         .help(location)
                 }
                 if !entry.detail.isEmpty {
                     Text(entry.detail)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                        .librarySettingsText(entry.isRule ? .information : .status)
                         .fixedSize(horizontal: false, vertical: true)
                         .help(entry.detail)
                 }
                 if let pending = combinedPending, !pending.detail.isEmpty {
                     Text(pending.detail)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                        .librarySettingsText(.status)
                         .fixedSize(horizontal: false, vertical: true)
                         .help(pending.detail)
                 }

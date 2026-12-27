@@ -1970,6 +1970,39 @@ public actor LibraryFolderStore {
         }
     }
 
+    public struct VideoInventory: Equatable, Sendable {
+        public let count: Int
+        public let totalBytes: Int64?
+
+        public init(sizes: [Int64?]) {
+            count = sizes.count
+            var total: Int64 = 0
+            for size in sizes {
+                guard let size, size >= 0 else { totalBytes = nil; return }
+                let sum = total.addingReportingOverflow(size)
+                guard !sum.overflow else { totalBytes = nil; return }
+                total = sum.partialValue
+            }
+            totalBytes = total
+        }
+    }
+
+    /// Count the same visible, indexed files shown by the Folder destination.
+    /// This is one inexpensive index read, not an additional filesystem walk.
+    public func folderVideoInventories() async throws -> [Int64: VideoInventory] {
+        try await pool().read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT m.folder_id, m.size FROM media_file m
+                JOIN library_folder f ON f.id = m.folder_id
+                LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
+                WHERE \(LibraryManualClassificationStore.eligibleMembership)
+                  AND m.state IN ('present', 'offline')
+                """)
+            return Dictionary(grouping: rows, by: { $0["folder_id"] as Int64 })
+                .mapValues { VideoInventory(sizes: $0.map { $0["size"] as Int64? }) }
+        }
+    }
+
     public func videoCount(for id: Int64) async throws -> Int {
         let saved = try await pool().read { db -> (Grant, String?, [String: Data])? in
             guard let row = try Row.fetchOne(db, sql: """
@@ -2038,6 +2071,7 @@ public actor LibraryFolderStore {
 
     public struct ScanReport: Sendable {
         public let indexedFiles: Int
+        public let indexedBytes: Int64?
         public let unavailableFolders: Int
     }
 
@@ -2090,7 +2124,7 @@ public actor LibraryFolderStore {
             try Self.invalidateAutoDeleteAfterIndexMutation(in: db)
             return report
         }
-        return ScanReport(indexedFiles: report.indexed, unavailableFolders: report.unreachable)
+        return ScanReport(indexedFiles: report.indexed, indexedBytes: report.indexedBytes, unavailableFolders: report.unreachable)
     }
 
     private struct ScanInput: Sendable {

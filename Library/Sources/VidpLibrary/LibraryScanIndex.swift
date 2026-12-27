@@ -13,6 +13,7 @@ enum LibraryScanIndex {
 
     struct Report: Sendable {
         var indexed = 0
+        var indexedBytes: Int64? = 0
         var unreachable = 0
     }
 
@@ -463,11 +464,16 @@ enum LibraryScanIndex {
         let hiddenByPath: [Path: Data] = Dictionary(uniqueKeysWithValues: hiddenRows.map {
             (Path(folder: $0["folder_id"], relative: $0["rel_path"]), $0["fingerprint"])
         })
-        report.indexed = currentByAbsolute.values.filter { observations in
-            observations.contains { observation in
-                hiddenByPath[observation.path] != observation.file.fingerprint
-            }
-        }.count
+        let checkedSizes: [Int64?] = currentByAbsolute.values.compactMap { observations in
+            let visible = observations.filter { hiddenByPath[$0.path] != $0.file.fingerprint }
+            guard let first = visible.first else { return nil }
+            // Overlapping roots count once; conflicting observations cannot
+            // produce a misleading byte total.
+            return .some(visible.allSatisfy { $0.file.size == first.file.size } ? first.file.size : nil)
+        }
+        let checkedInventory = LibraryFolderStore.VideoInventory(sizes: checkedSizes)
+        report.indexed = checkedInventory.count
+        report.indexedBytes = checkedInventory.totalBytes
 
         for old in previous where scanned.contains(old.path.folder)
             && !listedPaths.contains(old.path) && !reused.contains(old.id) && old.state != "ignored"

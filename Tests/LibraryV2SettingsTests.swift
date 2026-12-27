@@ -11,12 +11,39 @@ final class LibraryV2SettingsTests: XCTestCase {
     func testExactEmbeddedSettingsMeasurements() {
         XCTAssertEqual(LibraryEmbeddedSettingsLayout.horizontalInset, 40)
         XCTAssertEqual(LibraryEmbeddedSettingsLayout.compactInset, 24)
-        XCTAssertEqual(LibraryEmbeddedSettingsLayout.verticalInset, 24)
-        XCTAssertEqual(LibraryEmbeddedSettingsLayout.sectionGap, 28)
+        XCTAssertEqual(LibraryEmbeddedSettingsLayout.verticalInset, 16)
+        XCTAssertEqual(LibraryEmbeddedSettingsLayout.verticalInset, LibrarySpacing.verticalInset)
+        XCTAssertEqual(LibraryEmbeddedSettingsLayout.sectionGap, 24)
+        XCTAssertEqual(LibraryEmbeddedSettingsLayout.headerTopInset, 16)
+        XCTAssertEqual(LibraryEmbeddedSettingsLayout.firstSectionGap, 16)
+        XCTAssertEqual(LibraryEmbeddedSettingsLayout.headerHeight, 56)
         XCTAssertEqual(LibraryEmbeddedSettingsLayout.headingGap, 10)
         XCTAssertEqual(LibraryEmbeddedSettingsLayout.rowHorizontalInset, 16)
         XCTAssertEqual(LibraryEmbeddedSettingsLayout.rowVerticalInset, 12)
         XCTAssertEqual(LibraryEmbeddedSettingsLayout.radius, 12)
+    }
+
+    @MainActor
+    func testAboutVersionAndBuildShareOneLine() {
+        XCTAssertEqual(LibrarySettingsAppActions.versionLine(version: "0.23.0", build: "123"), "Version 0.23.0 (Build 123)")
+        XCTAssertEqual(LibrarySettingsAppActions.versionLine(version: "0.23.0", build: nil), "Version 0.23.0")
+        XCTAssertEqual(LibrarySettingsAppActions.versionLine(version: nil, build: "123"), "Build 123")
+        XCTAssertNil(LibrarySettingsAppActions.versionLine(version: "", build: nil))
+    }
+
+    func testSettingsContentTypographyRoles() {
+        for role: LibrarySettingsTextRole in [.subheader, .itemTitle, .settingLabel] {
+            XCTAssertEqual(role.size, 13)
+            XCTAssertFalse(role.muted)
+        }
+        for role: LibrarySettingsTextRole in [.subtitle, .information, .status] {
+            XCTAssertEqual(role.size, 12)
+            XCTAssertTrue(role.muted)
+            XCTAssertEqual(role.weight, .regular)
+        }
+        XCTAssertEqual(LibrarySettingsTextRole.subheader.weight, .semibold)
+        XCTAssertEqual(LibrarySettingsTextRole.itemTitle.weight, .medium)
+        XCTAssertEqual(LibrarySettingsTextRole.settingLabel.weight, .regular)
     }
 
     @MainActor
@@ -76,7 +103,7 @@ final class LibraryV2SettingsTests: XCTestCase {
         XCTAssertNil(feedback(b))
         try await settle(revision: 1)
         XCTAssertEqual(feedback(a)?.id, firstRequest)
-        XCTAssertEqual(feedback(a)?.phase, .completed("1 videos checked"))
+        XCTAssertEqual(feedback(a)?.phase, .completed("1 videos checked · \(try XCTUnwrap(LibraryV2BrowsePresentation.sizeLabel(1_100_001)))"))
         XCTAssertNil(feedback(b))
         try await assertCounts()
         visit.select(nil)
@@ -108,7 +135,7 @@ final class LibraryV2SettingsTests: XCTestCase {
         XCTAssertNil(feedback(a))
         XCTAssertEqual(feedback(b)?.phase, .scanning)
         try await settle(revision: 4)
-        XCTAssertEqual(feedback(b)?.phase, .completed("2 videos checked"))
+        XCTAssertEqual(feedback(b)?.phase, .completed("2 videos checked · \(try XCTUnwrap(LibraryV2BrowsePresentation.sizeLabel(2_200_005)))"))
         visit.select(a)
         visit.select(b)
         XCTAssertNil(feedback(b))
@@ -298,6 +325,27 @@ final class LibraryV2SettingsTests: XCTestCase {
                 }
             }
             XCTAssertEqual(redBands, count)
+        }
+    }
+
+    @MainActor
+    func testSubsectionSeparatorsIncludeFirstRowAndRespectContentInset() throws {
+        struct FixtureRow: Identifiable { let id: Int }
+        let items = [FixtureRow(id: 1), FixtureRow(id: 2)]
+        let host = NSHostingView(rootView: LibrarySettingsSeparatedRows(items: items, subsection: true) { _ in
+            Color.red.frame(height: 20)
+        }.frame(width: 200).background(Color.black).environment(\.colorScheme, .dark))
+        host.frame.size = host.fittingSize
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(host.fittingSize.height, 42, accuracy: 0.5)
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let scale = CGFloat(bitmap.pixelsWide) / 200
+        // A leading and internal line, inset 16pt from each edge.
+        for y in [0, Int(21 * scale)] {
+            let center = try XCTUnwrap(bitmap.colorAt(x: Int(100 * scale), y: y)?.usingColorSpace(.deviceRGB))
+            let edge = try XCTUnwrap(bitmap.colorAt(x: Int(8 * scale), y: y)?.usingColorSpace(.deviceRGB))
+            XCTAssertGreaterThan(center.redComponent, edge.redComponent + 0.025)
         }
     }
 
