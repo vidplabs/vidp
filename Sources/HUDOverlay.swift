@@ -7,6 +7,20 @@ import QuartzCore
 
 // MARK: - HUD Overlay
 
+/// A scrub may resume only the playback it temporarily paused. System
+/// sleep or a changed file invalidates that intent even if tracking ends later.
+struct HUDScrubResumeIntent {
+    private var shouldResume = false
+
+    mutating func begin(wasPlaying: Bool) { shouldResume = wasPlaying }
+    mutating func invalidate() { shouldResume = false }
+    mutating func takeResume() -> Bool {
+        let resume = shouldResume
+        invalidate()
+        return resume
+    }
+}
+
 /// Slider that reports when a scrub gesture begins and ends so the HUD can
 /// pause on hold and resume on release.
 final class ScrubSlider: HUDPointingSlider {
@@ -234,7 +248,7 @@ final class HUDOverlayView: NSView {
     private var progressBar: ScrubSlider!
     private var wasHidden = false
     private var isScrubbing = false
-    private var wasPlayingBeforeScrub = false
+    private var scrubResumeIntent = HUDScrubResumeIntent()
     private var controlSurfaces: [HUDControlSurface] = []
     private var smoothTimer: Timer?
     // mpv_command blocks the main thread; seeking on every mouseMove stalls the
@@ -1180,8 +1194,9 @@ final class HUDOverlayView: NSView {
         isScrubbing = true
         smoothTimer?.invalidate()
         smoothTimer = nil
-        wasPlayingBeforeScrub = !(pv.boolProperty("pause") ?? false)
-        if wasPlayingBeforeScrub { pv.cyclePause() }
+        let wasPlaying = pv.boolProperty("pause") == false
+        scrubResumeIntent.begin(wasPlaying: wasPlaying)
+        if wasPlaying { pv.pause() }
         // Sync the slider to the click position immediately so the jump is
         // instant rather than waiting for the next updateDisplay().
         let duration = pv.doubleProperty("duration") ?? 0
@@ -1189,15 +1204,18 @@ final class HUDOverlayView: NSView {
         if duration > 0 { progressBar.doubleValue = pos / duration }
     }
 
+    func invalidatePendingScrubResume() {
+        scrubResumeIntent.invalidate()
+    }
+
     private func scrubEnded() {
         if let target = pendingSeek {
             pendingSeek = nil
             if target.isFinite { playerView?.seekAbsolute(target) }
         }
-        if wasPlayingBeforeScrub {
+        if scrubResumeIntent.takeResume() {
             playerView?.unpause()
         }
-        wasPlayingBeforeScrub = false
         isScrubbing = false
         onScrubEnded?()
     }
@@ -1480,6 +1498,7 @@ final class HUDOverlayView: NSView {
         }
         needsLayout = true
         if !loaded {
+            invalidatePendingScrubResume()
             autoDeleteEnabled = nil
             playbackFeedback.dismiss()
             stateFeedback.dismiss()

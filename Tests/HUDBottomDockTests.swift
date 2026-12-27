@@ -123,6 +123,23 @@ final class HUDBottomDockTests: XCTestCase {
         }
     }
 
+    func testSleepInvalidatesScrubResumeWithoutChangingNormalScrubs() {
+        var intent = HUDScrubResumeIntent()
+        intent.begin(wasPlaying: true)
+        intent.invalidate() // sleep while slider tracking is held
+        XCTAssertFalse(intent.takeResume()) // mouse release after wake
+        XCTAssertFalse(intent.takeResume()) // duplicate late release
+
+        intent.begin(wasPlaying: true)
+        XCTAssertTrue(intent.takeResume()) // fresh scrub resumes normally
+        XCTAssertFalse(intent.takeResume())
+        intent.begin(wasPlaying: false)
+        XCTAssertFalse(intent.takeResume()) // already paused stays paused
+        intent.begin(wasPlaying: true)
+        intent.invalidate() // previous file's late mouse-up
+        XCTAssertFalse(intent.takeResume())
+    }
+
     func testVolumeBoostDoesNotCarryExtraGainIntoNextVideo() {
         var policy = PlayerVolumePolicy()
         XCTAssertEqual(policy.clamped(150), 100)

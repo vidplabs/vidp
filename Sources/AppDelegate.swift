@@ -771,7 +771,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
 
     private func pausePlaybackForSleep() {
         guard currentFilePath != nil else { return }
-        // A pending fullscreen transition must never unpause sleeping media.
+        // Neither fullscreen nor a held scrub may resume sleeping media.
+        hudOverlay.invalidatePendingScrubResume()
         pausedForFullscreenOpening = nil
         openingPresentation.cancel()
         finishFullscreenOpeningVisibility()
