@@ -33,6 +33,25 @@ final class FullscreenDoubleClickTests: XCTestCase {
         XCTAssertFalse(preference.takeToggle(isFullscreen: false, isPiPActive: false))
     }
 
+    func testManualFullscreenChoiceWinsOverPendingOpeningPreference() {
+        var preference = PlaybackOpeningPresentation()
+        // Default windowed, user enters fullscreen while file size is pending.
+        preference.begin(fullscreen: false, advancingPlaylist: false)
+        preference.nativeTransitionWillBegin()
+        XCTAssertFalse(preference.takeToggle(isFullscreen: true, isPiPActive: false))
+        // The same pending preference cannot reverse a manual exit.
+        preference.begin(fullscreen: true, advancingPlaylist: false)
+        preference.nativeTransitionWillBegin()
+        XCTAssertFalse(preference.takeToggle(isFullscreen: false, isPiPActive: false))
+        // A no-dimensions fallback also cannot consume the cancelled request.
+        XCTAssertFalse(preference.takeToggle(isFullscreen: false, isPiPActive: false))
+        // A fresh explicit open still applies its own preference normally.
+        preference.begin(fullscreen: true, advancingPlaylist: false)
+        XCTAssertTrue(preference.takeToggle(isFullscreen: false, isPiPActive: false))
+        preference.nativeTransitionWillBegin()
+        XCTAssertFalse(preference.takeToggle(isFullscreen: true, isPiPActive: false))
+    }
+
     func testPlaybackOpenPresentationPreservesViewAcrossQueueAndCancellation() {
         var preference = PlaybackOpeningPresentation()
         preference.begin(fullscreen: true, advancingPlaylist: false)

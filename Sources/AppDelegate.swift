@@ -1292,6 +1292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
+        openingPresentation.nativeTransitionWillBegin()
         fullscreenTransition = .entering
         homepageView.setLibraryFullscreenToolbarSuppressed(true)
     }
@@ -1317,6 +1318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     }
 
     func windowWillExitFullScreen(_ notification: Notification) {
+        openingPresentation.nativeTransitionWillBegin()
         fullscreenTransition = .exiting
         isFullscreenSettled = false
         spaceChangeTimer?.invalidate()
@@ -1961,6 +1963,12 @@ struct PlaybackOpeningPresentation {
     }
 
     mutating func cancel() { desiredFullscreen = nil }
+
+    /// Native will-enter/exit catches the menu, shortcut, green button and
+    /// other native fullscreen entry points before completion. An automatic
+    /// opening request already consumed its preference before toggling, so
+    /// this only invalidates a still-pending choice on a newer transition.
+    mutating func nativeTransitionWillBegin() { cancel() }
 
     mutating func takeToggle(isFullscreen: Bool, isPiPActive: Bool) -> Bool {
         guard let desiredFullscreen else { return false }
