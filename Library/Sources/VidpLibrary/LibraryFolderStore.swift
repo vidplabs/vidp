@@ -969,8 +969,9 @@ public actor LibraryFolderStore {
     }
 
     private static func autoDeleteIndexedState(_ scope: LibraryAutoDeleteScope, in db: Database) throws -> [AutoDeleteIndexedState] {
-        let predicate = scope.isSeries ? "i.kind = 'episode' AND i.show_id = ?" : "m.id = ?"
+        let predicate = scope.isSeries ? "i.kind = 'episode' AND i.show_id = ? AND s.local_group_key IS ? AND s.provider IS ? AND s.provider_id IS ?" : "m.id = ?"
         guard let id = scope.showID ?? scope.movieID else { return [] }
+        let arguments: StatementArguments = scope.isSeries ? [id, scope.localKey, scope.provider, scope.providerID] : [id]
         return try Row.fetchAll(db, sql: """
             SELECT m.id, m.rel_path, f.last_known_path, i.season_number, i.episode_number, i.episode_end,
                 coalesce(p.watched, 0) AS watched,
@@ -983,7 +984,7 @@ public actor LibraryFolderStore {
             FROM media_file m LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
             LEFT JOIN library_folder f ON f.id = m.folder_id LEFT JOIN playback_state p ON p.media_file_id = m.id
             WHERE \(predicate) ORDER BY m.id
-            """, arguments: [id]).map { row in
+            """, arguments: arguments).map { row in
                 let root: String? = row["last_known_path"], relative: String = row["rel_path"]
                 return AutoDeleteIndexedState(id: row["id"], path: root.map { ($0 == "/" ? "/" : $0 + "/") + relative },
                     season: row["season_number"], episode: row["episode_number"], end: row["episode_end"], watched: row["watched"],
@@ -1229,8 +1230,11 @@ public actor LibraryFolderStore {
                 """, arguments: [id])
         })
         shows.formUnion(showIDs)
+        let enrolled = try shows.reduce(into: Set<String>()) { result, id in
+            try result.formUnion(state.enrolledSeriesRuleIDs(forShowID: id, in: db))
+        }
         return state.rules.filter { rule in
-            rule.scope.showID.map(shows.contains) == true || rule.scope.movieID.map(ids.contains) == true
+            enrolled.contains(rule.id) || rule.scope.movieID.map(ids.contains) == true
         }
     }
 
@@ -1726,15 +1730,16 @@ public actor LibraryFolderStore {
             if let automatic, ids.contains(automatic.proof.mediaID) {
                 autoDelete?.recordDeletedEpisode(automatic)
             }
-            var removedShows: Set<Int64> = []
+            var removedRuleIDs: Set<String> = []
             for showID in affectedShows {
-                if automatic != nil, try autoDelete?.preservesOrphanShow(showID, in: db) == true { continue }
+                let enrolled = try autoDelete?.enrolledSeriesRuleIDs(forShowID: showID, in: db) ?? []
+                if automatic != nil, !enrolled.isEmpty { continue }
                 try db.execute(sql: "DELETE FROM show WHERE id = ? AND NOT EXISTS(SELECT 1 FROM item WHERE show_id = ?)", arguments: [showID, showID])
-                if db.changesCount > 0 { removedShows.insert(showID) }
+                if db.changesCount > 0 { removedRuleIDs.formUnion(enrolled) }
             }
             if var autoDelete {
                 let previous = try LibraryAutoDeleteState.load(db)
-                autoDelete.forgetDeleted(mediaIDs: Set(ids), removedShows: removedShows)
+                autoDelete.forgetDeleted(mediaIDs: Set(ids), removedRuleIDs: removedRuleIDs)
                 // This context is supplied only by the scheduler after the
                 // exact physical unlink succeeded. Persist the slot with
                 // history purge, including a successful in-process retry.
@@ -2196,19 +2201,21 @@ public actor LibraryFolderStore {
                     SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? AND fingerprint = ?
                     ORDER BY playback_detached, id LIMIT 1
                     """, arguments: [absolute, fingerprint]) {
-                    if hasVisibilityDecision || hasItemVisibilityDecision {
-                        try LibraryScanIndex.absorbPlayback(from: fileID, into: standalone, in: db)
-                    } else {
-                        try LibraryPlaybackStore.mergePlayback(from: fileID, into: standalone, in: db)
-                    }
-                    try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
-                } else {
-                    try db.execute(sql: """
-                        UPDATE media_file SET folder_id = NULL,
-                            item_id = CASE WHEN ? THEN item_id ELSE NULL END,
-                            rel_path = ?, state = 'present', missing_since = NULL, playback_detached = 1 WHERE id = ?
-                        """, arguments: [hasVisibilityDecision || hasItemVisibilityDecision, absolute, fileID])
+                    // Exact pathname and fingerprint prove these are two
+                    // records of the same file version. Keep the established
+                    // indexed row and its logical association, merging any
+                    // independent playback/visibility decisions into it.
+                    try LibraryScanIndex.absorbPlayback(from: standalone, into: fileID, in: db)
+                    try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [standalone])
                 }
+                // Unregister the folder, not the identity of a retained
+                // file. Detached rows are excluded from the Library but still
+                // own their original item/show, so a proven re-add reuses all
+                // three row IDs rather than rebuilding a logical entry.
+                try db.execute(sql: """
+                    UPDATE media_file SET folder_id = NULL,
+                        rel_path = ?, state = 'present', missing_since = NULL, playback_detached = 1 WHERE id = ?
+                    """, arguments: [absolute, fileID])
             }
             for item in affected {
                 try db.execute(sql: "DELETE FROM item WHERE id = ? AND user_hidden = 0 AND user_visibility_updated_at IS NULL AND NOT EXISTS (SELECT 1 FROM media_file WHERE item_id = ?)",
@@ -2216,7 +2223,9 @@ public actor LibraryFolderStore {
             }
             try db.execute(sql: "DELETE FROM library_folder WHERE id = ?", arguments: [id])
             if !affected.isEmpty {
+                let autoDelete = try? LibraryAutoDeleteState.load(db)
                 for show in shows {
+                    if try autoDelete?.preservesOrphanShow(show, in: db) == true { continue }
                     try db.execute(sql: "DELETE FROM show WHERE id = ? AND user_hidden = 0 AND user_visibility_updated_at IS NULL AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = ?)",
                                    arguments: [show, show])
                 }

@@ -223,6 +223,9 @@ enum LibrarySchema {
                 ) WITHOUT ROWID;
                 """)
         }
+        migrator.registerMigration("library-v13-repair-auto-delete-series-bindings") { db in
+            try LibraryAutoDeleteState.repairSeriesBindings(in: db)
+        }
         return migrator
     }
 
