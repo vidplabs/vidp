@@ -963,15 +963,15 @@ public actor LibraryFolderStore {
     }
 
     /// Include registered missing, offline, hidden, ignored and duplicate
-    /// episodes as blockers. Detached history retains its original identity
-    /// but is not a current indexed episode. Historical boundaries still
+    /// episodes as blockers. Standalone history (even after direct playback)
+    /// is not an indexed episode. Historical boundaries still
     /// prevent skipping missing prerequisite slots.
     private func autoDeleteIndexedState(_ scope: LibraryAutoDeleteScope) throws -> [AutoDeleteIndexedState] {
         try pool().read { db in try Self.autoDeleteIndexedState(scope, in: db) }
     }
 
     private static func autoDeleteIndexedState(_ scope: LibraryAutoDeleteScope, in db: Database) throws -> [AutoDeleteIndexedState] {
-        let predicate = scope.isSeries ? "i.kind = 'episode' AND i.show_id = ? AND s.local_group_key IS ? AND s.provider IS ? AND s.provider_id IS ? AND NOT (m.folder_id IS NULL AND m.playback_detached = 1)" : "m.id = ?"
+        let predicate = scope.isSeries ? "i.kind = 'episode' AND i.show_id = ? AND s.local_group_key IS ? AND s.provider IS ? AND s.provider_id IS ? AND m.folder_id IS NOT NULL" : "m.id = ?"
         guard let id = scope.showID ?? scope.movieID else { return [] }
         let arguments: StatementArguments = scope.isSeries ? [id, scope.localKey, scope.provider, scope.providerID] : [id]
         return try Row.fetchAll(db, sql: """

@@ -82,13 +82,14 @@ final class LibraryAutoDeleteTests: XCTestCase {
     }
 
     func testDetachedOldEncodeDoesNotBlockAutoDeleteForRegisteredReplacement() async throws {
-        let (_, db, store, files) = try await fixture((1...3).map { "QA Show/Season 01/QA Show S01E0\($0).mkv" })
+        let (root, db, store, files) = try await fixture((1...3).map { "QA Show/Season 01/QA Show S01E0\($0).mkv" })
         try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
         try await mark(store, [files[0]], at: completion)
         let original = try await candidate(store, files[0])
         let folder = try await store.folders()
         try await store.remove(try XCTUnwrap(folder.first?.id))
-        try FileManager.default.removeItem(at: files[0])
+        let movedOriginal = root.appendingPathComponent("Original outside Library.mkv")
+        try FileManager.default.moveItem(at: files[0], to: movedOriginal)
         try Data(repeating: 99, count: 1_100_999).write(to: files[0])
         try await store.add(files[0].deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
         _ = try await store.scan()
@@ -108,6 +109,31 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertTrue(pending.allSatisfy { $0.due == now.addingTimeInterval(3600) })
         XCTAssertEqual(pending.first?.eligibility.proof.mediaID, replacement.proof.mediaID)
         XCTAssertFalse(pending.contains { $0.eligibility.proof.mediaID == original.proof.mediaID })
+
+        // Direct playback resolves the old physical history and transitions
+        // it out of the detached state without registering it in the Library.
+        let playback = LibraryPlaybackStore(pool: database.pool)
+        // Playback of the replacement supplies the observed old-path
+        // fingerprint evidence used to recognize the moved original.
+        _ = try playback.bindPlayback(for: files[0].path)
+        let (binding, _) = try playback.bindPlayback(for: movedOriginal.path)
+        _ = try playback.savePosition(for: movedOriginal.path, position: 120, duration: 1000,
+                                      now: now.addingTimeInterval(10), binding: binding, trackAutoDeleteChange: true)
+        let directlyOpened = try await database.pool.read { db in
+            try Int.fetchOne(db, sql: """
+                SELECT count(*) FROM media_file
+                WHERE id = ? AND folder_id IS NULL AND playback_detached = 0 AND item_id IS NOT NULL
+                """, arguments: [original.proof.mediaID])
+        }
+        XCTAssertEqual(directlyOpened, 1)
+        _ = try await store.recomputeAutoDelete(now: now.addingTimeInterval(20))
+        XCTAssertEqual(try state(db).pending, pending, "Standalone playback cannot remove the registered episodes' deadlines")
+        for _ in 1...3 {
+            let result = try await store.processAutoDeleteDue(now: now.addingTimeInterval(3600))
+            XCTAssertEqual(result.deletedPaths.count, 1)
+        }
+        XCTAssertTrue(files.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: movedOriginal.path))
     }
 
     func testFolderRemovalCollapsesProvenStandaloneDuplicateIntoOriginalIndexedRow() async throws {
