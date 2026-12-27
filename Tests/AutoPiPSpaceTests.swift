@@ -5,6 +5,23 @@ import XCTest
 @testable import Vidp
 
 final class AutoPiPSpaceTests: XCTestCase {
+    func testModalResumeCannotSurviveSystemSleepButFreshModalCanResume() {
+        var power = PlaybackPowerState()
+        let openedWhilePlaying = power.sleepGeneration
+        XCTAssertTrue(power.permitsModalResume(capturedGeneration: openedWhilePlaying))
+        power.systemWillSleep()
+        XCTAssertFalse(power.permitsModalResume(capturedGeneration: openedWhilePlaying))
+        XCTAssertFalse(power.permitsModalResume(capturedGeneration: power.sleepGeneration))
+        power.systemDidWake()
+        XCTAssertFalse(power.permitsModalResume(capturedGeneration: openedWhilePlaying))
+        XCTAssertTrue(power.permitsModalResume(capturedGeneration: power.sleepGeneration))
+        // A display event alone is not system sleep.
+        let fresh = power.sleepGeneration
+        power.displaysDidSleep()
+        power.displaysDidWake()
+        XCTAssertTrue(power.permitsModalResume(capturedGeneration: fresh))
+    }
+
     func testSleepSuppressesSpaceEventsUntilBothPowerTransitionsHaveEnded() {
         var power = PlaybackPowerState()
         XCTAssertFalse(power.suppressAutomaticPiP)

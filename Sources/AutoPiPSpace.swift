@@ -54,9 +54,18 @@ struct AutoPiPSpace {
 struct PlaybackPowerState {
     private(set) var systemSleeping = false
     private(set) var displaysSleeping = false
+    private(set) var sleepGeneration: UInt64 = 0
     var suppressAutomaticPiP: Bool { systemSleeping || displaysSleeping }
 
-    mutating func systemWillSleep() { systemSleeping = true }
+    mutating func systemWillSleep() {
+        systemSleeping = true
+        sleepGeneration &+= 1
+    }
+
+    /// A modal opened before sleep must not resume playback after wake.
+    func permitsModalResume(capturedGeneration: UInt64) -> Bool {
+        !systemSleeping && capturedGeneration == sleepGeneration
+    }
     mutating func systemDidWake() { systemSleeping = false }
     mutating func displaysDidSleep() { displaysSleeping = true }
     mutating func displaysDidWake() { displaysSleeping = false }

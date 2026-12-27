@@ -491,12 +491,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         return alert
     }
 
-    /// App-modal alerts pause the video, then resume only if it was playing.
+    /// App-modal alerts pause the video. Resume only the same playback
+    /// if it was playing and no system sleep occurred during the modal.
     @discardableResult
     private func runModalPaused<T>(_ body: () -> T) -> T {
-        let wasPlaying = playerView?.boolProperty("pause") == false
-        if wasPlaying { playerView?.cyclePause() }
-        defer { if wasPlaying { playerView?.unpause() } }
+        let wasPlaying = currentFilePath != nil && playerView?.boolProperty("pause") == false
+        let load = playbackLoad
+        let generation = playbackPower.sleepGeneration
+        if wasPlaying { playerView?.pause() }
+        defer {
+            if wasPlaying, playbackLoad == load,
+               playbackPower.permitsModalResume(capturedGeneration: generation) {
+                playerView?.unpause()
+            }
+        }
         return body()
     }
 
