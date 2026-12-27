@@ -81,6 +81,35 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertEqual(try state(db).pending.filter { $0.eligibility.ruleID == original.id }.count, 3)
     }
 
+    func testDetachedOldEncodeDoesNotBlockAutoDeleteForRegisteredReplacement() async throws {
+        let (_, db, store, files) = try await fixture((1...3).map { "QA Show/Season 01/QA Show S01E0\($0).mkv" })
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        try await mark(store, [files[0]], at: completion)
+        let original = try await candidate(store, files[0])
+        let folder = try await store.folders()
+        try await store.remove(try XCTUnwrap(folder.first?.id))
+        try FileManager.default.removeItem(at: files[0])
+        try Data(repeating: 99, count: 1_100_999).write(to: files[0])
+        try await store.add(files[0].deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
+        _ = try await store.scan()
+        let replacement = try await candidate(store, files[0])
+        XCTAssertNotEqual(replacement.proof.mediaID, original.proof.mediaID)
+        XCTAssertEqual(replacement.ruleID, original.ruleID)
+        let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        let retained = try await database.pool.read { db in
+            try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file WHERE id = ? AND folder_id IS NULL AND playback_detached = 1", arguments: [original.proof.mediaID])
+        }
+        XCTAssertEqual(retained, 1, "The old encode's history must not be discarded")
+        XCTAssertTrue(try state(db).pending.isEmpty, "A replacement must not inherit old deletion consent")
+        let now = completion.addingTimeInterval(60)
+        try await mark(store, files, at: now)
+        let pending = try state(db).pending
+        XCTAssertEqual(pending.compactMap { $0.eligibility.episode }, [1, 2, 3])
+        XCTAssertTrue(pending.allSatisfy { $0.due == now.addingTimeInterval(3600) })
+        XCTAssertEqual(pending.first?.eligibility.proof.mediaID, replacement.proof.mediaID)
+        XCTAssertFalse(pending.contains { $0.eligibility.proof.mediaID == original.proof.mediaID })
+    }
+
     func testFolderRemovalCollapsesProvenStandaloneDuplicateIntoOriginalIndexedRow() async throws {
         let (_, db, store, files) = try await fixture(["QA Show S01E01.mkv"], master: false)
         try await mark(store, files, at: completion)
