@@ -126,7 +126,7 @@ final class LibraryFolderStoreTests: XCTestCase {
         XCTAssertEqual(after, 1)
     }
 
-    func testRemoveDropsLibraryItemsButPreservesStandaloneHistory() async throws {
+    func testRemoveHidesLibraryItemsButPreservesStandaloneHistoryAndIdentity() async throws {
         let (root, folder) = try fixture()
         let url = root.appendingPathComponent("db.sqlite")
         let store = LibraryFolderStore(databaseURL: url)
@@ -152,8 +152,12 @@ final class LibraryFolderStoreTests: XCTestCase {
         try await store.remove(id)
         let remaining = try await store.folders()
         XCTAssertTrue(remaining.isEmpty)
+        let visible = try await store.indexedVideos()
+        XCTAssertTrue(visible.isEmpty)
         try await pool.read { db in
-            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM item"), 0)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM item"), 1)
+            XCTAssertEqual(try Int.fetchAll(db, sql: "SELECT id FROM media_file ORDER BY id"), [1, 3])
+            XCTAssertEqual(try Int.fetchAll(db, sql: "SELECT item_id FROM media_file ORDER BY id"), [1, 1])
             XCTAssertEqual(try String.fetchAll(db, sql: "SELECT rel_path FROM media_file ORDER BY id"), [clip.path, duplicate.path])
             XCTAssertEqual(try Int.fetchAll(db, sql: "SELECT position FROM playback_state ORDER BY media_file_id"), [42, 60])
             XCTAssertEqual(try Int.fetchAll(db, sql: "SELECT aid FROM playback_state ORDER BY media_file_id"), [3, 4])

@@ -315,16 +315,81 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         let ids = Set(matches.map(\.id))
         pending.removeAll { ids.contains($0.id) }
     }
+    /// Local numeric row IDs can be recycled when an older build drops an
+    /// orphaned show. Enrollment belongs to the exact stable grouping key or
+    /// provider identity, never whichever show now occupies that row ID.
+    private static func stableSeriesRow(_ scope: LibraryAutoDeleteScope, in db: Database) throws -> Row? {
+        guard scope.isSeries,
+              scope.localKey.map({ !$0.isEmpty }) == true
+                || (scope.provider.map({ !$0.isEmpty }) == true && scope.providerID.map({ !$0.isEmpty }) == true) else { return nil }
+        let matches = try Row.fetchAll(db, sql: """
+            SELECT id, title, local_group_key, provider, provider_id FROM show
+            WHERE local_group_key IS ? AND provider IS ? AND provider_id IS ?
+            """, arguments: [scope.localKey, scope.provider, scope.providerID])
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    /// Recover a persisted enrollment if the original full identity uniquely
+    /// resolves to a different row. Keep historical ordering evidence and
+    /// cancel/replay suppressions. Preserve the original request and deadline
+    /// for episodes still belonging to that exact series. The scheduler must
+    /// revalidate the full physical proof and current eligibility before unlink.
+    /// Never resolve by title alone, adopt an unrelated reused ID, or merge
+    /// multiple independent authorizations for a single identity.
+    static func repairSeriesBindings(in db: Database) throws {
+        guard var state = try? load(db), state.configuration.enabled else { return }
+        let original = state
+        let resolutions = try state.rules.compactMap { rule -> (Rule, LibraryAutoDeleteScope)? in
+            guard let row = try stableSeriesRow(rule.scope, in: db) else { return nil }
+            return (rule, .init(movieID: nil, showID: row["id"], title: row["title"],
+                                localKey: row["local_group_key"], provider: row["provider"], providerID: row["provider_id"]))
+        }
+        let counts = Dictionary(grouping: resolutions, by: { $0.1.showID }).mapValues(\.count)
+        for (rule, resolved) in resolutions where rule.scope != resolved && counts[resolved.showID] == 1 {
+            guard let index = state.rules.firstIndex(where: { $0.id == rule.id }) else { continue }
+            state.advanceScopeGeneration(rule.scope)
+            state.advanceScopeGeneration(resolved)
+            state.rules[index] = .init(id: rule.id, scope: resolved, movieProof: nil, delayHours: rule.delayHours, gap: rule.gap)
+            if rule.scope.showID != resolved.showID {
+                // A recycled numeric ID may also have produced requests for
+                // another show. Only retain requests whose indexed episode
+                // still belongs to the recovered series with the same coordinates.
+                // Never rewrite the physical proof or original eligibility clock.
+                let currentEpisodes = try Row.fetchAll(db, sql: """
+                    SELECT m.id, i.season_number, i.episode_number
+                    FROM media_file m JOIN item i ON i.id = m.item_id
+                    WHERE i.kind = 'episode' AND i.show_id = ?
+                    """, arguments: [resolved.showID])
+                let byMediaID = Dictionary(uniqueKeysWithValues: currentEpisodes.map { ($0["id"] as Int64, $0) })
+                state.pending.removeAll { request in
+                    guard request.eligibility.ruleID == rule.id, !request.executing else { return false }
+                    let entry = request.eligibility
+                    guard let row = byMediaID[entry.proof.mediaID] else { return true }
+                    return (row["season_number"] as Int?) != entry.season
+                        || (row["episode_number"] as Int?) != entry.episode
+                }
+            }
+        }
+        if state != original {
+            state.eligibilityInvalidation = UUID()
+            try state.save(db)
+        }
+    }
+
+    func enrolledSeriesRuleIDs(forShowID id: Int64, in db: Database) throws -> Set<String> {
+        guard configuration.enabled else { return [] }
+        return try Set(rules.compactMap { rule in
+            guard let row = try Self.stableSeriesRow(rule.scope, in: db), (row["id"] as Int64) == id else { return nil }
+            return rule.id
+        })
+    }
+
     func preservesOrphanShow(_ id: Int64, in db: Database) throws -> Bool {
-        guard configuration.enabled, let rule = rules.first(where: {
-            $0.scope.showID == id && !(deletedEpisodes?[$0.id] ?? []).isEmpty
-        }), let row = try Row.fetchOne(db, sql: "SELECT local_group_key, provider, provider_id FROM show WHERE id = ?", arguments: [id]) else { return false }
-        return (row["local_group_key"] as String?) == rule.scope.localKey
-            && (row["provider"] as String?) == rule.scope.provider
-            && (row["provider_id"] as String?) == rule.scope.providerID
+        try !enrolledSeriesRuleIDs(forShowID: id, in: db).isEmpty
     }
 
     static func purgeUnenrolledOrphanLocalShows(in db: Database) throws {
+        try repairSeriesBindings(in: db)
         guard let state = try? load(db) else { return }
         let ids = try Int64.fetchAll(db, sql: """
             SELECT id FROM show WHERE local_group_key IS NOT NULL AND provider IS NULL
@@ -336,9 +401,9 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         }
     }
 
-    mutating func forgetDeleted(mediaIDs: Set<Int64>, removedShows: Set<Int64>) {
+    mutating func forgetDeleted(mediaIDs: Set<Int64>, removedRuleIDs: Set<String>) {
         for rule in rules.filter({ rule in
-            rule.movieProof.map { mediaIDs.contains($0.mediaID) } == true || rule.scope.showID.map { removedShows.contains($0) } == true
+            rule.movieProof.map { mediaIDs.contains($0.mediaID) } == true || removedRuleIDs.contains(rule.id)
         }) { disable(rule.id) }
         suppressions.removeAll { mediaIDs.contains($0.proof.mediaID) }
         pending.removeAll { mediaIDs.contains($0.eligibility.proof.mediaID) }
