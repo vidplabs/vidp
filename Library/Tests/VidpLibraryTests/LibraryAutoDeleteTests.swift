@@ -1108,6 +1108,72 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].path))
     }
 
+    func testPlaybackAndReRegistrationKeepIdenticalFilesOnDifferentVolumesIndependent() async throws {
+        let (root, db, store, files) = try await fixture(["QA Film (2025).mkv"])
+        let initial = try await candidate(store, files[0])
+        try await store.enableAutoDelete(initial, now: completion)
+        try await mark(store, files, at: completion)
+        let before = try XCTUnwrap(state(db).pending.first)
+        let folder = files[0].deletingLastPathComponent()
+        try await store.remove(initial.proof.folderID)
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        let oldVolume = "fixture-unavailable-volume-A"
+        try await pool.write { db in
+            try db.execute(sql: "UPDATE media_file SET detached_volume_uuid=? WHERE id=?", arguments: [oldVolume, initial.proof.mediaID])
+            try db.execute(sql: """
+                UPDATE settings_kv SET value=json_set(value,'$.rules[0].movieProof.volume',?,'$.pending[0].eligibility.proof.volume',?)
+                WHERE key='auto-delete-after-watching-v3'
+                """, arguments: [oldVolume, oldVolume])
+        }
+        let parked = root.appendingPathComponent("Original on unavailable drive.mkv")
+        try FileManager.default.moveItem(at: files[0], to: parked)
+        try FileManager.default.copyItem(at: parked, to: files[0])
+        try await store.add(folder)
+        _ = try await store.scan()
+        let newFile = try await candidate(store, files[0])
+        XCTAssertNotEqual(newFile.proof.mediaID, initial.proof.mediaID)
+        XCTAssertFalse(newFile.enabled)
+        let history = LibraryPlaybackStore(pool: pool)
+        let (bindingB, playbackB) = try history.bindPlayback(for: files[0].path)
+        XCTAssertEqual(bindingB.id, newFile.proof.mediaID)
+        XCTAssertFalse(playbackB?.watched ?? false)
+        let originalWatched = try await pool.read { db in try Bool.fetchOne(db, sql: "SELECT watched FROM playback_state WHERE media_file_id=?", arguments: [initial.proof.mediaID]) }
+        XCTAssertEqual(originalWatched, true)
+        try history.savePosition(for: files[0].path, position: 90, duration: 600, binding: bindingB)
+        let result = try await store.processAutoDeleteDue(now: before.due.addingTimeInterval(1))
+        XCTAssertTrue(result.deletedPaths.isEmpty)
+        XCTAssertEqual(try state(db).pending.first?.id, before.id)
+        XCTAssertEqual(try state(db).pending.first?.due, before.due)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].path))
+        try await store.remove(newFile.proof.folderID)
+        try FileManager.default.removeItem(at: files[0])
+        try FileManager.default.moveItem(at: parked, to: files[0])
+        let reconnectedA = LibraryFolderStore(databaseURL: db, volumeUUID: { _ in oldVolume })
+        try await reconnectedA.add(folder)
+        // The real filesystem is a single volume. Walk its actual files, then
+        // inject A's simulated UUID exactly as a real remount would report it.
+        let registration = try await pool.read { db in
+            try XCTUnwrap(Row.fetchOne(db, sql: "SELECT id,last_known_path,bookmark FROM library_folder"))
+        }
+        let registeredID: Int64 = registration["id"]
+        let registeredPath: String = registration["last_known_path"]
+        let bookmark: Data = registration["bookmark"]
+        let url = URL(fileURLWithPath: registeredPath)
+        let walk = try LibraryScanWalk.walk(.init(id: registeredID, url: url, volume: nil), control: LibraryScanControl())
+        let simulated = LibraryScanWalk.Result(root: .init(id: registeredID, url: url, volume: oldVolume),
+            reachable: walk.reachable, complete: walk.complete, files: walk.files)
+        try await pool.write { db in
+            _ = try LibraryScanIndex.apply([.init(result: simulated, registeredPath: registeredPath, bookmark: bookmark)], in: db)
+        }
+        _ = try await reconnectedA.recomputeAutoDelete(now: before.due.addingTimeInterval(2))
+        let restored = try await candidate(reconnectedA, files[0])
+        XCTAssertEqual(restored.proof.mediaID, initial.proof.mediaID)
+        XCTAssertEqual(try state(db).pending.first?.id, before.id)
+        XCTAssertEqual(try state(db).pending.first?.due, before.due)
+        let bPosition = try await pool.read { db in try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id=?", arguments: [bindingB.id]) }
+        XCTAssertEqual(bPosition, 90)
+    }
+
     func testConfirmedAbsenceOnOriginalVolumePurgesDetachedHistory() async throws {
         let (_, db, store, files) = try await fixture(["QA Film (2025).mkv"])
         let initial = try await candidate(store, files[0])

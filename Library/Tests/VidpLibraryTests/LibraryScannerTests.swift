@@ -1397,7 +1397,9 @@ final class LibraryScannerTests: XCTestCase {
             }
         }
         try await scan()
-        let history = LibraryPlaybackStore(pool: pool)
+        let history = LibraryPlaybackStore(pool: pool, volumeUUID: {
+            $0.deletingLastPathComponent().lastPathComponent == "OtherVolume" ? "volume-C" : "volume-B"
+        })
         let (original, _) = try history.bindPlayback(for: a.path)
         try history.savePosition(for: a.path, position: 42, duration: 600, binding: original)
         try history.saveTrack(for: a.path, track: .audio, id: 3, binding: original)

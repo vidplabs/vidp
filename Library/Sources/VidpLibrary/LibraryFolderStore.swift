@@ -2392,8 +2392,9 @@ public actor LibraryFolderStore {
                 }
                 if let fingerprint, let standalone = try Int64.fetchOne(db, sql: """
                     SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? AND fingerprint = ?
+                      AND (detached_volume_uuid IS NULL OR detached_volume_uuid IS ?)
                     ORDER BY playback_detached, id LIMIT 1
-                    """, arguments: [absolute, fingerprint]) {
+                    """, arguments: [absolute, fingerprint, detachedVolume]) {
                     // Exact pathname and fingerprint prove these are two
                     // records of the same file version. Keep the established
                     // indexed row and its logical association, merging any

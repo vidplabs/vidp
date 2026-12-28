@@ -451,7 +451,7 @@ enum LibraryScanIndex {
                     SELECT id, fingerprint FROM media_file
                     WHERE folder_id IS NULL AND rel_path = ?
                       AND (fingerprint = ? OR (fingerprint IS NULL AND playback_detached = 0))
-                      AND (playback_detached = 0 OR detached_volume_uuid IS NULL OR detached_volume_uuid IS ?)
+                      AND (detached_volume_uuid IS NULL OR detached_volume_uuid IS ?)
                     ORDER BY fingerprint IS NULL, playback_detached, id LIMIT 1
                     """, arguments: [absolute, file.fingerprint, entry.root.volume]) {
                     let id: Int64 = standalone["id"]
@@ -480,8 +480,9 @@ enum LibraryScanIndex {
                 let sameIndexed = targetRow?.identity == entry.identity && targetRow?.fingerprint == entry.file.fingerprint
                 let sameStandalone = try Bool.fetchOne(db, sql: """
                     SELECT EXISTS(SELECT 1 FROM media_file WHERE id=? AND folder_id IS NULL
-                      AND playback_detached=0 AND rel_path=? AND fingerprint=?)
-                    """, arguments: [target, entry.absolutePath, entry.file.fingerprint]) == true
+                      AND playback_detached=0 AND rel_path=? AND fingerprint=?
+                      AND (detached_volume_uuid IS NULL OR detached_volume_uuid IS ?))
+                    """, arguments: [target, entry.absolutePath, entry.file.fingerprint, entry.root.volume]) == true
                 if sameIndexed || sameStandalone {
                     try absorbPlayback(from: target, into: strongDetached, in: db)
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [target])

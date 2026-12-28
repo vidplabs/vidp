@@ -25,6 +25,14 @@ struct LibraryPlaybackStore {
     // this provenance with their actual clock, even for zero resume/sid 0.
     static let legacyFieldClock: Double = -1
     let pool: DatabasePool
+    private let volumeUUID: (URL) -> String?
+
+    init(pool: DatabasePool, volumeUUID: @escaping (URL) -> String? = {
+        try? $0.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+    }) {
+        self.pool = pool
+        self.volumeUUID = volumeUUID
+    }
 
     struct LegacyImportOutcome {
         var imported: [String] = []
@@ -318,6 +326,7 @@ struct LibraryPlaybackStore {
         let path: String
         let id: Int64
         let fingerprint: Data?
+        let volume: String?
         let token: String
         let metadataObservation: LibraryScanWalk.PlaybackObservation?
     }
@@ -344,6 +353,7 @@ struct LibraryPlaybackStore {
         // playback binding behavior and let the HUD keep its filename title.
         let observation = captureMetadataIdentity ? LibraryScanWalk.stablePlaybackObservation(at: path) : nil
         let fingerprint = observation?.fingerprint ?? LibraryScanWalk.playbackFingerprint(at: path)
+        let volume = volumeUUID(URL(fileURLWithPath: path))
         return try pool.write { db in
             if let deletedAt = try Int64.fetchOne(db, sql: "SELECT revision FROM permanent_removal_path_epoch WHERE path_hash = ?",
                                                     arguments: [Self.permanentRemovalPathKey(path)]),
@@ -352,7 +362,7 @@ struct LibraryPlaybackStore {
                 // after deletion, may not re-create its former playback row.
                 throw CocoaError(.fileNoSuchFile)
             }
-            let id = try Self.boundMediaFile(path: path, fingerprint: fingerprint,
+            let id = try Self.boundMediaFile(path: path, fingerprint: fingerprint, volume: volume,
                                             timestamp: Date().timeIntervalSince1970, in: db)
             if let fingerprint {
                 // Only opening or scanning can establish what is on disk at
@@ -371,7 +381,7 @@ struct LibraryPlaybackStore {
                       audioTrackID: $0["aid"], subtitleTrackID: $0["sid"])
             }
             let token = try Self.playbackToken(for: id, in: db)
-            return (Binding(path: path, id: id, fingerprint: fingerprint, token: token,
+            return (Binding(path: path, id: id, fingerprint: fingerprint, volume: volume, token: token,
                             metadataObservation: observation), state)
         }
     }
@@ -445,7 +455,7 @@ struct LibraryPlaybackStore {
             if let expected = binding.fingerprint, digest == expected { return id }
             if binding.fingerprint == nil, digest == nil, folder == nil, path == binding.path { return id }
         }
-        let id = try boundMediaFile(path: binding.path, fingerprint: binding.fingerprint,
+        let id = try boundMediaFile(path: binding.path, fingerprint: binding.fingerprint, volume: binding.volume,
                                     timestamp: timestamp, in: db)
         try db.execute(sql: """
             INSERT INTO media_playback_binding (token, media_file_id) VALUES (?, ?)
@@ -458,15 +468,18 @@ struct LibraryPlaybackStore {
     /// to evidence from a different movie opened at the old path. Never
     /// enumerate a folder that the user removed or claim an ambiguous match.
     static func detachedHistoryID(
-        at path: String, fingerprint: Data, observed: [String: Data] = [:], in db: Database
+        at path: String, fingerprint: Data, observed: [String: Data] = [:],
+        volumeScoped: Bool = false, volume: String? = nil, in db: Database
     ) throws -> Int64? {
         let rows = try Row.fetchAll(db, sql: """
-            SELECT id, rel_path FROM media_file
+            SELECT id, rel_path, detached_volume_uuid FROM media_file
             WHERE folder_id IS NULL AND playback_detached = 1 AND fingerprint = ? AND rel_path != ?
             """, arguments: [fingerprint, path])
         var match: Int64?
         for row in rows {
             let oldPath: String = row["rel_path"]
+            let originalVolume: String? = row["detached_volume_uuid"]
+            if volumeScoped, let originalVolume, originalVolume != volume { continue }
             let replaced: Bool
             if let fresh = observed[oldPath] {
                 replaced = fresh != fingerprint
@@ -483,19 +496,23 @@ struct LibraryPlaybackStore {
         return match
     }
 
-    private static func boundMediaFile(path: String, fingerprint: Data?, timestamp: Double, in db: Database) throws -> Int64 {
+    private static func boundMediaFile(path: String, fingerprint: Data?, volume: String?, timestamp: Double, in db: Database) throws -> Int64 {
         if let fingerprint {
             if let id = try Int64.fetchOne(db, sql: resolvedPathsSQL(count: 1, requireFingerprint: true,
-                                                                   includeUnavailable: true) + """
+                                                                   includeUnavailable: true, volumeScoped: true) + """
                 SELECT media_id FROM resolved
-                """, arguments: [path, fingerprint, fingerprint]) {
+                """, arguments: [path, volume, fingerprint, fingerprint]) {
                 // Keep progress saved by an earlier direct session if both
                 // rows have already been verified as the same movie.
                 if try Bool.fetchOne(db, sql: "SELECT folder_id IS NOT NULL FROM media_file WHERE id = ?",
                                      arguments: [id]) == true {
                     let duplicates = try Int64.fetchAll(db, sql: """
-                        SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ? AND fingerprint = ?
-                        """, arguments: [path, fingerprint])
+                        SELECT d.id FROM media_file d
+                        JOIN media_file registered ON registered.id=?
+                        JOIN library_folder f ON f.id=registered.folder_id
+                        WHERE d.folder_id IS NULL AND d.rel_path=? AND d.fingerprint=?
+                          AND (d.detached_volume_uuid IS NULL OR d.detached_volume_uuid IS f.volume_uuid)
+                        """, arguments: [id, path, fingerprint])
                     for duplicate in duplicates {
                         let hasLogicalVisibility = try Bool.fetchOne(db, sql: """
                             SELECT EXISTS(SELECT 1 FROM media_file m JOIN item i ON i.id = m.item_id
@@ -513,31 +530,32 @@ struct LibraryPlaybackStore {
                 return id
             }
 
-            if let id = try detachedHistoryID(at: path, fingerprint: fingerprint, in: db) {
+            if let id = try detachedHistoryID(at: path, fingerprint: fingerprint, volumeScoped: true, volume: volume, in: db) {
                 try db.execute(sql: "UPDATE media_file SET rel_path = ?, playback_detached = 0 WHERE id = ?",
                                arguments: [path, id])
                 return id
             }
         }
 
-        let indexedID = try Int64.fetchOne(db, sql: resolvedPathsSQL(count: 1) + """
+        let indexedID = try Int64.fetchOne(db, sql: resolvedPathsSQL(count: 1, volumeScoped: true) + """
             SELECT m.id FROM resolved r JOIN media_file m ON m.id = r.media_id WHERE m.folder_id IS NOT NULL
-            """, arguments: [path])
+            """, arguments: [path, volume])
         // Only upgrade unproven legacy path history when no indexed movie
         // claims this path. Never inherit a known different indexed movie.
         if indexedID == nil || fingerprint == nil,
            let old = try Int64.fetchOne(db, sql: """
                 SELECT id FROM media_file WHERE folder_id IS NULL AND rel_path = ?
                     AND fingerprint IS NULL AND playback_detached = 0
+                    AND (detached_volume_uuid IS NULL OR detached_volume_uuid IS ?)
                 ORDER BY id LIMIT 1
-                """, arguments: [path]) {
+                """, arguments: [path, volume]) {
             if let fingerprint {
                 try db.execute(sql: "UPDATE media_file SET fingerprint = ? WHERE id = ?", arguments: [fingerprint, old])
             }
             return old
         }
-        try db.execute(sql: "INSERT INTO media_file (rel_path, added_at, fingerprint) VALUES (?, ?, ?)",
-                       arguments: [path, timestamp, fingerprint])
+        try db.execute(sql: "INSERT INTO media_file (rel_path, added_at, fingerprint, detached_volume_uuid) VALUES (?, ?, ?, ?)",
+                       arguments: [path, timestamp, fingerprint, volume])
         return db.lastInsertedRowID
     }
 
@@ -547,7 +565,8 @@ struct LibraryPlaybackStore {
     }
 
     private static func resolvedPathsSQL(count: Int, requireFingerprint: Bool = false,
-                                         preferObserved: Bool = false, includeUnavailable: Bool = false) -> String {
+                                         preferObserved: Bool = false, includeUnavailable: Bool = false,
+                                         volumeScoped: Bool = false) -> String {
         let stateClause = includeUnavailable ? "" : " AND m.state = 'present'"
         let indexedID = includeUnavailable
             ? "coalesce(min(CASE WHEN m.state = 'present' THEN m.id END), min(m.id))"
@@ -560,7 +579,7 @@ struct LibraryPlaybackStore {
         } else {
             fingerprintClause = ""
         }
-        let placeholders = (0..<count).map { "(\($0), ?)" }.joined(separator: ", ")
+        let placeholders = (0..<count).map { volumeScoped ? "(\($0), ?, ?)" : "(\($0), ?)" }.joined(separator: ", ")
         // Resolve roots first, then look up the suffix through the existing
         // (folder_id, rel_path) index. CROSS JOIN fixes the loop order so SQLite
         // does not start with every media row and reconstruct absolute paths.
@@ -572,7 +591,9 @@ struct LibraryPlaybackStore {
                 SELECT i.idx, i.path, p.fingerprint AS observed
                 FROM input i LEFT JOIN playback_path_identity p ON p.path = i.path
             )
-            """ : "requested(idx, path) AS (VALUES \(placeholders))"
+            """ : (volumeScoped ? "requested(idx, path, volume) AS (VALUES \(placeholders))" : "requested(idx, path) AS (VALUES \(placeholders))")
+        let indexedVolume = volumeScoped ? " AND (f.volume_uuid IS NULL OR f.volume_uuid IS r.volume)" : ""
+        let standaloneVolume = volumeScoped ? " AND (m.detached_volume_uuid IS NULL OR m.detached_volume_uuid IS r.volume)" : ""
         return """
             WITH \(requested),
             scanned AS (
@@ -582,7 +603,7 @@ struct LibraryPlaybackStore {
                 CROSS JOIN media_file m
                 WHERE substr(r.path, 1, length(rtrim(f.last_known_path, '/')) + 1)
                         = rtrim(f.last_known_path, '/') || '/'
-                  AND f.enabled = 1\(stateClause)\(fingerprintClause)
+                  AND f.enabled = 1\(stateClause)\(fingerprintClause)\(indexedVolume)
                   AND m.folder_id = f.id
                   AND m.rel_path = substr(r.path, length(rtrim(f.last_known_path, '/')) + 2)
                 GROUP BY r.idx
@@ -590,7 +611,7 @@ struct LibraryPlaybackStore {
             resolved AS (
                 SELECT r.idx, coalesce(s.media_id, (
                     SELECT m.id FROM media_file m
-                    WHERE m.folder_id IS NULL AND m.rel_path = r.path\(fingerprintClause)
+                    WHERE m.folder_id IS NULL AND m.rel_path = r.path\(fingerprintClause)\(standaloneVolume)
                     ORDER BY m.playback_detached, m.id LIMIT 1
                 )) AS media_id
                 FROM requested r LEFT JOIN scanned s ON s.idx = r.idx
