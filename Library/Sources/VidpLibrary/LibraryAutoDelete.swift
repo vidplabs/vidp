@@ -422,7 +422,7 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
             if rule.scope.isSeries {
                 let status = isScheduled ? "Future requests: " : "No episodes scheduled · "
                 let buffer = "Retain \(rule.gap) completed \(rule.gap == 1 ? "episode" : "episodes")"
-                detail = "\(status)\(rule.delayHours)-hour delay starts once watched and eligible · \(buffer) until all local episodes are watched"
+                detail = "\(status)\(rule.delayHours)-hour delay starts once watched and eligible · \(buffer) until the watched local sequence reaches its last episode"
             } else if isScheduled {
                 // The pending row owns its actual deadline or hold reason;
                 // changing global defaults must not misdescribe that deadline.

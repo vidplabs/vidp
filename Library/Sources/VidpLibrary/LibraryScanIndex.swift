@@ -167,6 +167,16 @@ enum LibraryScanIndex {
         let previousByAbsolute = Dictionary(grouping: previous, by: \.absolutePath)
         let listedAbsolutePaths = Set(listed.map(\.absolutePath))
         let currentByAbsolute = Dictionary(grouping: discoveries, by: \.absolutePath)
+        // A listed but unverified destination with the same stable volume
+        // and resource identity is evidence of a possible move. Do not
+        // erase its source merely because the old pathname is now absent.
+        // Recompute on each walk, so a subsequently verified move or absence
+        // resolves the hold without any persistent stale-data exemption.
+        let verifiedPaths = Set(discoveries.map(\.absolutePath))
+        let unverifiedMoveIdentities = Set(listed.filter {
+            $0.file.fingerprint == nil || !verifiedPaths.contains($0.absolutePath)
+        }.compactMap(\.identity))
+
         let foundIDs = Dictionary(grouping: discoveries.compactMap { entry in
             entry.identity.map { ($0, entry.absolutePath) }
         }, by: { $0.0 }).mapValues { Set($0.map { $0.1 }) }
@@ -516,7 +526,8 @@ enum LibraryScanIndex {
                 // internal pathname wasn't listed by the scanner.
                 guard !relative.hasPrefix(".vidp-retired/") else { continue }
                 let absent = !listedPaths.contains(old.path) && !listedAbsolutePaths.contains(old.absolutePath)
-                guard absent, let root = roots[old.path.folder],
+                guard absent, old.identity.map({ !unverifiedMoveIdentities.contains($0) }) ?? true,
+                      let root = roots[old.path.folder],
                       confirmedAbsent(old.absolutePath, root: root, expectedVolume: old.volume),
                       (state == "missing" || (state == "ignored" && (current["missing_since"] as Double?) != nil)) else { continue }
                 purge.append((old.id, old.absolutePath, current["fingerprint"], current["item_id"]))
@@ -527,7 +538,7 @@ enum LibraryScanIndex {
             // stale detached row can be cleaned too. Standalone playback
             // outside the registered roots is not in scope.
             let detached = try Row.fetchAll(db, sql: """
-                SELECT id, rel_path, fingerprint, item_id FROM media_file
+                SELECT id, rel_path, fingerprint, item_id, file_resource_id FROM media_file
                 WHERE folder_id IS NULL AND playback_detached = 1 AND app_trashed = 0
                 """)
             for row in detached {
@@ -539,6 +550,8 @@ enum LibraryScanIndex {
                 guard let covering, confirmedAbsent(path, root: covering.registeredPath, expectedVolume: covering.result.root.volume),
                       !listedAbsolutePaths.contains(path), newerByPath[path] == nil,
                       !removalGuards.contains(LibraryPlaybackStore.permanentRemovalPathKey(path)) else { continue }
+                if let volume = covering.result.root.volume, let resource: Data = row["file_resource_id"],
+                   unverifiedMoveIdentities.contains(Identity(volume: volume, resource: resource)) { continue }
                 purge.append((row["id"], path, row["fingerprint"], row["item_id"]))
             }
             try purgeMediaRows(purge, in: db)

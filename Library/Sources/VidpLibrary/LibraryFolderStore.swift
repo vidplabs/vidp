@@ -51,6 +51,13 @@ public actor LibraryFolderStore {
     // rules; no cached state is ever used to authorize a physical unlink.
     private var lastAutoDeletePollSnapshot: AutoDeletePollSnapshot?
     private var unscheduledAutoDeleteRetryAt: Date?
+    // In-memory per-request budget. A completed rescan or a new app launch
+    // starts a new cycle without changing the durable request or its deadline.
+    private struct SuspendedRetryBudget {
+        let attempts: Int
+        let next: Date?
+    }
+    private var suspendedRetryBudgets: [String: SuspendedRetryBudget] = [:]
 
     // Only actual successful unlinks enter this in-memory retry queue. A
     // later scan retries the exact old identity; it must never purge a newer
@@ -1316,11 +1323,12 @@ public actor LibraryFolderStore {
     /// Rebind a suspended request only to the same exact physical version
     /// after a folder is registered again. The fresh proof still undergoes
     /// the normal watched, rule, eligibility and unlink validation below.
-    private func rebindSuspendedRequests(_ state: inout LibraryAutoDeleteState) throws {
+    private func rebindSuspendedRequests(_ state: inout LibraryAutoDeleteState, now: Date,
+                                         onlyRules: Set<String>?) throws {
         var replaced: Set<String> = []
         for index in state.pending.indices where state.pending[index].pausedForUnregisteredFolder == true {
             let pending = state.pending[index], old = pending.eligibility.proof
-            guard !pending.executing,
+            guard !pending.executing, onlyRules?.contains(pending.eligibility.ruleID) ?? true,
                   let ruleIndex = state.rules.firstIndex(where: { $0.id == pending.eligibility.ruleID }) else { continue }
             let manifest = try diskManifest(.video(old.mediaID))
             guard manifest.count == 1, let row = manifest.first, row.state == "present" else {
@@ -1333,6 +1341,15 @@ public actor LibraryFolderStore {
                 }
                 continue
             }
+            // Initial reconciliation plus three five-minute recovery
+            // attempts; no background physical retries after exhaustion.
+            let attempts: Int
+            if let budget = suspendedRetryBudgets[pending.id] {
+                guard let next = budget.next, next <= now else { continue }
+                attempts = budget.attempts + 1
+            } else { attempts = 0 }
+            suspendedRetryBudgets[pending.id] = .init(attempts: attempts,
+                next: attempts < 3 ? now.addingTimeInterval(300) : nil)
             let path = URL(fileURLWithPath: row.folderPath, isDirectory: true).appendingPathComponent(row.relativePath).path
             guard let candidate = try autoDeleteCandidate(path: path, state: state) else { continue }
             let fresh = candidate.proof
@@ -1364,16 +1381,21 @@ public actor LibraryFolderStore {
     /// neither imports, manual watched changes nor new opt-in backdate a due date.
     @discardableResult
     public func recomputeAutoDelete(now: Date = Date()) throws -> Bool {
+        try recomputeAutoDelete(now: now, onlyRules: nil)
+    }
+
+    private func recomputeAutoDelete(now: Date, onlyRules: Set<String>?) throws -> Bool {
         guard !scanActive else { lastAutoDeletePollSnapshot = nil; return false }
         // Only a complete, successful pass may mark a snapshot as reconciled.
         lastAutoDeletePollSnapshot = nil
-        unscheduledAutoDeleteRetryAt = nil
+        if onlyRules == nil { unscheduledAutoDeleteRetryAt = nil }
         let input = try autoDeletePollSnapshot()
         var state = input.state
         guard state.configuration.enabled, !state.rules.isEmpty else { return false }
         let previous = state
-        try rebindSuspendedRequests(&state)
-        let eligible = try state.rules.flatMap { try autoDeleteEligible($0, state: state, now: now) }
+        try rebindSuspendedRequests(&state, now: now, onlyRules: onlyRules)
+        let evaluatedRules = state.rules.filter { onlyRules?.contains($0.id) ?? true }
+        let eligible = try evaluatedRules.flatMap { try autoDeleteEligible($0, state: state, now: now) }
         // Only a fresh canonical watched/position write can release an exact
         // replay/Cancel suppression. Track preferences never advance this clock.
         state.suppressions = try pool().read { db in
@@ -1392,11 +1414,11 @@ public actor LibraryFolderStore {
         // execution; unwatched/ambiguous/changed identity cancels the request.
         // Interrupted unlink markers are never silently retried.
         let potential = try pool().read { db in
-            try Dictionary(uniqueKeysWithValues: state.rules.map { ($0.id, try Self.autoDeletePotential($0, state: state, in: db)) })
+            try Dictionary(uniqueKeysWithValues: evaluatedRules.map { ($0.id, try Self.autoDeletePotential($0, state: state, in: db)) })
         }
         var retained: [LibraryAutoDeleteState.Pending] = []
         for var request in state.pending {
-            if request.executing { retained.append(request); continue }
+            if request.executing || !(onlyRules?.contains(request.eligibility.ruleID) ?? true) { retained.append(request); continue }
             // A previous build may have left a second request after Cancel.
             // The durable suppression wins over any still-pending duplicate.
             if state.suppressions.contains(where: { $0.ruleID == request.eligibility.ruleID
@@ -1405,6 +1427,7 @@ public actor LibraryFolderStore {
                 request.eligibility.completionEnds = current.completionEnds
                 if request.pausedForUnregisteredFolder == true {
                     request.pausedForUnregisteredFolder = nil
+                    suspendedRetryBudgets.removeValue(forKey: request.id)
                     request.detail = nil; request.blocked = false; request.retryAfter = nil
                 }
                 if request.detail == "Waiting for the original file or prerequisite episodes to return." {
@@ -1423,6 +1446,11 @@ public actor LibraryFolderStore {
                     if registered == nil || (indexed["state"] as String) != "present"
                         || potential[request.eligibility.ruleID]?.contains(request.eligibility.proof.mediaID) == true {
                         request.blocked = true
+                        if registered != nil, (indexed["state"] as String) == "present" {
+                            request.detail = suspendedRetryBudgets[request.id]?.next == nil
+                                ? "Waiting for a rescan to verify the original file."
+                                : "Waiting for the original file to become readable."
+                        }
                         retained.append(request)
                     }
                 }
@@ -1461,6 +1489,8 @@ public actor LibraryFolderStore {
             }
         }
         state.pending = retained
+        let survivingPaused = Set(retained.filter { $0.pausedForUnregisteredFolder == true }.map(\.id))
+        suspendedRetryBudgets = suspendedRetryBudgets.filter { survivingPaused.contains($0.key) }
         for entry in eligible {
             guard !state.pending.contains(where: { $0.eligibility.proof.matchesSuppressedVersion(entry.proof) }),
                   !state.suppressions.contains(where: { $0.ruleID == entry.ruleID && $0.proof.matchesSuppressedVersion(entry.proof) }),
@@ -1489,7 +1519,10 @@ public actor LibraryFolderStore {
                     .union(state.suppressions.filter { $0.ruleID == ruleID }.map { $0.proof.mediaID })
                 return !ids.isSubset(of: accounted)
             }
-            if unresolved { unscheduledAutoDeleteRetryAt = now.addingTimeInterval(300) }
+            if unresolved {
+                let next = now.addingTimeInterval(300)
+                unscheduledAutoDeleteRetryAt = min(unscheduledAutoDeleteRetryAt ?? next, next)
+            }
         }
         return changed
     }
@@ -1555,11 +1588,19 @@ public actor LibraryFolderStore {
             !$0.executing && $0.blocked && $0.detail == "Waiting for the original file or prerequisite episodes to return."
                 && ($0.retryAfter ?? .distantPast) <= now
         }
-        guard input != lastAutoDeletePollSnapshot || heldRetry
-            || (unscheduledAutoDeleteRetryAt.map { $0 <= now } ?? false) else {
+        let pausedRetryRules = Set(input.state.pending.compactMap { request -> String? in
+            guard !request.executing, request.pausedForUnregisteredFolder == true,
+                  let next = suspendedRetryBudgets[request.id]?.next, next <= now else { return nil }
+            return request.eligibility.ruleID
+        })
+        let normalRefresh = input != lastAutoDeletePollSnapshot || heldRetry
+            || (unscheduledAutoDeleteRetryAt.map { $0 <= now } ?? false)
+        guard normalRefresh || !pausedRetryRules.isEmpty else {
             return .init(changed: false, hasDue: false)
         }
-        let changed = try recomputeAutoDelete(now: now)
+        // A retry alone only evaluates the affected rule and its local
+        // prerequisites, not unrelated enrolled movies or shows.
+        let changed = try recomputeAutoDelete(now: now, onlyRules: normalRefresh ? nil : pausedRetryRules)
         let due = try hasDueAutoDelete(now: now, reconcile: false)
         return .init(changed: changed, hasDue: due)
     }
@@ -2198,6 +2239,8 @@ public actor LibraryFolderStore {
             try Self.invalidateAutoDeleteAfterIndexMutation(in: db)
             return report
         }
+        suspendedRetryBudgets.removeAll()
+        lastAutoDeletePollSnapshot = nil
         return ScanReport(indexedFiles: report.indexed, indexedBytes: report.indexedBytes, unavailableFolders: report.unreachable)
     }
 

@@ -956,6 +956,96 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertGreaterThan(observations.count, beforeDue)
     }
 
+    func testPausedFolderRequestRecoversOnSecondRetryWithoutNewIndexChange() async throws {
+        let (root, db, store, files) = try await fixture(["QA Film (2025).mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        try await mark(store, files, at: completion)
+        let original = try XCTUnwrap(state(db).pending.first)
+        let folder = files[0].deletingLastPathComponent()
+        try await store.remove(original.eligibility.proof.folderID)
+        try await store.add(folder)
+        _ = try await store.scan()
+        let parked = root.appendingPathComponent("Parked.mkv")
+        try FileManager.default.moveItem(at: files[0], to: parked)
+        let measured = LibraryFolderStore(databaseURL: db)
+        let start = completion.addingTimeInterval(60)
+        _ = try await measured.pollAutoDelete(now: start)
+        _ = try await measured.pollAutoDelete(now: start.addingTimeInterval(300))
+        try FileManager.default.moveItem(at: parked, to: files[0])
+        _ = try await measured.pollAutoDelete(now: start.addingTimeInterval(599))
+        XCTAssertEqual(try state(db).pending.first?.pausedForUnregisteredFolder, true)
+        _ = try await measured.pollAutoDelete(now: start.addingTimeInterval(600))
+        let recovered = try XCTUnwrap(state(db).pending.first)
+        XCTAssertNotEqual(recovered.pausedForUnregisteredFolder, true)
+        XCTAssertEqual(recovered.id, original.id)
+        XCTAssertEqual(recovered.due, original.due)
+        XCTAssertEqual(recovered.eligibility.eligibleAt, original.eligibility.eligibleAt)
+    }
+
+    func testPausedFolderRequestKeepsDeadlineAcrossRelaunchDuringRetry() async throws {
+        let (_, db, store, files) = try await fixture(["QA Film (2025).mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        try await mark(store, files, at: completion)
+        let original = try XCTUnwrap(state(db).pending.first)
+        try await store.remove(original.eligibility.proof.folderID)
+        try await store.add(files[0].deletingLastPathComponent())
+        _ = try await store.scan()
+        let temporarilyUnavailable = LibraryFolderStore(databaseURL: db, volumeUUID: { _ in "temporarily-unavailable" })
+        let start = completion.addingTimeInterval(60)
+        _ = try await temporarilyUnavailable.pollAutoDelete(now: start)
+        _ = try await temporarilyUnavailable.pollAutoDelete(now: start.addingTimeInterval(300))
+        XCTAssertEqual(try state(db).pending.first?.pausedForUnregisteredFolder, true)
+        // Reopening the app establishes a fresh store and scan, not a new timer.
+        let reopened = LibraryFolderStore(databaseURL: db)
+        _ = try await reopened.scan()
+        _ = try await reopened.pollAutoDelete(now: start.addingTimeInterval(301))
+        let recovered = try XCTUnwrap(state(db).pending.first)
+        XCTAssertNotEqual(recovered.pausedForUnregisteredFolder, true)
+        XCTAssertEqual(recovered.id, original.id)
+        XCTAssertEqual(recovered.due, original.due)
+    }
+
+    func testPausedFolderRequestRetriesThreeTimesAndRescanRestartsBudget() async throws {
+        let (root, db, store, files) = try await fixture(["QA Film (2025).mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        try await mark(store, files, at: completion)
+        let original = try XCTUnwrap(state(db).pending.first)
+        let folder = files[0].deletingLastPathComponent()
+        try await store.remove(original.eligibility.proof.folderID)
+        try await store.add(folder)
+        _ = try await store.scan()
+        let parked = root.appendingPathComponent("Parked.mkv")
+        try FileManager.default.moveItem(at: files[0], to: parked)
+        let counter = AutoDeleteVolumeCounter()
+        let measured = LibraryFolderStore(databaseURL: db, volumeUUID: { url in
+            counter.increment()
+            return try url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+        })
+        let start = completion.addingTimeInterval(60)
+        _ = try await measured.pollAutoDelete(now: start)
+        let initial = counter.count
+        _ = try await measured.pollAutoDelete(now: start.addingTimeInterval(299))
+        XCTAssertEqual(counter.count, initial)
+        for i in 1...3 {
+            let before = counter.count
+            _ = try await measured.pollAutoDelete(now: start.addingTimeInterval(Double(i * 300)))
+            XCTAssertGreaterThan(counter.count, before)
+            XCTAssertEqual(try state(db).pending.first?.id, original.id)
+            XCTAssertEqual(try state(db).pending.first?.due, original.due)
+        }
+        let exhausted = counter.count
+        try FileManager.default.moveItem(at: parked, to: files[0])
+        _ = try await measured.pollAutoDelete(now: start.addingTimeInterval(1200))
+        XCTAssertEqual(counter.count, exhausted)
+        XCTAssertEqual(try state(db).pending.first?.pausedForUnregisteredFolder, true)
+        _ = try await measured.scan()
+        _ = try await measured.pollAutoDelete(now: start.addingTimeInterval(1201))
+        let restored = try XCTUnwrap(state(db).pending.first)
+        XCTAssertNotEqual(restored.pausedForUnregisteredFolder, true)
+        XCTAssertEqual(restored.id, original.id)
+        XCTAssertEqual(restored.due, original.due)
+    }
+
     func testIdlePollRetriesTemporaryPendingHoldsWithoutRepeatedPhysicalChecks() async throws {
         let (_, db, store, files) = try await fixture((1...2).map { "QA Show/Season 01/QA Show S01E0\($0).mkv" })
         try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
