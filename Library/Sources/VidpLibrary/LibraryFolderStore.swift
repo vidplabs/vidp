@@ -1342,6 +1342,39 @@ public actor LibraryFolderStore {
             && row.fingerprint == proof.fingerprint && row.resourceID == proof.resourceID
     }
 
+    /// An explicit visibility change may have withdrawn the pending timer,
+    /// while the user's exact movie opt-in remains enabled. Re-registering
+    /// the same folder changes only its database ID, not that authorization.
+    /// Rebind the durable rule separately; never recreate an old deadline.
+    /// All other physical and pathname fields must match before adopting a
+    /// fresh strict proof. Renames, replacements and linked copies do not
+    /// acquire consent through this recovery.
+    private func rebindMovieRulesWithoutPendingRequests(_ state: inout LibraryAutoDeleteState,
+                                                        onlyRules: Set<String>?) throws {
+        let pendingRuleIDs = Set(state.pending.map { $0.eligibility.ruleID })
+        for index in state.rules.indices {
+            let rule = state.rules[index]
+            guard !rule.scope.isSeries, !pendingRuleIDs.contains(rule.id),
+                  onlyRules?.contains(rule.id) ?? true,
+                  let old = rule.movieProof else { continue }
+            let manifest = try diskManifest(.video(old.mediaID))
+            guard manifest.count == 1, let row = manifest.first, row.state == "present",
+                  row.folderID != old.folderID, row.folderPath == old.folderPath,
+                  row.relativePath == old.relativePath, row.volume == old.volume,
+                  row.size == old.size, row.mtime == old.mtime,
+                  old.fingerprint != nil, row.fingerprint == old.fingerprint,
+                  row.resourceID == old.resourceID,
+                  let candidate = try autoDeleteCandidate(path: old.path, state: state),
+                  !candidate.scope.isSeries, candidate.scope.movieID == rule.scope.movieID else { continue }
+            let fresh = candidate.proof
+            guard fresh.mediaID == old.mediaID, fresh.path == old.path,
+                  fresh.identity == old.identity, fresh.parentIdentity == old.parentIdentity,
+                  fresh.fingerprint == old.fingerprint else { continue }
+            state.rules[index] = .init(id: rule.id, scope: candidate.scope, movieProof: fresh,
+                                      delayHours: rule.delayHours, gap: rule.gap)
+        }
+    }
+
     /// Rebind a suspended request only to the same exact physical version
     /// after a folder is registered again. The fresh proof still undergoes
     /// the normal watched, rule, eligibility and unlink validation below.
@@ -1416,6 +1449,7 @@ public actor LibraryFolderStore {
         guard state.configuration.enabled, !state.rules.isEmpty else { return false }
         let previous = state
         try rebindSuspendedRequests(&state, now: now, onlyRules: onlyRules)
+        try rebindMovieRulesWithoutPendingRequests(&state, onlyRules: onlyRules)
         let evaluatedRules = state.rules.filter { onlyRules?.contains($0.id) ?? true }
         let eligible = try evaluatedRules.flatMap { try autoDeleteEligible($0, state: state, now: now) }
         // Only a fresh canonical watched/position write can release an exact
@@ -2286,7 +2320,9 @@ public actor LibraryFolderStore {
             guard let root = try String.fetchOne(db, sql: "SELECT last_known_path FROM library_folder WHERE id = ?",
                                                 arguments: [id]) else { return }
             try Self.pruneAutoDeleteEpisodeReceipts(in: db)
+            var enrolledMovieIDs: Set<Int64> = []
             if var state = try? LibraryAutoDeleteState.load(db) {
+                enrolledMovieIDs = Set(state.rules.compactMap { $0.movieProof?.mediaID })
                 let previous = state
                 for index in state.pending.indices where !state.pending[index].executing && state.pending[index].eligibility.proof.folderID == id {
                     state.pending[index].pausedForUnregisteredFolder = true
@@ -2319,7 +2355,7 @@ public actor LibraryFolderStore {
                 let hasBinding: Bool = file["has_binding"]
                 let hasVisibilityDecision: Bool = file["has_visibility_decision"]
                 let hasItemVisibilityDecision: Bool = file["has_item_visibility_decision"]
-                guard historyID != nil || hasBinding || itemID != nil || hasVisibilityDecision || hasItemVisibilityDecision else {
+                guard historyID != nil || hasBinding || itemID != nil || hasVisibilityDecision || hasItemVisibilityDecision || enrolledMovieIDs.contains(fileID) else {
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                     continue
                 }
@@ -2337,7 +2373,7 @@ public actor LibraryFolderStore {
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                     continue
                 }
-                guard historyID != nil || hasBinding || hasVisibilityDecision || hasItemVisibilityDecision else {
+                guard historyID != nil || hasBinding || hasVisibilityDecision || hasItemVisibilityDecision || enrolledMovieIDs.contains(fileID) else {
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                     continue
                 }
