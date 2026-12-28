@@ -122,5 +122,13 @@ struct LibraryNavigation {
         default:
             break
         }
+        // When the last folder is removed, details and historical navigation
+        // cannot refer to registered media anymore. Preserve the selected tab
+        // so it can present its shared first-folder state.
+        if folders.isEmpty {
+            detail = nil
+            backStack.removeAll()
+            forwardStack.removeAll()
+        }
     }
 }

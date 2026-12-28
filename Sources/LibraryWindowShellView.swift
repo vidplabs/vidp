@@ -395,6 +395,9 @@ private struct LibraryShellContent: View {
     private var canAddFolder: Bool { !edits.isBusy && !scanner.isScanning && !scanner.isAutoDeleteExecuting }
     private var contentInset: CGFloat { LibrarySpacing.contentInset(forWindowWidth: windowWidth) }
     private var genreNames: [String] { LibraryV2BrowsePresentation.genreNames(in: videos) }
+    private var noFoldersPresentation: LibraryNoFoldersPresentation? {
+        LibraryNoFoldersPresentation.forDestination(navigation.destination, hasFolders: !folders.isEmpty)
+    }
 
     private var videos: [LibraryFolderStore.IndexedVideo] { indexedRows.browse }
     private var detailVideos: [LibraryFolderStore.IndexedVideo] { indexedRows.detail(for: navigation.detail) }
@@ -413,7 +416,7 @@ private struct LibraryShellContent: View {
     var body: some View {
         ZStack(alignment: .top) {
             LibraryNativeWindowBackdrop().ignoresSafeArea(edges: .top)
-            if navigation.detail != nil || (navigation.destination == .home && heroHeight > 0) {
+            if noFoldersPresentation == nil && (navigation.detail != nil || (navigation.destination == .home && heroHeight > 0)) {
                 LibraryHeroArtwork(posterStyle: activeHeroPosterStyle)
                     .frame(height: navigation.detail != nil ? seriesHeroHeight : heroHeight)
                     .offset(y: -(navigation.detail != nil ? seriesOffset : homeOffset))
@@ -438,7 +441,7 @@ private struct LibraryShellContent: View {
                     // Modern chrome and artwork stay full-bleed. Classic
                     // browse headers must remain outside AppKit's toolbar hit region.
                     .ignoresSafeArea(edges: browseChromePolicy.detailEdges(
-                        artworkBacked: navigation.detail != nil || navigation.destination == .home))
+                        artworkBacked: noFoldersPresentation != nil || navigation.detail != nil || navigation.destination == .home))
                     .onGeometryChange(for: CGRect.self) { proxy in
                         proxy.frame(in: .named("librarySplit"))
                     } action: { frame in
@@ -518,7 +521,9 @@ private struct LibraryShellContent: View {
 
     private var detailContent: some View {
         ZStack(alignment: .topLeading) {
-            if let target = navigation.detail {
+            if let presentation = noFoldersPresentation {
+                LibraryNoFoldersView(presentation: presentation, canAddFolder: canAddFolder, addFolder: chooseFolder)
+            } else if let target = navigation.detail {
                 LibraryNativeWindowBackdrop()
                 switch target {
                 case .series(let showID):
@@ -536,9 +541,8 @@ private struct LibraryShellContent: View {
                 }
             } else if navigation.destination == .home {
                 LibraryNativeWindowBackdrop()
-                LibraryHomeView(videos: videos, hasFolders: !folders.isEmpty, canAddFolder: canAddFolder,
-                                heroHeight: $heroHeight, scrollOffset: $homeOffset,
-                                play: play, addFolder: chooseFolder, openPoster: openPoster, openInfo: openInfo, loadTracks: loadTracks, openDestination: openHomeSection,
+                LibraryHomeView(videos: videos, heroHeight: $heroHeight, scrollOffset: $homeOffset,
+                                play: play, openPoster: openPoster, openInfo: openInfo, loadTracks: loadTracks, openDestination: openHomeSection,
                                 updateContinueWatching: updateContinueWatching, markPortraitWatched: markPortraitWatched,
                                 fileInfo: heroFileInfo, canPlay: canPlay, isScanning: scanner.isScanning,
                                 allFoldersOffline: !folders.isEmpty && folders.allSatisfy { !$0.isAvailable },
@@ -554,8 +558,6 @@ private struct LibraryShellContent: View {
                 } content: {
                     LibraryRecentlyAddedView(videos: videos, canPlay: canPlay, play: play, openPoster: openPoster,
                                              markPortraitWatched: markPortraitWatched, loadTracks: loadTracks, titleFilter: titleFilter,
-                                             emptyLibraryAction: folders.isEmpty ? AnyView(Button("Add Folder", systemImage: "plus", action: chooseFolder)
-                                                .libraryActionCursor().disabled(!canAddFolder)) : nil,
                                              allShowVideos: indexedRows.members)
                 }
                 .background {
@@ -570,7 +572,7 @@ private struct LibraryShellContent: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            if navigation.detail == nil && showsTitleFilter && folder?.isAvailable != false {
+            if noFoldersPresentation == nil && navigation.detail == nil && showsTitleFilter && folder?.isAvailable != false {
                 LibraryTitleFilterShortcut(isFieldFocused: titleFilterFocused,
                                            focus: focusTitleFilter, escape: escapeTitleFilter)
             }
@@ -654,13 +656,7 @@ private struct LibraryShellContent: View {
         } content: {
             if navigation.destination == .search {
                 if searchQuery.isEmpty {
-                    if folders.isEmpty {
-                        emptyBrowseContent
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .padding(.horizontal, contentInset)
-                    } else {
-                        Spacer(minLength: 0)
-                    }
+                    Spacer(minLength: 0)
                 } else if visibleEntries.isEmpty {
                     LibraryV2BrowseEmptyState(title: LibraryV2BrowsePresentation.noResultsTitle(query: searchQuery),
                                                symbol: "magnifyingglass",
@@ -1046,7 +1042,7 @@ private struct LibraryShellContent: View {
     }
 
     private func focusTitleFilter() {
-        guard showsTitleFilter, navigation.detail == nil else { return }
+        guard noFoldersPresentation == nil, showsTitleFilter, navigation.detail == nil else { return }
         titleFilterFocused = true
     }
 
@@ -1596,6 +1592,13 @@ private struct LibraryShellContent: View {
             let rows = try await scanner.store.indexedVideos(includingMissingFor: scope, includingMissingShowMembers: true,
                                                              retainingInfoVideoID: requestedInfo?.retainedVideoID)
             guard !Task.isCancelled, generation == refreshGeneration, navigation.detail == target else { return }
+            if !folders.isEmpty && updatedFolders.isEmpty {
+                clearDestinationContext()
+                query = ""
+                heroHeight = 0
+                seriesHeroHeight = 0
+                seriesOffset = 0
+            }
             folders = updatedFolders
             let projection = LibraryItemRows(rows)
             indexedRows = projection
