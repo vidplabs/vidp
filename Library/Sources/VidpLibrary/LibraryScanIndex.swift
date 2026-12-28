@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Foundation
+import Darwin
 import GRDB
 
 enum LibraryScanIndex {
@@ -432,7 +433,7 @@ enum LibraryScanIndex {
                     """, arguments: [id, file.size, file.mtime, file.fingerprint])
                 try db.execute(sql: """
                     UPDATE media_file SET folder_id = ?, rel_path = ?, size = ?, mtime = ?,
-                      file_resource_id = ?, fingerprint = ?, state = 'present', missing_since = NULL,
+                      file_resource_id = ?, fingerprint = ?, state = 'present', missing_since = NULL, app_trashed = 0,
                       scan_provisional = ?, playback_detached = 0,
                       finder_added_at = coalesce(?, finder_added_at)
                     WHERE id = ?
@@ -483,24 +484,66 @@ enum LibraryScanIndex {
                 WHERE id = ?
                 """, arguments: [timestamp, old.id])
         }
+        // Cleanup happens only after all enabled roots have been completely
+        // observed and move reconciliation has finished. A scoped/partial scan
+        // or unreachable root cannot distinguish a cross-folder move from
+        // genuine absence. Listed but unreadable files also remain indexed.
+        if fullyObserved && !scanned.isEmpty {
+            // Recheck the root and the exact old path immediately before the
+            // DB purge. A root disappearing after its walk, an unreadable
+            // path, or a file returning after enumeration is not absence.
+            func confirmedAbsent(_ path: String, root: String, expectedVolume: String?) -> Bool {
+                var directory: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: root, isDirectory: &directory), directory.boolValue,
+                      FileManager.default.isReadableFile(atPath: root) else { return false }
+                if let expectedVolume {
+                    guard (try? URL(fileURLWithPath: root).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString) == expectedVolume else { return false }
+                }
+                var node = stat()
+                guard lstat(path, &node) != 0 else { return false }
+                return errno == ENOENT || errno == ENOTDIR
+            }
+            var purge: [(id: Int64, path: String?, fingerprint: Data?, item: Int64?)] = []
+            for old in previous where !reused.contains(old.id) && scanned.contains(old.path.folder)
+                && !hasNewerObservation(old.path) && !deferredPaths.contains(old.absolutePath) {
+                guard let current = try Row.fetchOne(db, sql: """
+                    SELECT id, item_id, rel_path, state, missing_since, app_trashed, fingerprint FROM media_file WHERE id = ?
+                    """, arguments: [old.id]), !(current["app_trashed"] as Bool) else { continue }
+                let relative: String = current["rel_path"], state: String = current["state"]
+                // A synthetic retired path represents a displaced identity,
+                // not a real path whose absence was observed. Keep it for a
+                // later proven move; never erase it just because the fake
+                // internal pathname wasn't listed by the scanner.
+                guard !relative.hasPrefix(".vidp-retired/") else { continue }
+                let absent = !listedPaths.contains(old.path) && !listedAbsolutePaths.contains(old.absolutePath)
+                guard absent, let root = roots[old.path.folder],
+                      confirmedAbsent(old.absolutePath, root: root, expectedVolume: old.volume),
+                      (state == "missing" || (state == "ignored" && (current["missing_since"] as Double?) != nil)) else { continue }
+                purge.append((old.id, old.absolutePath, current["fingerprint"], current["item_id"]))
+            }
+            // A file previously detached by an explicit folder removal is
+            // kept while unregistered. Once its original path is covered by
+            // a complete scan, verified absent and no move was matched, that
+            // stale detached row can be cleaned too. Standalone playback
+            // outside the registered roots is not in scope.
+            let detached = try Row.fetchAll(db, sql: """
+                SELECT id, rel_path, fingerprint, item_id FROM media_file
+                WHERE folder_id IS NULL AND playback_detached = 1 AND app_trashed = 0
+                """)
+            for row in detached {
+                let path: String = row["rel_path"]
+                let covering = available.first { input in
+                    let root = input.registeredPath
+                    return path.hasPrefix(root == "/" ? "/" : root + "/")
+                }
+                guard let covering, confirmedAbsent(path, root: covering.registeredPath, expectedVolume: covering.result.root.volume),
+                      !listedAbsolutePaths.contains(path), newerByPath[path] == nil,
+                      !removalGuards.contains(LibraryPlaybackStore.permanentRemovalPathKey(path)) else { continue }
+                purge.append((row["id"], path, row["fingerprint"], row["item_id"]))
+            }
+            try purgeMediaRows(purge, in: db)
+        }
         for id in scanned {
-            let deadline = timestamp - 30 * 24 * 60 * 60
-            // Keep history and hand-edited matches available to a later move
-            // while dropping the old slot from the active library.
-            try db.execute(sql: """
-                UPDATE media_file SET state = 'ignored'
-                WHERE folder_id = ? AND state = 'missing' AND missing_since <= ?
-                  AND (user_ignored = 1 OR user_visibility_updated_at IS NOT NULL
-                       OR EXISTS (SELECT 1 FROM item WHERE id = media_file.item_id
-                             AND (local_grouping = 0 OR locked = 1 OR provider IS NOT NULL OR match_state = 'manual'))
-                       OR EXISTS (SELECT 1 FROM item i LEFT JOIN show s ON s.id = i.show_id
-                            WHERE i.id = media_file.item_id
-                              AND (i.user_visibility_updated_at IS NOT NULL OR s.user_visibility_updated_at IS NOT NULL))
-                       OR EXISTS (SELECT 1 FROM playback_state WHERE media_file_id = media_file.id))
-                """, arguments: [id, deadline])
-            try db.execute(sql: """
-                DELETE FROM media_file WHERE folder_id = ? AND state = 'missing' AND missing_since <= ?
-                """, arguments: [id, deadline])
             try db.execute(sql: "UPDATE library_folder SET last_scan_at = ? WHERE id = ?", arguments: [timestamp, id])
         }
         try db.execute(sql: """
@@ -520,6 +563,55 @@ enum LibraryScanIndex {
             try LibrarySchema.rebuildSearchIndex(in: db)
         }
         return report
+    }
+
+    /// Database-only cleanup shared by conclusive external absence and
+    /// explicitly trashed files whose Undo opportunity has ended.
+    static func purgeMediaRows(_ purge: [(id: Int64, path: String?, fingerprint: Data?, item: Int64?)],
+                               in db: Database) throws {
+        guard !purge.isEmpty else { return }
+        let epoch = try LibraryPlaybackStore.nextObservationRevision(in: db)
+        let ids = Set(purge.map { $0.id })
+        let items = Set(purge.compactMap { $0.item })
+        // Block stale in-flight playback observations from recreating
+        // the just-purged file, without ever unlinking anything here.
+        for row in purge {
+            if let path = row.path {
+                try db.execute(sql: """
+                    INSERT INTO permanent_removal_path_epoch(path_hash, revision) VALUES (?, ?)
+                    ON CONFLICT(path_hash) DO UPDATE SET revision = excluded.revision
+                    WHERE excluded.revision > permanent_removal_path_epoch.revision
+                    """, arguments: [LibraryPlaybackStore.permanentRemovalPathKey(path), epoch])
+                if let fingerprint = row.fingerprint {
+                    try db.execute(sql: "DELETE FROM playback_path_identity WHERE path = ? AND fingerprint = ?", arguments: [path, fingerprint])
+                }
+            }
+            try db.execute(sql: """
+                INSERT OR IGNORE INTO permanent_removal_revoked_binding(token)
+                SELECT token FROM media_playback_binding WHERE media_file_id = ?
+                """, arguments: [row.id])
+            try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [row.id])
+        }
+        if var state = try? LibraryAutoDeleteState.load(db) {
+            state.forgetDeleted(mediaIDs: ids, removedRuleIDs: [])
+            state.eligibilityInvalidation = UUID()
+            try state.save(db)
+        }
+        for item in items {
+            // Linked file versions share logical metadata. Delete only
+            // an item whose last physical file entry was purged.
+            try db.execute(sql: """
+                DELETE FROM item WHERE id = ? AND NOT EXISTS (SELECT 1 FROM media_file WHERE item_id = ?)
+                """, arguments: [item, item])
+            if db.changesCount > 0 {
+                try db.execute(sql: "DELETE FROM credit WHERE owner_type = 'item' AND owner_id = ?", arguments: [item])
+            }
+        }
+        try db.execute(sql: """
+            DELETE FROM season WHERE show_id IN (SELECT id FROM show WHERE local_group_key IS NOT NULL AND provider IS NULL)
+              AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = season.show_id AND season_number = season.number)
+            """)
+        try LibraryAutoDeleteState.purgeUnenrolledOrphanLocalShows(in: db)
     }
 
     // Multiple vacated paths can describe the same verified inode after

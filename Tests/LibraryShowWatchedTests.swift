@@ -54,7 +54,10 @@ final class LibraryShowWatchedTests: XCTestCase {
         _ = try await store.setLibraryHidden(.video(hidden.id), hidden: true)
         let parked = folder.deletingLastPathComponent().appendingPathComponent("temporarily-unavailable")
         try FileManager.default.moveItem(at: folder.appendingPathComponent(missing.relativePath), to: parked)
-        _ = try await store.scan()
+        // Preserve the incomplete-scan case, not confirmed external deletion.
+        try await pool.write { db in
+            try db.execute(sql: "UPDATE media_file SET state = 'missing', missing_since = 1 WHERE id = ?", arguments: [missing.id])
+        }
 
         let browse = try await store.indexedVideos().filter { $0.showID == showID }
         let detail = try await store.indexedVideos(includingMissingFor: .show(showID)).filter { $0.showID == showID }

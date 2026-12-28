@@ -265,25 +265,22 @@ final class LibraryPlaybackSessionTests: XCTestCase {
         debugSession.saveTrack(path: file.path, track: .audio, id: 2)
         await withCheckedContinuation { continuation in debugSession.flush { continuation.resume() } }
         try FileManager.default.removeItem(at: file); _ = try await scanner.scan()
-        let missing = try await scanner.indexedVideos(includingMissingFor: .video(old.id))
-        XCTAssertTrue(try XCTUnwrap(missing.first).isMissing)
-        try Data(repeating: 62, count: 1_100_001).write(to: file)
-        production.set(112.0, forKey: "pos:" + file.path); production.set(4, forKey: "aid:" + file.path); production.set(0, forKey: "sid:" + file.path)
-        let before = try await load(production, db, [file.path])
-        XCTAssertEqual(before[file.path], .init(position: 112, duration: nil, watched: false, audioTrackID: 4, subtitleTrackID: 0))
-        for prefix in ["pos:", "aid:", "sid:"] { XCTAssertNil(production.object(forKey: prefix + file.path)) }
-        _ = try await scanner.scan()
-        let indexed = try await scanner.indexedVideos()
-        let replacement = try XCTUnwrap(indexed.first { $0.relativePath == file.lastPathComponent })
-        XCTAssertNotEqual(replacement.id, old.id); XCTAssertEqual(replacement.resumePosition, 112)
-        let after = try await load(production, db, [file.path]); XCTAssertEqual(after, before)
         let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
         try await database.pool.read { db in
-            let oldState = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT p.position, p.aid, p.sid FROM playback_state p WHERE media_file_id = ?", arguments: [old.id]))
-            XCTAssertEqual(oldState["position"] as Double, 375); XCTAssertEqual(oldState["aid"] as Int, 2); XCTAssertNil(oldState["sid"] as Int?)
-            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM permanent_removal_path_epoch"), 0)
+            XCTAssertNil(try Int64.fetchOne(db, sql: "SELECT id FROM media_file WHERE id = ?", arguments: [old.id]))
+            XCTAssertNil(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id = ?", arguments: [old.id]))
         }
+        try Data(repeating: 62, count: 1_100_001).write(to: file)
+        _ = try await scanner.scan()
+        let history = LibraryPlaybackStore(pool: database.pool)
+        let (fresh, _) = try history.bindPlayback(for: file.path)
+        XCTAssertNil(try history.position(for: file.path)?.resumePosition)
+        try history.savePosition(for: file.path, position: 112, duration: 1000, binding: fresh)
+        try history.saveTrack(for: file.path, track: .audio, id: 4, binding: fresh)
+        XCTAssertEqual(try history.position(for: file.path)?.resumePosition, 112)
+        XCTAssertEqual(try history.position(for: file.path)?.audioTrackID, 4)
     }
+
 
     func testUnfingerprintedV1StandaloneHistoryDefersUntilScanEstablishesIdentity() async throws {
         let (db, _, defaults) = try fixture()

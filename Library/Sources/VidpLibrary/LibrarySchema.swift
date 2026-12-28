@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import Foundation
 import GRDB
 
 enum LibrarySchema {
@@ -225,6 +226,23 @@ enum LibrarySchema {
         }
         migrator.registerMigration("library-v13-repair-auto-delete-series-bindings") { db in
             try LibraryAutoDeleteState.repairSeriesBindings(in: db)
+        }
+        migrator.registerMigration("library-v14-local-auto-delete-and-scan-cleanup") { db in
+            // Older numeric show IDs could teach an unrelated season or
+            // classification boundary. These ordering caches no longer drive
+            // eligibility; keep the actual classification, watched state,
+            // rules, suppressions and exact valid pending deadlines.
+            try LibraryAutoDeleteState.repairSeriesBindings(in: db)
+            if var state = try? LibraryAutoDeleteState.load(db) {
+                state.seasonStarts = nil
+                state.seasonEnds = nil
+                state.classificationBlocks = nil
+                state.eligibilityInvalidation = UUID()
+                try state.save(db)
+            }
+            // Explicit app Move to Trash still has a recoverable receipt;
+            // ordinary external disappearance does not.
+            try db.execute(sql: "ALTER TABLE media_file ADD COLUMN app_trashed INTEGER NOT NULL DEFAULT 0 CHECK(app_trashed IN (0,1))")
         }
         return migrator
     }

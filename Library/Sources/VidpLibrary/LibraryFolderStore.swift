@@ -46,6 +46,7 @@ public actor LibraryFolderStore {
     private let diskOperations: LibraryDiskOperations
     private var database: LibraryDatabase?
     private var scanActive = false
+    private var activeTrashReceipts: [UUID: LibraryTrashReceipt] = [:]
     // An in-memory optimization only. Restart always reconciles persisted
     // rules; no cached state is ever used to authorize a physical unlink.
     private var lastAutoDeletePollSnapshot: AutoDeletePollSnapshot?
@@ -683,7 +684,7 @@ public actor LibraryFolderStore {
                     }
                 }
                 succeeded += 1
-                if let receipt { receipts.append(receipt) }
+                if let receipt { receipts.append(receipt); activeTrashReceipts[receipt.id] = receipt }
                 // Never misreport an already successful filesystem operation
                 // because indexing failed afterward. Trash retains history;
                 // explicit permanent removal purges only the exact file.
@@ -700,7 +701,13 @@ public actor LibraryFolderStore {
                             cleanupFailures.append("\(file.url.lastPathComponent): file deleted, but Library history cleanup failed (\(error.localizedDescription)). Rescan while Vidp is open to retry; do not assume history was removed.")
                         }
                     }
-                } else if (try? updateDiskIndex(file, missing: true)) != true { needsRescan = true }
+                } else {
+                    if (try? updateDiskIndex(file, missing: true)) != true { needsRescan = true }
+                    if receipt == nil {
+                        do { _ = try purgeExpiredTrashRows() }
+                        catch { cleanupFailures.append("\(file.url.lastPathComponent): moved to Trash, but history cleanup is pending.") }
+                    }
+                }
             } catch {
                 failures.append("\(file.url.lastPathComponent): \(error.localizedDescription)")
             }
@@ -748,7 +755,8 @@ public actor LibraryFolderStore {
         for receipt in receipts {
             let file = receipt.file
             do {
-                guard let original = file.rows.first else { throw LibraryDiskActionError.unavailableDestination }
+                guard activeTrashReceipts[receipt.id] != nil,
+                      let original = file.rows.first else { throw LibraryDiskActionError.unavailableDestination }
                 let row = try currentRestoreGrant(original)
                 try withDiskRoot(row) { root in
                     try LibraryDiskPath.coordinatedRestore(receipt.trashedURL, file.url) { from, to in
@@ -766,6 +774,7 @@ public actor LibraryFolderStore {
                     }
                 }
                 restored += 1
+                activeTrashReceipts.removeValue(forKey: receipt.id)
                 if (try? updateDiskIndex(file, missing: false)) != true { needsRescan = true }
             } catch {
                 remaining.append(receipt)
@@ -773,6 +782,39 @@ public actor LibraryFolderStore {
             }
         }
         return .init(restoredCount: restored, remaining: remaining, failures: failures, needsRescan: needsRescan)
+    }
+
+    /// Expire only the application's Undo receipts and their indexed data.
+    /// Never touch the actual file in Trash. A restart has no active receipts,
+    /// so the next scan also clears any persisted, expired Trash markers.
+    @discardableResult
+    public func expireTrashUndo(_ receipts: [LibraryTrashReceipt]) throws -> [String] {
+        for receipt in receipts { activeTrashReceipts.removeValue(forKey: receipt.id) }
+        return try purgeExpiredTrashRows()
+    }
+
+    private func purgeExpiredTrashRows() throws -> [String] {
+        let active = Array(activeTrashReceipts.values)
+        return try pool().write { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT m.id, m.item_id, m.fingerprint, m.rel_path,
+                    CASE WHEN m.folder_id IS NULL THEN m.rel_path
+                         ELSE (CASE WHEN f.last_known_path = '/' THEN '/' ELSE f.last_known_path || '/' END) || m.rel_path END AS path
+                FROM media_file m LEFT JOIN library_folder f ON f.id = m.folder_id
+                WHERE m.app_trashed = 1
+                """)
+            let expired: [(id: Int64, path: String?, fingerprint: Data?, item: Int64?)] = rows.compactMap { row in
+                let path: String? = row["path"], fingerprint: Data? = row["fingerprint"]
+                let id: Int64 = row["id"]
+                guard !active.contains(where: { receipt in
+                    receipt.file.rows.contains { $0.id == id } ||
+                    (receipt.file.url.path == path && receipt.file.rows.first?.fingerprint == fingerprint)
+                }) else { return nil }
+                return (id, path, fingerprint, row["item_id"])
+            }
+            try LibraryScanIndex.purgeMediaRows(expired, in: db)
+            return Array(Set(expired.compactMap { $0.path }))
+        }
     }
 
     // MARK: - Opt-in automatic permanent deletion
@@ -891,9 +933,6 @@ public actor LibraryFolderStore {
             state.advanceScopeGeneration(candidate.scope)
             state.rules.append(.init(id: UUID().uuidString, scope: current.scope, movieProof: current.isSeries ? nil : current.proof,
                                      delayHours: state.configuration.delayHours, gap: state.configuration.retainedEpisodes))
-            if let rule = state.rules.last, rule.scope.isSeries {
-                try Self.rememberAutoDeleteSeasonStarts(&state, rule: rule, rows: Self.autoDeleteIndexedState(rule.scope, in: db))
-            }
             try state.save(db)
         }
         _ = try? recomputeAutoDelete(now: now)
@@ -964,8 +1003,8 @@ public actor LibraryFolderStore {
 
     /// Include registered missing, offline, hidden, ignored and duplicate
     /// episodes as blockers. Standalone history (even after direct playback)
-    /// is not an indexed episode. Historical boundaries still
-    /// prevent skipping missing prerequisite slots.
+    /// is not an indexed episode. Only the registered local sequence
+    /// determines which prerequisites apply.
     private func autoDeleteIndexedState(_ scope: LibraryAutoDeleteScope) throws -> [AutoDeleteIndexedState] {
         try pool().read { db in try Self.autoDeleteIndexedState(scope, in: db) }
     }
@@ -1017,9 +1056,6 @@ public actor LibraryFolderStore {
         }
         let completions = Dictionary(grouping: state.pending.filter { $0.eligibility.ruleID == rule.id && $0.eligibility.completionEnds != nil }, by: { $0.eligibility.proof.mediaID })
         let result = try Self.autoDeleteSeriesRun(rows, gap: rule.gap,
-            deleted: state.deletedEpisodeNumbers(for: rule.id),
-            starts: state.seasonStarts?[rule.id] ?? [:], ends: state.seasonEnds?[rule.id] ?? [:],
-            classified: state.classificationBlocks?[rule.id] ?? [],
             priorCompletion: { entry in
                 completions[entry.proof.mediaID]?.first { $0.eligibility.proof == entry.proof }?.eligibility.completionEnds
             }, entry: proof)
@@ -1030,67 +1066,70 @@ public actor LibraryFolderStore {
         }.sorted { ($0.season ?? 0, $0.episode ?? 0, $0.proof.mediaID) < ($1.season ?? 0, $1.episode ?? 0, $1.proof.mediaID) }
     }
 
-    /// The ordinary per-season retention rule remains unchanged until every
-    /// known local episode is complete. A prior terminal request can survive
-    /// newly added episodes, but only while its original watched prefix is
-    /// still valid. A missing slot requires a confirmed automatic receipt.
+    private struct AutoDeleteSlot: Hashable, Comparable {
+        let season: Int
+        let episode: Int
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            (lhs.season, lhs.episode) < (rhs.season, rhs.episode)
+        }
+    }
+
+    /// Each currently registered episode owns its own eligibility. A watched
+    /// episode qualifies after its next `gap` local episodes are watched, or
+    /// when the watched suffix reaches the last registered episode. Unrelated
+    /// preceding episodes and historical, no-longer-indexed seasons are not
+    /// prerequisites. Unavailable, ambiguous or unwatched next slots still
+    /// block their own local chain; no unwatched file can be authorized.
     private static func autoDeleteSeriesRun<Entry>(_ rows: [AutoDeleteIndexedState], gap: Int,
-                                                    deleted: [Int: Set<Int>],
-                                                    starts: [Int: Int], ends: [Int: Int],
-                                                    classified: Set<LibraryAutoDeleteState.ClassificationBlock>,
                                                     priorCompletion: (Entry) -> [Int: Int]?,
                                                     entry: (AutoDeleteIndexedState) throws -> Entry?) rethrows -> [(Entry, [Int: Int]?)] {
-        guard !rows.contains(where: { $0.season == nil }),
-              !classified.contains(where: { $0.season == nil }) else { return [] }
-        let grouped = Dictionary(grouping: rows, by: { $0.season ?? 0 })
-        let seasons = Set(grouped.keys).union(starts.keys).union(ends.keys).union(deleted.keys)
-            .union(classified.compactMap(\.season))
-        var runs: [[Entry]] = []
-        var reached: [Int: Int] = [:]
-        var boundaries: [Int: Int] = [:]
-        var complete = !seasons.isEmpty
-        for season in seasons.sorted() {
-            let members = grouped[season] ?? []
-            let exclusions = classified.filter { $0.season == season }
-            guard season > 0, members.allSatisfy({ ($0.episode ?? 0) > 0 }),
-                  exclusions.allSatisfy({ ($0.episode ?? 0) > 0 }) else { complete = false; continue }
-            let byNumber = Dictionary(grouping: members, by: { $0.episode ?? 0 })
-            let blockedNumbers = Set(exclusions.compactMap(\.episode))
-            let knownDeleted = deleted[season] ?? []
-            let numbers = Set(byNumber.keys).union(blockedNumbers).union(knownDeleted)
-                .union([starts[season], ends[season]].compactMap { $0 })
-            guard let first = numbers.min(), let last = numbers.max() else { complete = false; continue }
-            boundaries[season] = last
-            var number = first
-            var run: [Entry] = []
-            while true {
-                guard !blockedNumbers.contains(number) else { break }
-                if let versions = byNumber[number] {
-                    guard versions.count == 1, let row = versions.first,
-                          row.end == nil || row.end == row.episode, let value = try entry(row) else { break }
-                    run.append(value)
-                } else if !knownDeleted.contains(number) { break }
-                reached[season] = number
-                if number == last { break }
-                number += 1
+        // Without usable numbering we cannot prove which file is last.
+        guard rows.allSatisfy({ ($0.season ?? 0) > 0 && ($0.episode ?? 0) > 0 }) else { return [] }
+        var slots: [AutoDeleteSlot: [AutoDeleteIndexedState]] = [:]
+        for row in rows {
+            let season = row.season!, first = row.episode!
+            let last = row.end ?? first
+            // Grouped/invalid ranges cannot prove a single episode version.
+            // Treat their numbered slots as unavailable rather than skipping them.
+            guard last >= first, last - first <= 1000 else { return [] }
+            for number in first...last {
+                slots[AutoDeleteSlot(season: season, episode: number), default: []].append(row)
             }
-            if reached[season] != last { complete = false }
-            runs.append(run)
         }
-        return runs.flatMap { run in
-            let count = max(0, run.count - gap)
-            return run.enumerated().compactMap { index, value -> (Entry, [Int: Int]?)? in
-                if let prior = priorCompletion(value), let lastSeason = prior.keys.max(),
-                   prior.allSatisfy({ reached[$0.key, default: 0] >= $0.value }),
-                   seasons.filter({ $0 < lastSeason }).allSatisfy({ season in
-                       if let end = boundaries[season] { return reached[season] == end }
-                       return false
-                   }) {
+        let order = slots.keys.sorted()
+        let values: [Entry?] = try order.map { slot in
+            guard let members = slots[slot], members.count == 1, let row = members.first,
+                  row.end == nil || row.end == row.episode else { return nil }
+            return try entry(row)
+        }
+        return order.indices.compactMap { index in
+            guard let value = values[index] else { return nil }
+            // A previously scheduled terminal suffix may remain authorized
+            // when the next episode arrives. Recheck only the original suffix
+            // from this episode forward; an earlier unrelated record is not
+            // evidence for or against this exact request.
+            if let prior = priorCompletion(value), let boundary = prior[order[index].season],
+               boundary >= order[index].episode {
+                let terminal = prior.map { AutoDeleteSlot(season: $0.key, episode: $0.value) }.max()!
+                let originallyCovered = order.indices.dropFirst(index).prefix { order[$0] <= terminal }
+                if originallyCovered.allSatisfy({ values[$0] != nil }) {
                     return (value, prior)
                 }
-                if complete { return (value, boundaries) }
-                return index < count ? (value, nil) : nil
             }
+            let following = order.indices.dropFirst(index + 1)
+            var watched = 0
+            var completion: [Int: Int] = [order[index].season: order[index].episode]
+            for next in following {
+                guard values[next] != nil else {
+                    return watched >= gap ? (value, nil) : nil
+                }
+                watched += 1
+                completion[order[next].season] = order[next].episode
+                if watched >= gap { return (value, nil) }
+            }
+            // A watched last local episode (or watched short terminal suffix)
+            // needs no additional episode before scheduling.
+            return (value, completion)
         }
     }
 
@@ -1103,36 +1142,10 @@ public actor LibraryFolderStore {
             return Set(rows.filter { $0.kind == "movie" && $0.watched && $0.registeredVisible }.map(\.id))
         }
         let completions = Dictionary(grouping: state.pending.filter { $0.eligibility.ruleID == rule.id && $0.eligibility.completionEnds != nil }, by: { $0.eligibility.proof.mediaID })
-        return Set(autoDeleteSeriesRun(rows, gap: rule.gap, deleted: state.deletedEpisodeNumbers(for: rule.id),
-                                       starts: state.seasonStarts?[rule.id] ?? [:], ends: state.seasonEnds?[rule.id] ?? [:],
-                                       classified: state.classificationBlocks?[rule.id] ?? [],
+        return Set(autoDeleteSeriesRun(rows, gap: rule.gap,
                                        priorCompletion: { id in completions[id]?.first?.eligibility.completionEnds }) {
             $0.watched && $0.registeredVisible ? $0.id : nil
         }.map { $0.0 })
-    }
-
-    /// Retain the original beginning even when a later scan, manual purge
-    /// or folder removal deletes its database row. Newly discovered earlier
-    /// episodes lower the boundary; an originally partial season stays valid.
-    private static func rememberAutoDeleteSeasonStarts(_ state: inout LibraryAutoDeleteState,
-                                                        rule: LibraryAutoDeleteState.Rule, rows: [AutoDeleteIndexedState]) {
-        guard rule.scope.isSeries else { return }
-        for row in rows {
-            if let season = row.season, let episode = row.episode {
-                state.rememberSeasonStart(ruleID: rule.id, season: season, episode: episode)
-                if let end = row.end { state.rememberSeasonStart(ruleID: rule.id, season: season, episode: end) }
-            }
-        }
-        // Preserve evidence from older scheduler records that predate the
-        // explicit start boundary, without converting them to new receipts.
-        for (season, episodes) in state.deletedEpisodeNumbers(for: rule.id) {
-            for episode in episodes { state.rememberSeasonStart(ruleID: rule.id, season: season, episode: episode) }
-        }
-        for block in state.classificationBlocks?[rule.id] ?? [] {
-            if let season = block.season, let episode = block.episode {
-                state.rememberSeasonStart(ruleID: rule.id, season: season, episode: episode)
-            }
-        }
     }
 
     /// Once a deleted episode slot is indexed again, it is new material:
@@ -1145,7 +1158,6 @@ public actor LibraryFolderStore {
         var remaining: [String: Set<LibraryAutoDeleteState.DeletedEpisode>] = [:]
         for rule in rules {
             let rows = try autoDeleteIndexedState(rule.scope, in: db)
-            rememberAutoDeleteSeasonStarts(&state, rule: rule, rows: rows)
             guard let slots = receipts[rule.id], !slots.isEmpty else { continue }
             let occupied = Set(rows.compactMap { row -> LibraryAutoDeleteState.DeletedEpisode? in
                 guard let season = row.season, let episode = row.episode else { return nil }
@@ -1215,6 +1227,7 @@ public actor LibraryFolderStore {
         guard state.configuration.enabled, !state.rules.isEmpty else { return }
         let affected = try autoDeleteAffectedRules(state, ids: ids, in: db)
         guard !affected.isEmpty else { return }
+        state.pending.removeAll { !$0.executing && ids.contains($0.eligibility.proof.mediaID) }
         try withdrawIneligibleAutoDeleteRequests(&state, affected: affected, in: db)
         state.suppressions.removeAll { ids.contains($0.proof.mediaID) }
         // Reject a physical reconciliation snapshot begun before this
@@ -1252,17 +1265,6 @@ public actor LibraryFolderStore {
         guard state.configuration.enabled, !state.rules.isEmpty else { return }
         let affected = try autoDeleteAffectedRules(state, ids: ids, showIDs: showIDs, in: db)
         guard !affected.isEmpty else { return }
-        // Classification removes the row from the series query. Preserve
-        // its previous slot as a blocker so reclassifying an unwatched
-        // leading episode cannot newly qualify later files for deletion.
-        for rule in affected where rule.scope.isSeries {
-            let blocks = classificationSelection.filter { $0.kind == "episode" && $0.showID == rule.scope.showID }
-                .map { LibraryAutoDeleteState.ClassificationBlock(mediaID: $0.mediaID, season: $0.season, episode: $0.episode) }
-            if !blocks.isEmpty {
-                if state.classificationBlocks == nil { state.classificationBlocks = [:] }
-                state.classificationBlocks?[rule.id, default: []].formUnion(blocks)
-            }
-        }
         try withdrawIneligibleAutoDeleteRequests(&state, affected: affected, in: db)
         state.eligibilityInvalidation = UUID()
         try state.save(db)
@@ -1297,7 +1299,7 @@ public actor LibraryFolderStore {
             ($0.id, try autoDeletePotential($0, state: state, in: db))
         })
         state.pending.removeAll { request in
-            !request.executing && potential[request.eligibility.ruleID].map {
+            !request.executing && request.pausedForUnregisteredFolder != true && potential[request.eligibility.ruleID].map {
                 !$0.contains(request.eligibility.proof.mediaID)
             } == true
         }
@@ -1309,6 +1311,52 @@ public actor LibraryFolderStore {
         return row.folderID == proof.folderID && row.relativePath == proof.relativePath && row.folderPath == proof.folderPath
             && row.volume == proof.volume && row.size == proof.size && row.mtime == proof.mtime
             && row.fingerprint == proof.fingerprint && row.resourceID == proof.resourceID
+    }
+
+    /// Rebind a suspended request only to the same exact physical version
+    /// after a folder is registered again. The fresh proof still undergoes
+    /// the normal watched, rule, eligibility and unlink validation below.
+    private func rebindSuspendedRequests(_ state: inout LibraryAutoDeleteState) throws {
+        var replaced: Set<String> = []
+        for index in state.pending.indices where state.pending[index].pausedForUnregisteredFolder == true {
+            let pending = state.pending[index], old = pending.eligibility.proof
+            guard !pending.executing,
+                  let ruleIndex = state.rules.firstIndex(where: { $0.id == pending.eligibility.ruleID }) else { continue }
+            let manifest = try diskManifest(.video(old.mediaID))
+            guard manifest.count == 1, let row = manifest.first, row.state == "present" else {
+                // The old version may still be detached, but a different
+                // registered, physically validated occupant at its old path
+                // revokes that request rather than transferring its deadline.
+                if let other = try autoDeleteCandidate(path: old.path, state: state),
+                   other.proof.mediaID != old.mediaID {
+                    replaced.insert(pending.id)
+                }
+                continue
+            }
+            let path = URL(fileURLWithPath: row.folderPath, isDirectory: true).appendingPathComponent(row.relativePath).path
+            guard let candidate = try autoDeleteCandidate(path: path, state: state) else { continue }
+            let fresh = candidate.proof
+            let same = fresh.mediaID == old.mediaID && old.fingerprint != nil && fresh.fingerprint == old.fingerprint
+                && fresh.identity == old.identity && fresh.volume == old.volume
+            let rule = state.rules[ruleIndex]
+            guard same, rule.scope.isSeries == candidate.scope.isSeries,
+                  (rule.scope.isSeries ? rule.scope == candidate.scope : rule.scope.movieID == candidate.scope.movieID) else {
+                // It is now a different or reclassified registered file.
+                // Withdraw the original request, never transfer its consent.
+                replaced.insert(pending.id)
+                continue
+            }
+            if !rule.scope.isSeries {
+                state.rules[ruleIndex] = .init(id: rule.id, scope: candidate.scope, movieProof: fresh,
+                                              delayHours: rule.delayHours, gap: rule.gap)
+            }
+            state.pending[index].eligibility = .init(ruleID: rule.id, proof: fresh,
+                season: candidate.season, episode: candidate.episode, title: candidate.title,
+                eligibleAt: pending.eligibility.eligibleAt, completionEnds: pending.eligibility.completionEnds)
+            // Eligibility below must still prove the watched version and local
+            // neighbor conditions; if it cannot, the request remains held.
+        }
+        state.pending.removeAll { replaced.contains($0.id) }
     }
 
     /// Reconcile canonical persisted watched flags, never an independently
@@ -1324,9 +1372,7 @@ public actor LibraryFolderStore {
         var state = input.state
         guard state.configuration.enabled, !state.rules.isEmpty else { return false }
         let previous = state
-        for (rule, rows) in zip(state.rules, input.rows) {
-            Self.rememberAutoDeleteSeasonStarts(&state, rule: rule, rows: rows)
-        }
+        try rebindSuspendedRequests(&state)
         let eligible = try state.rules.flatMap { try autoDeleteEligible($0, state: state, now: now) }
         // Only a fresh canonical watched/position write can release an exact
         // replay/Cancel suppression. Track preferences never advance this clock.
@@ -1357,10 +1403,29 @@ public actor LibraryFolderStore {
                 && $0.proof.matchesSuppressedVersion(request.eligibility.proof) }) { continue }
             if let current = eligible.first(where: { matches(request.eligibility, $0) }) {
                 request.eligibility.completionEnds = current.completionEnds
+                if request.pausedForUnregisteredFolder == true {
+                    request.pausedForUnregisteredFolder = nil
+                    request.detail = nil; request.blocked = false; request.retryAfter = nil
+                }
                 if request.detail == "Waiting for the original file or prerequisite episodes to return." {
                     request.detail = nil; request.blocked = false
                 }
                 retained.append(request)
+            } else if request.pausedForUnregisteredFolder == true {
+                // Never execute while detached or physically unavailable. A
+                // registered but no-longer-watched/eligible version must not
+                // restore an old deadline after a new viewing cycle.
+                let indexed = try pool().read { db in
+                    try Row.fetchOne(db, sql: "SELECT m.folder_id, m.state, coalesce(p.watched,0) AS watched FROM media_file m LEFT JOIN playback_state p ON p.media_file_id=m.id WHERE m.id=?", arguments: [request.eligibility.proof.mediaID])
+                }
+                if let indexed, (indexed["watched"] as Bool) {
+                    let registered: Int64? = indexed["folder_id"]
+                    if registered == nil || (indexed["state"] as String) != "present"
+                        || potential[request.eligibility.ruleID]?.contains(request.eligibility.proof.mediaID) == true {
+                        request.blocked = true
+                        retained.append(request)
+                    }
+                }
             } else if eligible.contains(where: {
                 $0.ruleID == request.eligibility.ruleID && $0.proof.matchesSuppressedVersion(request.eligibility.proof)
             }) {
@@ -1469,7 +1534,7 @@ public actor LibraryFolderStore {
 
     private static func hasDueAutoDelete(_ state: LibraryAutoDeleteState, now: Date) -> Bool {
         state.configuration.enabled && state.pending.contains {
-            !$0.blocked && !$0.executing && $0.due <= now && ($0.retryAfter ?? .distantPast) <= now
+            $0.pausedForUnregisteredFolder != true && !$0.blocked && !$0.executing && $0.due <= now && ($0.retryAfter ?? .distantPast) <= now
         }
     }
 
@@ -1514,7 +1579,7 @@ public actor LibraryFolderStore {
         guard !scanActive else { return .init(changed: false, deletedPaths: [], warnings: []) }
         let reconciled = try recomputeAutoDelete(now: now)
         var state = try pool().read { try LibraryAutoDeleteState.load($0) }
-        guard state.configuration.enabled, let index = state.pending.firstIndex(where: { !$0.blocked && !$0.executing && $0.due <= now && ($0.retryAfter ?? .distantPast) <= now }) else {
+        guard state.configuration.enabled, let index = state.pending.firstIndex(where: { $0.pausedForUnregisteredFolder != true && !$0.blocked && !$0.executing && $0.due <= now && ($0.retryAfter ?? .distantPast) <= now }) else {
             return .init(changed: reconciled, deletedPaths: [], warnings: [])
         }
         let request = state.pending[index], proof = request.eligibility.proof
@@ -1772,11 +1837,12 @@ public actor LibraryFolderStore {
             // Change availability only for the exact matching indexed version.
             // Leave every playback/metadata/user-decision field untouched.
             try db.execute(sql: """
-                UPDATE media_file SET state = ?, missing_since = CASE WHEN ? THEN coalesce(missing_since, ?) ELSE NULL END
+                UPDATE media_file SET state = ?, missing_since = CASE WHEN ? THEN coalesce(missing_since, ?) ELSE NULL END,
+                    app_trashed = ?
                 WHERE id IN (SELECT m.id FROM media_file m JOIN library_folder f ON f.id = m.folder_id
                     WHERE (CASE WHEN f.last_known_path = '/' THEN '/' ELSE f.last_known_path || '/' END) || m.rel_path = ?
                       AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND f.enabled = 1 AND m.state = ?)
-                """, arguments: [missing ? "missing" : "present", missing, Date().timeIntervalSince1970,
+                """, arguments: [missing ? "missing" : "present", missing, Date().timeIntervalSince1970, missing,
                                    file.url.path, row.size, row.mtime, row.fingerprint, missing ? "present" : "missing"])
             return db.changesCount > 0
         }
@@ -2085,6 +2151,7 @@ public actor LibraryFolderStore {
     public func scan(_ folderID: Int64? = nil, control: LibraryScanControl = LibraryScanControl()) async throws -> ScanReport {
         guard !scanActive else { throw FolderError.scanInProgress }
         try retryPermanentPurges()
+        _ = try purgeExpiredTrashRows()
         scanActive = true
         defer { scanActive = false }
         _ = try folders()
@@ -2154,6 +2221,16 @@ public actor LibraryFolderStore {
             guard let root = try String.fetchOne(db, sql: "SELECT last_known_path FROM library_folder WHERE id = ?",
                                                 arguments: [id]) else { return }
             try Self.pruneAutoDeleteEpisodeReceipts(in: db)
+            if var state = try? LibraryAutoDeleteState.load(db) {
+                let previous = state
+                for index in state.pending.indices where !state.pending[index].executing && state.pending[index].eligibility.proof.folderID == id {
+                    state.pending[index].pausedForUnregisteredFolder = true
+                    state.pending[index].blocked = true
+                    state.pending[index].detail = "Folder removed from Library; waiting for the same file to be registered again."
+                    state.pending[index].retryAfter = nil
+                }
+                if state != previous { state.eligibilityInvalidation = UUID(); try state.save(db) }
+            }
             let files = try Row.fetchAll(db, sql: """
                 SELECT m.id, m.rel_path, m.fingerprint, m.item_id, p.media_file_id AS history_id,
                     m.user_visibility_updated_at IS NOT NULL AS has_visibility_decision,

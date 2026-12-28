@@ -166,6 +166,9 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         var blocked = false
         var executing = false
         var retryAfter: Date?
+        // Explicit folder unregistration suspends, rather than cancels, this
+        // exact pending request. Old JSON decodes nil.
+        var pausedForUnregisteredFolder: Bool? = nil
     }
     /// A rule-confirmed completed unlink, not watch history or a file/path
     /// tombstone. The exact live rows always override these coordinates.

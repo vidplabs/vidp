@@ -44,6 +44,7 @@ public struct LibraryDiskRemovalPlan: Sendable {
 }
 
 public struct LibraryTrashReceipt: Sendable {
+    public let id = UUID()
     let file: LibraryDiskPreparedFile
     let trashedURL: URL
     public var filename: String { file.url.lastPathComponent }

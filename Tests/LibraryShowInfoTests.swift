@@ -55,10 +55,10 @@ final class LibraryShowInfoTests: XCTestCase {
         let parkedMovie = root.appendingPathComponent("parkedMovie")
         try FileManager.default.moveItem(at: missing, to: parked)
         try FileManager.default.moveItem(at: missingMovie, to: parkedMovie)
-        _ = try await store.scan()
-        // Existing scan can legitimately re-index a physically present retired
-        // row. Retire the synthetic fixture explicitly before the snapshot.
+        // Model a still-unconfirmed absence (e.g. an incomplete scan).
+        // A complete successful rescan now permanently purges these missing rows.
         try await pool.write { db in
+            try db.execute(sql: "UPDATE media_file SET state = 'missing', missing_since = 1 WHERE id IN (?, ?)", arguments: [c.id, m.id])
             try db.execute(sql: "UPDATE media_file SET state = 'ignored' WHERE id = ?", arguments: [r.id])
         }
 
