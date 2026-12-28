@@ -600,16 +600,34 @@ struct LibraryPlaybackStore {
         let requested = preferObserved ? """
             input(idx, path) AS (VALUES \(placeholders)),
             requested AS (
-                SELECT i.idx, i.path, p.fingerprint AS observed
+                SELECT i.idx, i.path, p.fingerprint AS observed, p.volume_uuid AS volume
                 FROM input i LEFT JOIN playback_path_identity p ON p.path = i.path
             )
             """ : (volumeScoped ? "requested(idx, path, volume) AS (VALUES \(placeholders))" : "requested(idx, path) AS (VALUES \(placeholders))")
-        let indexedVolume = volumeScoped ? " AND (f.volume_uuid IS NULL OR f.volume_uuid IS r.volume)" : ""
-        let standaloneVolume = volumeScoped ? " AND (m.detached_volume_uuid IS NULL OR m.detached_volume_uuid IS r.volume)" : ""
+        let indexedVolume = preferObserved
+            ? " AND (r.volume IS NULL OR f.volume_uuid IS NULL OR f.volume_uuid IS r.volume)"
+            : (volumeScoped ? " AND (f.volume_uuid IS NULL OR f.volume_uuid IS r.volume)" : "")
+        let standaloneVolume = preferObserved
+            ? " AND (r.volume IS NULL OR m.detached_volume_uuid IS NULL OR m.detached_volume_uuid IS r.volume)"
+            : (volumeScoped ? " AND (m.detached_volume_uuid IS NULL OR m.detached_volume_uuid IS r.volume)" : "")
+        // Batch loads remain entirely in SQLite. Prefer an explicitly
+        // volume-matched row over an older row without volume provenance;
+        // when no observation exists, retain the original lookup order.
+        let verifiedIndexed = preferObserved
+            ? ", min(CASE WHEN r.volume IS NOT NULL AND f.volume_uuid = r.volume THEN m.id END) AS verified_id"
+            : ""
+        let verifiedCandidates = preferObserved ? """
+            s.verified_id, (
+                SELECT m.id FROM media_file m
+                WHERE r.volume IS NOT NULL AND m.folder_id IS NULL AND m.rel_path = r.path
+                  AND m.detached_volume_uuid IS r.volume\(fingerprintClause)
+                ORDER BY m.playback_detached, m.id LIMIT 1
+            ),
+            """ : ""
         return """
             WITH \(requested),
             scanned AS (
-                SELECT r.idx, \(indexedID) AS media_id
+                SELECT r.idx, \(indexedID) AS media_id\(verifiedIndexed)
                 FROM requested r
                 CROSS JOIN library_folder f
                 CROSS JOIN media_file m
@@ -621,7 +639,7 @@ struct LibraryPlaybackStore {
                 GROUP BY r.idx
             ),
             resolved AS (
-                SELECT r.idx, coalesce(s.media_id, (
+                SELECT r.idx, coalesce(\(verifiedCandidates)s.media_id, (
                     SELECT m.id FROM media_file m
                     WHERE m.folder_id IS NULL AND m.rel_path = r.path\(fingerprintClause)\(standaloneVolume)
                     ORDER BY m.playback_detached, m.id LIMIT 1

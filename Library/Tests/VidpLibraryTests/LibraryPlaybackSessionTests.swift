@@ -45,6 +45,74 @@ final class LibraryPlaybackSessionTests: XCTestCase {
         wait(for: [loaded], timeout: 5)
     }
 
+    func testBatchLoadUsesLatestObservedVolumeForIdenticalStandaloneMovies() async throws {
+        try await assertBatchLoadUsesObservedVolume(registeredOriginal: false)
+    }
+
+    func testBatchLoadDoesNotPreferIndexedMovieOnAnotherVolume() async throws {
+        try await assertBatchLoadUsesObservedVolume(registeredOriginal: true)
+    }
+
+    private func assertBatchLoadUsesObservedVolume(registeredOriginal: Bool) async throws {
+        let (db, path, defaults) = try fixture()
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        let a = LibraryPlaybackStore(pool: pool, volumeUUID: { _ in "fixture-volume-A" })
+        let b = LibraryPlaybackStore(pool: pool, volumeUUID: { _ in "fixture-volume-B" })
+        let (original, _) = try a.bindPlayback(for: path)
+        try a.savePosition(for: path, position: 950, duration: 1000, binding: original)
+        try a.saveTrack(for: path, track: .audio, id: 3, binding: original)
+        try a.saveTrack(for: path, track: .subtitle, id: 2, binding: original)
+        if registeredOriginal {
+            let root = URL(fileURLWithPath: path).deletingLastPathComponent().path
+            let relative = URL(fileURLWithPath: path).lastPathComponent
+            try await pool.write { db in
+                try db.execute(sql: """
+                    INSERT INTO library_folder (id, bookmark, last_known_path, display_name, added_at, volume_uuid)
+                    VALUES (1, X'01', ?, 'Volume A', 1, 'fixture-volume-A')
+                    """, arguments: [root])
+                try db.execute(sql: "UPDATE media_file SET folder_id=1,rel_path=?,detached_volume_uuid=NULL WHERE id=?", arguments: [relative, original.id])
+            }
+        }
+        let (copy, initial) = try b.bindPlayback(for: path)
+        XCTAssertNotEqual(copy.id, original.id)
+        XCTAssertNil(initial)
+        let filler = (0..<220).map { "/missing/\($0).mp4" }
+        let empty = try await load(defaults, db, filler + [path])
+        XCTAssertNil(empty[path], "A movie on the newly observed volume has no progress yet")
+        try b.savePosition(for: path, position: 82, duration: 1000, binding: copy)
+        try b.saveTrack(for: path, track: .audio, id: 4, binding: copy)
+        try b.saveTrack(for: path, track: .subtitle, id: 0, binding: copy)
+        let loadedB = try await load(defaults, db, filler + [path])
+        XCTAssertEqual(loadedB[path], .init(position: 82, duration: 1000, watched: false, audioTrackID: 4, subtitleTrackID: 0))
+        // A pre-migration row with unknown provenance must not outrank a
+        // record that actually matches the latest observed volume.
+        try await pool.write { db in
+            if registeredOriginal {
+                try db.execute(sql: "UPDATE library_folder SET volume_uuid=NULL WHERE id=1")
+            } else {
+                try db.execute(sql: "UPDATE media_file SET detached_volume_uuid=NULL WHERE id=?", arguments: [original.id])
+            }
+        }
+        let legacyCollision = try await load(defaults, db, [path])
+        XCTAssertEqual(legacyCollision[path], loadedB[path])
+        try await pool.write { db in
+            if registeredOriginal {
+                try db.execute(sql: "UPDATE library_folder SET volume_uuid='fixture-volume-A' WHERE id=1")
+            } else {
+                try db.execute(sql: "UPDATE media_file SET detached_volume_uuid='fixture-volume-A' WHERE id=?", arguments: [original.id])
+            }
+        }
+        let (reopened, _) = try a.bindPlayback(for: path)
+        XCTAssertEqual(reopened.id, original.id)
+        let loadedA = try await load(defaults, db, [path])
+        XCTAssertEqual(loadedA[path], .init(position: 950, duration: 1000, watched: true, audioTrackID: 3, subtitleTrackID: 2))
+        // Check that an old open stream's checkpoint cannot switch the
+        // current mount observation back to its volume.
+        try b.savePosition(for: path, position: 100, duration: 1000, binding: copy)
+        let afterLateCheckpoint = try await load(defaults, db, [path])
+        XCTAssertEqual(afterLateCheckpoint[path], loadedA[path])
+    }
+
     func testCorruptDatabaseDoesNotClearLegacyDefaultsOrReplaceFile() throws {
         let (url, path, defaults) = try fixture()
         let corrupt = Data("not SQLite".utf8)
