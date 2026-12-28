@@ -1130,6 +1130,52 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
     }
 
+    func testVerifiedDetachedRenameKeepsOriginalIDAfterDirectPlaybackAtDestination() async throws {
+        let (_, db, store, files) = try await fixture(["QA Film (2025).mkv"])
+        let old = try await candidate(store, files[0])
+        try await store.enableAutoDelete(old, now: completion)
+        try await mark(store, files, at: completion)
+        let rule = try XCTUnwrap(state(db).rules.first)
+        let folder = files[0].deletingLastPathComponent()
+        try await store.remove(old.proof.folderID)
+        let renamed = folder.appendingPathComponent("Renamed QA Film (2025).mkv")
+        try FileManager.default.moveItem(at: files[0], to: renamed)
+        let history = LibraryPlaybackStore(pool: try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool)
+        let (direct, _) = try history.bindPlayback(for: renamed.path)
+        XCTAssertNotEqual(direct.id, old.proof.mediaID)
+        try history.saveTrack(for: renamed.path, track: .audio, id: 3, binding: direct)
+        try await store.add(folder)
+        _ = try await store.scan()
+        let candidate = try await candidate(store, renamed)
+        XCTAssertEqual(candidate.proof.mediaID, old.proof.mediaID)
+        XCTAssertEqual(try history.position(for: renamed.path)?.audioTrackID, 3)
+        XCTAssertEqual(try state(db).rules.first?.id, rule.id)
+    }
+
+    func testVerifiedDetachedRenameKeepsOriginalIDAfterScopedDestinationScan() async throws {
+        let (root, db, store, files) = try await fixture(["QA Film (2025).mkv"])
+        let old = try await candidate(store, files[0])
+        try await store.enableAutoDelete(old, now: completion)
+        try await mark(store, files, at: completion)
+        let request = try XCTUnwrap(state(db).pending.first)
+        let second = root.appendingPathComponent("Downloads")
+        try FileManager.default.createDirectory(at: second, withIntermediateDirectories: true)
+        try await store.add(second)
+        let folder = files[0].deletingLastPathComponent()
+        try await store.remove(old.proof.folderID)
+        let renamed = folder.appendingPathComponent("Renamed QA Film (2025).mkv")
+        try FileManager.default.moveItem(at: files[0], to: renamed)
+        try await store.add(folder)
+        let registeredFolders = try await store.folders()
+        let added = try XCTUnwrap(registeredFolders.first { $0.path == folder.resolvingSymlinksInPath().path })
+        _ = try await store.scan(added.id)
+        _ = try await store.scan()
+        let candidate = try await candidate(store, renamed)
+        XCTAssertEqual(candidate.proof.mediaID, old.proof.mediaID)
+        XCTAssertEqual(try state(db).pending.first?.id, request.id)
+        XCTAssertEqual(try state(db).pending.first?.due, request.due)
+    }
+
     func testPreviouslyUnwatchedMovieRuleFollowsVerifiedRenameWhileUnregistered() async throws {
         let (_, db, store, files) = try await fixture(["QA Film (2025).mkv"])
         let old = try await candidate(store, files[0])

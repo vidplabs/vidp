@@ -459,24 +459,37 @@ enum LibraryScanIndex {
             }
 
             let strongDetached = verifiedDetachedByPath[entry.absolutePath].flatMap { reused.contains($0) ? nil : $0 }
+            var strongConflict = false
             if let strongDetached, let target = matchID, target != strongDetached {
-                // A prior scoped scan may have indexed this exact inode at
-                // its new path. Keep the original durable ID when the
-                // destination is verified as that same physical version.
+                // A prior scoped scan or direct playback may have already
+                // created a destination row. Keep the original durable ID
+                // and merge only verified state from the same current file.
                 let targetRow = previous.first { $0.id == target }
-                if targetRow?.identity == entry.identity && targetRow?.fingerprint == entry.file.fingerprint {
+                let sameIndexed = targetRow?.identity == entry.identity && targetRow?.fingerprint == entry.file.fingerprint
+                let sameStandalone = try Bool.fetchOne(db, sql: """
+                    SELECT EXISTS(SELECT 1 FROM media_file WHERE id=? AND folder_id IS NULL
+                      AND playback_detached=0 AND rel_path=? AND fingerprint=?)
+                    """, arguments: [target, entry.absolutePath, entry.file.fingerprint]) == true
+                if sameIndexed || sameStandalone {
                     try absorbPlayback(from: target, into: strongDetached, in: db)
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [target])
                     reused.insert(target)
                     matchID = strongDetached
+                } else if targetRow == nil, try Bool.fetchOne(db, sql: """
+                    SELECT EXISTS(SELECT 1 FROM media_file WHERE id=? AND folder_id IS NULL AND fingerprint IS NULL)
+                    """, arguments: [target]) == true {
+                    // An unproven legacy placeholder cannot displace a
+                    // current exact physical match, and must not be merged.
+                    matchID = strongDetached
+                } else {
+                    // Keep the source held without skipping the destination
+                    // index update; ambiguous history is never transferred.
+                    strongConflict = true
                 }
             }
-            let detached = (strongDetached ?? detachedByPath[entry.absolutePath]).flatMap { reused.contains($0) ? nil : $0 }
+            let detached = strongConflict ? nil : (strongDetached ?? detachedByPath[entry.absolutePath]).flatMap { reused.contains($0) ? nil : $0 }
             if let detached {
                 if let target = matchID, target != detached {
-                    // A strong move source with a conflicting destination
-                    // record remains unresolved rather than losing its ID.
-                    if strongDetached == detached { continue }
                     try absorbPlayback(from: detached, into: target, in: db)
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [detached])
                 } else {
