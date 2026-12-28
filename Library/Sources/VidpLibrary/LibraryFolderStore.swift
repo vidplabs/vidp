@@ -1393,7 +1393,8 @@ public actor LibraryFolderStore {
                 // registered, physically validated occupant at its old path
                 // revokes that request rather than transferring its deadline.
                 if let other = try autoDeleteCandidate(path: old.path, state: state),
-                   other.proof.mediaID != old.mediaID {
+                   other.proof.mediaID != old.mediaID,
+                   other.proof.volume == old.volume {
                     replaced.insert(pending.id)
                 }
                 continue

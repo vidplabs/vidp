@@ -310,8 +310,19 @@ enum LibraryScanIndex {
             }
             let byDigest = Dictionary(grouping: observed, by: { $0.value })
             for (path, digest) in observed where retained.contains(digest) && byDigest[digest]?.count == 1 {
-                detachedByPath[path] = try LibraryPlaybackStore.detachedHistoryID(at: path, fingerprint: digest,
-                                                                                observed: observed, in: db)
+                if let id = try LibraryPlaybackStore.detachedHistoryID(at: path, fingerprint: digest, observed: observed, in: db),
+                   let source = try Row.fetchOne(db, sql: "SELECT rel_path,detached_volume_uuid FROM media_file WHERE id=?", arguments: [id]) {
+                    let oldPath: String = source["rel_path"]
+                    let volume: String? = source["detached_volume_uuid"]
+                    let covering = available.filter { input in
+                        oldPath.hasPrefix(input.registeredPath == "/" ? "/" : input.registeredPath + "/")
+                    }
+                    // A replacement observed at the same mount path on
+                    // another volume is not evidence that the old file moved.
+                    if volume == nil || covering.isEmpty || covering.contains(where: { $0.result.root.volume == volume }) {
+                        detachedByPath[path] = id
+                    }
+                }
             }
         }
 
@@ -440,8 +451,9 @@ enum LibraryScanIndex {
                     SELECT id, fingerprint FROM media_file
                     WHERE folder_id IS NULL AND rel_path = ?
                       AND (fingerprint = ? OR (fingerprint IS NULL AND playback_detached = 0))
+                      AND (playback_detached = 0 OR detached_volume_uuid IS NULL OR detached_volume_uuid IS ?)
                     ORDER BY fingerprint IS NULL, playback_detached, id LIMIT 1
-                    """, arguments: [absolute, file.fingerprint]) {
+                    """, arguments: [absolute, file.fingerprint, entry.root.volume]) {
                     let id: Int64 = standalone["id"]
                     let storedFingerprint: Data? = standalone["fingerprint"]
                     let sameStandalone = storedFingerprint.map { $0 == file.fingerprint } ?? false
@@ -600,21 +612,26 @@ enum LibraryScanIndex {
                 """)
             for row in detached {
                 let path: String = row["rel_path"]
-                let covering = available.first { input in
-                    let root = input.registeredPath
-                    return path.hasPrefix(root == "/" ? "/" : root + "/")
-                }
-                guard let covering, confirmedAbsent(path, root: covering.registeredPath, expectedVolume: covering.result.root.volume),
+                // A mount path can be reused by a completely different
+                // drive. The old volume, not just the pathname, must have
+                // been observed. Legacy detached rows without recorded
+                // volume identity lack sufficient evidence for this purge.
+                guard let oldVolume: String = row["detached_volume_uuid"],
+                      let covering = available.first(where: { input in
+                          let root = input.registeredPath
+                          return input.result.root.volume == oldVolume
+                              && scanned.contains(input.result.root.id)
+                              && path.hasPrefix(root == "/" ? "/" : root + "/")
+                      }), confirmedAbsent(path, root: covering.registeredPath, expectedVolume: oldVolume),
                       !listedAbsolutePaths.contains(path), newerByPath[path] == nil,
                       !removalGuards.contains(LibraryPlaybackStore.permanentRemovalPathKey(path)) else { continue }
                 if let resource: Data = row["file_resource_id"] {
-                    let oldVolume: String? = row["detached_volume_uuid"]
                     let digest: Data? = row["fingerprint"]
                     // Legacy detached rows may not have saved a volume.
                     // Matching resource/content is evidence to hold, not
                     // enough by itself to transfer deletion consent.
                     if listedByResource[resource]?.contains(where: { entry in
-                        (oldVolume == nil || entry.root.volume == oldVolume)
+                        entry.root.volume == oldVolume
                             && (entry.file.fingerprint == nil || entry.file.fingerprint == digest)
                     }) == true { continue }
                 }

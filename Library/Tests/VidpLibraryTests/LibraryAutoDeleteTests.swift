@@ -1046,6 +1046,87 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertEqual(fresh.eligibility.proof.mediaID, a.proof.mediaID)
     }
 
+    func testDifferentVolumeReusingDetachedMountPathCannotPurgeHistoryOrDeadline() async throws {
+        let (root, db, store, files) = try await fixture(["QA Film (2025).mkv"])
+        let initial = try await candidate(store, files[0])
+        try await store.enableAutoDelete(initial, now: completion)
+        try await mark(store, files, at: completion)
+        let pending = try XCTUnwrap(state(db).pending.first)
+        let folder = files[0].deletingLastPathComponent()
+        try await store.remove(initial.proof.folderID)
+        // Emulate the unavailable old volume without touching a real drive.
+        // The current directory is physically readable on a different volume
+        // identity, exactly as after another disk mounts at the same path.
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        let oldVolume = "fixture-disconnected-volume-A"
+        try await pool.write { db in
+            try db.execute(sql: "UPDATE media_file SET detached_volume_uuid=? WHERE id=?", arguments: [oldVolume, initial.proof.mediaID])
+        }
+        try FileManager.default.moveItem(at: files[0], to: root.appendingPathComponent("Original on unavailable drive.mkv"))
+        try await store.add(folder)
+        _ = try await store.scan()
+        try await pool.read { db in
+            let actualVolume = try String.fetchOne(db, sql: "SELECT volume_uuid FROM library_folder")
+            XCTAssertNotEqual(actualVolume, oldVolume)
+            XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT watched FROM playback_state WHERE media_file_id=?", arguments: [initial.proof.mediaID]), true)
+            let after = try LibraryAutoDeleteState.load(db)
+            XCTAssertEqual(after.pending.first?.id, pending.id)
+            XCTAssertEqual(after.pending.first?.due, pending.due)
+            XCTAssertEqual(after.rules.first?.id, pending.eligibility.ruleID)
+        }
+    }
+
+    func testReusedMountWithIdenticalFileDoesNotAdoptOtherVolumesDeadline() async throws {
+        let (root, db, store, files) = try await fixture(["QA Film (2025).mkv"])
+        let initial = try await candidate(store, files[0])
+        try await store.enableAutoDelete(initial, now: completion)
+        try await mark(store, files, at: completion)
+        let before = try XCTUnwrap(state(db).pending.first)
+        let folder = files[0].deletingLastPathComponent()
+        try await store.remove(initial.proof.folderID)
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        let oldVolume = "fixture-unavailable-volume-A"
+        try await pool.write { db in
+            try db.execute(sql: "UPDATE media_file SET detached_volume_uuid=? WHERE id=?", arguments: [oldVolume, initial.proof.mediaID])
+            try db.execute(sql: """
+                UPDATE settings_kv SET value=json_set(value,'$.rules[0].movieProof.volume',?,'$.pending[0].eligibility.proof.volume',?)
+                WHERE key='auto-delete-after-watching-v3'
+                """, arguments: [oldVolume, oldVolume])
+        }
+        let parked = root.appendingPathComponent("Original on unavailable drive.mkv")
+        try FileManager.default.moveItem(at: files[0], to: parked)
+        try FileManager.default.copyItem(at: parked, to: files[0])
+        try await store.add(folder)
+        _ = try await store.scan()
+        let newFile = try await candidate(store, files[0])
+        XCTAssertNotEqual(newFile.proof.mediaID, initial.proof.mediaID)
+        XCTAssertFalse(newFile.enabled)
+        let result = try await store.processAutoDeleteDue(now: before.due.addingTimeInterval(1))
+        XCTAssertTrue(result.deletedPaths.isEmpty)
+        XCTAssertEqual(try state(db).pending.first?.id, before.id)
+        XCTAssertEqual(try state(db).pending.first?.due, before.due)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].path))
+    }
+
+    func testConfirmedAbsenceOnOriginalVolumePurgesDetachedHistory() async throws {
+        let (_, db, store, files) = try await fixture(["QA Film (2025).mkv"])
+        let initial = try await candidate(store, files[0])
+        try await store.enableAutoDelete(initial, now: completion)
+        try await mark(store, files, at: completion)
+        let folder = files[0].deletingLastPathComponent()
+        try await store.remove(initial.proof.folderID)
+        try FileManager.default.removeItem(at: files[0])
+        try await store.add(folder)
+        _ = try await store.scan()
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.read { db in
+            XCTAssertNil(try Int64.fetchOne(db, sql: "SELECT id FROM media_file WHERE id=?", arguments: [initial.proof.mediaID]))
+            XCTAssertNil(try Bool.fetchOne(db, sql: "SELECT watched FROM playback_state WHERE media_file_id=?", arguments: [initial.proof.mediaID]))
+        }
+        XCTAssertTrue(try state(db).pending.isEmpty)
+        XCTAssertTrue(try state(db).rules.isEmpty)
+    }
+
     func testRecreatedParentDuringFolderUnregistrationPreservesExactFileConsent() async throws {
         let (root, db, store, files) = try await fixture(["Subfolder/QA Film (2025).mkv"])
         try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
