@@ -92,7 +92,7 @@ struct LibraryPlaybackStore {
                     outcome.deferred += entry.sourceKeys
                     continue
                 }
-                let exact = try Int64.fetchOne(db, sql: Self.resolvedPathsSQL(count: 1, requireFingerprint: true, includeUnavailable: true, volumeScoped: true) + "SELECT media_id FROM resolved", arguments: [entry.path, volume, fingerprint, fingerprint])
+                let exact = try Int64.fetchOne(db, sql: Self.resolvedPathsSQL(count: 1, requireFingerprint: true, includeUnavailable: true, volumeScoped: true) + "SELECT media_id FROM resolved", arguments: [entry.path, volume, fingerprint])
                 let id: Int64
                 if let exact {
                     // Match the actual content, not a cached path observation.
@@ -124,6 +124,7 @@ struct LibraryPlaybackStore {
                     try db.execute(sql: "INSERT INTO media_file (rel_path, added_at, fingerprint, detached_volume_uuid) VALUES (?, ?, ?, ?)", arguments: [entry.path, timestamp, fingerprint, volume])
                     id = db.lastInsertedRowID
                 }
+                try Self.claimStandaloneVolume(id, volume: volume, in: db)
                 try db.execute(sql: """
                     INSERT INTO playback_path_identity(path, fingerprint, revision, volume_uuid) VALUES (?, ?, ?, ?)
                     ON CONFLICT(path) DO UPDATE SET fingerprint = excluded.fingerprint, revision = excluded.revision,
@@ -513,7 +514,7 @@ struct LibraryPlaybackStore {
             if let id = try Int64.fetchOne(db, sql: resolvedPathsSQL(count: 1, requireFingerprint: true,
                                                                    includeUnavailable: true, volumeScoped: true) + """
                 SELECT media_id FROM resolved
-                """, arguments: [path, volume, fingerprint, fingerprint]) {
+                """, arguments: [path, volume, fingerprint]) {
                 // Keep progress saved by an earlier direct session if both
                 // rows have already been verified as the same movie.
                 if try Bool.fetchOne(db, sql: "SELECT folder_id IS NOT NULL FROM media_file WHERE id = ?",
@@ -539,12 +540,14 @@ struct LibraryPlaybackStore {
                         try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [duplicate])
                     }
                 }
+                try claimStandaloneVolume(id, volume: volume, in: db)
                 return id
             }
 
             if let id = try detachedHistoryID(at: path, fingerprint: fingerprint, volumeScoped: true, volume: volume, in: db) {
                 try db.execute(sql: "UPDATE media_file SET rel_path = ?, playback_detached = 0 WHERE id = ?",
                                arguments: [path, id])
+                try claimStandaloneVolume(id, volume: volume, in: db)
                 return id
             }
         }
@@ -564,11 +567,22 @@ struct LibraryPlaybackStore {
             if let fingerprint {
                 try db.execute(sql: "UPDATE media_file SET fingerprint = ? WHERE id = ?", arguments: [fingerprint, old])
             }
+            try claimStandaloneVolume(old, volume: volume, in: db)
             return old
         }
         try db.execute(sql: "INSERT INTO media_file (rel_path, added_at, fingerprint, detached_volume_uuid) VALUES (?, ?, ?, ?)",
                        arguments: [path, timestamp, fingerprint, volume])
         return db.lastInsertedRowID
+    }
+
+    /// A legacy standalone record can be adopted on its first verified
+    /// playback/import, but subsequent mounts must never rewrite that claim.
+    private static func claimStandaloneVolume(_ id: Int64, volume: String?, in db: Database) throws {
+        guard let volume else { return }
+        try db.execute(sql: """
+            UPDATE media_file SET detached_volume_uuid = ?
+            WHERE id = ? AND folder_id IS NULL AND detached_volume_uuid IS NULL
+            """, arguments: [volume, id])
     }
 
     private static func mediaFileID(path: String, in db: Database) throws -> Int64? {
@@ -585,13 +599,15 @@ struct LibraryPlaybackStore {
             : "min(m.id)"
         let fingerprintClause: String
         if requireFingerprint {
-            fingerprintClause = " AND m.fingerprint = ?"
+            fingerprintClause = " AND m.fingerprint = r.observed"
         } else if preferObserved {
             fingerprintClause = " AND (r.observed IS NULL OR m.fingerprint = r.observed)"
         } else {
             fingerprintClause = ""
         }
-        let placeholders = (0..<count).map { volumeScoped ? "(\($0), ?, ?)" : "(\($0), ?)" }.joined(separator: ", ")
+        let columns = ["idx", "path"] + (volumeScoped ? ["volume"] : []) + (requireFingerprint ? ["observed"] : [])
+        let parameters = String(repeating: ", ?", count: columns.count - 1)
+        let placeholders = (0..<count).map { "(\($0)\(parameters))" }.joined(separator: ", ")
         // Resolve roots first, then look up the suffix through the existing
         // (folder_id, rel_path) index. CROSS JOIN fixes the loop order so SQLite
         // does not start with every media row and reconstruct absolute paths.
@@ -603,20 +619,23 @@ struct LibraryPlaybackStore {
                 SELECT i.idx, i.path, p.fingerprint AS observed, p.volume_uuid AS volume
                 FROM input i LEFT JOIN playback_path_identity p ON p.path = i.path
             )
-            """ : (volumeScoped ? "requested(idx, path, volume) AS (VALUES \(placeholders))" : "requested(idx, path) AS (VALUES \(placeholders))")
+            """ : "requested(\(columns.joined(separator: ", "))) AS (VALUES \(placeholders))"
         let indexedVolume = preferObserved
             ? " AND (r.volume IS NULL OR f.volume_uuid IS NULL OR f.volume_uuid IS r.volume)"
             : (volumeScoped ? " AND (f.volume_uuid IS NULL OR f.volume_uuid IS r.volume)" : "")
         let standaloneVolume = preferObserved
             ? " AND (r.volume IS NULL OR m.detached_volume_uuid IS NULL OR m.detached_volume_uuid IS r.volume)"
             : (volumeScoped ? " AND (m.detached_volume_uuid IS NULL OR m.detached_volume_uuid IS r.volume)" : "")
-        // Batch loads remain entirely in SQLite. Prefer an explicitly
+        // Both playback opens and batch loads prefer an explicitly
         // volume-matched row over an older row without volume provenance;
         // when no observation exists, retain the original lookup order.
-        let verifiedIndexed = preferObserved
-            ? ", min(CASE WHEN r.volume IS NOT NULL AND f.volume_uuid = r.volume THEN m.id END) AS verified_id"
-            : ""
-        let verifiedCandidates = preferObserved ? """
+        let verifyVolume = preferObserved || volumeScoped
+        let matchesVolume = "r.volume IS NOT NULL AND f.volume_uuid = r.volume"
+        let verifiedID = includeUnavailable
+            ? "coalesce(min(CASE WHEN \(matchesVolume) AND m.state = 'present' THEN m.id END), min(CASE WHEN \(matchesVolume) THEN m.id END))"
+            : "min(CASE WHEN \(matchesVolume) THEN m.id END)"
+        let verifiedIndexed = verifyVolume ? ", \(verifiedID) AS verified_id" : ""
+        let verifiedCandidates = verifyVolume ? """
             s.verified_id, (
                 SELECT m.id FROM media_file m
                 WHERE r.volume IS NOT NULL AND m.folder_id IS NULL AND m.rel_path = r.path

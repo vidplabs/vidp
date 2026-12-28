@@ -95,6 +95,9 @@ final class LibraryPlaybackSessionTests: XCTestCase {
         }
         let legacyCollision = try await load(defaults, db, [path])
         XCTAssertEqual(legacyCollision[path], loadedB[path])
+        let (knownBinding, knownState) = try b.bindPlayback(for: path)
+        XCTAssertEqual(knownBinding.id, copy.id)
+        XCTAssertEqual(knownState, loadedB[path])
         try await pool.write { db in
             if registeredOriginal {
                 try db.execute(sql: "UPDATE library_folder SET volume_uuid='fixture-volume-A' WHERE id=1")

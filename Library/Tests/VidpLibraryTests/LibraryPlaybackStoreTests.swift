@@ -116,6 +116,74 @@ final class LibraryPlaybackStoreTests: XCTestCase {
         }
     }
 
+    func testLegacyFingerprintRecordLearnsVolumeOnFirstPlaybackAfterUpgrade() throws {
+        try assertLegacyStandaloneVolumeIsClaimed(fingerprinted: true)
+    }
+
+    func testLegacyPathOnlyRecordLearnsVolumeOnFirstPlaybackAfterUpgrade() throws {
+        try assertLegacyStandaloneVolumeIsClaimed(fingerprinted: false)
+    }
+
+    func testLegacyImportAlsoClaimsVerifiedStandaloneVolumeAfterUpgrade() throws {
+        let url = try fixtureURL()
+        let file = url.deletingLastPathComponent().appendingPathComponent("Legacy.mp4")
+        try Data(repeating: 0x41, count: 1_100_000).write(to: file)
+        let fingerprint = try XCTUnwrap(LibraryScanWalk.playbackFingerprint(at: file.path))
+        do {
+            let old = try DatabaseQueue(path: url.path)
+            try LibrarySchema.migrator.migrate(old, upTo: "library-v14-local-auto-delete-and-scan-cleanup")
+            try old.write { db in
+                try db.execute(sql: "INSERT INTO media_file(id,rel_path,added_at,fingerprint) VALUES (7,?,1,?)", arguments: [file.path, fingerprint])
+            }
+        }
+        let pool = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator).pool
+        let a = LibraryPlaybackStore(pool: pool, volumeUUID: { _ in "fixture-volume-A" })
+        let b = LibraryPlaybackStore(pool: pool, volumeUUID: { _ in "fixture-volume-B" })
+        let legacy = LegacyPlaybackSnapshot(defaults: ["pos:" + file.path: 73.0], fileExists: { _ in true })
+        XCTAssertEqual(try a.importLegacy(legacy).imported, ["pos:" + file.path])
+        XCTAssertEqual(try pool.read { db in try String.fetchOne(db, sql: "SELECT detached_volume_uuid FROM media_file WHERE id=7") }, "fixture-volume-A")
+        let (copy, stateB) = try b.bindPlayback(for: file.path)
+        XCTAssertNotEqual(copy.id, 7)
+        XCTAssertNil(stateB)
+        XCTAssertEqual(try a.bindPlayback(for: file.path).1?.position, 73)
+    }
+
+    private func assertLegacyStandaloneVolumeIsClaimed(fingerprinted: Bool) throws {
+        let url = try fixtureURL()
+        let file = url.deletingLastPathComponent().appendingPathComponent("Legacy.mp4")
+        try Data(repeating: 0x41, count: 1_100_000).write(to: file)
+        let fingerprint = fingerprinted ? LibraryScanWalk.playbackFingerprint(at: file.path) : nil
+        if fingerprinted { XCTAssertNotNil(fingerprint) }
+        do {
+            let old = try DatabaseQueue(path: url.path)
+            try LibrarySchema.migrator.migrate(old, upTo: "library-v14-local-auto-delete-and-scan-cleanup")
+            try old.write { db in
+                try db.execute(sql: "INSERT INTO media_file(id,rel_path,added_at,fingerprint) VALUES (7,?,1,?)", arguments: [file.path, fingerprint])
+                try db.execute(sql: "INSERT INTO playback_state(media_file_id,position,duration,updated_at) VALUES (7,42,1000,1)")
+            }
+        }
+        let pool = try LibraryDatabase(url: url, migrator: LibrarySchema.migrator).pool
+        let a = LibraryPlaybackStore(pool: pool, volumeUUID: { _ in "fixture-volume-A" })
+        let b = LibraryPlaybackStore(pool: pool, volumeUUID: { _ in "fixture-volume-B" })
+        XCTAssertNil(try pool.read { db in try String.fetchOne(db, sql: "SELECT detached_volume_uuid FROM media_file WHERE id=7") })
+        let (original, prior) = try a.bindPlayback(for: file.path)
+        XCTAssertEqual(original.id, 7)
+        XCTAssertEqual(prior?.position, 42)
+        try a.savePosition(for: file.path, position: 950, duration: 1000, binding: original)
+        try a.saveTrack(for: file.path, track: .audio, id: 3, binding: original)
+        XCTAssertEqual(try pool.read { db in try String.fetchOne(db, sql: "SELECT detached_volume_uuid FROM media_file WHERE id=7") }, "fixture-volume-A")
+        let (copy, stateB) = try b.bindPlayback(for: file.path)
+        XCTAssertNotEqual(copy.id, original.id)
+        XCTAssertNil(stateB)
+        try b.savePosition(for: file.path, position: 82, duration: 1000, binding: copy)
+        XCTAssertEqual(try b.position(for: file.path)?.position, 82)
+        let (reopened, stateA) = try a.bindPlayback(for: file.path)
+        XCTAssertEqual(reopened.id, original.id)
+        XCTAssertEqual(stateA?.position, 950)
+        XCTAssertEqual(stateA?.audioTrackID, 3)
+        XCTAssertEqual(stateA?.watched, true)
+    }
+
     func testVerifiedReplacementWithoutAResumeDoesNotFallBackToOldProgress() throws {
         let database = try fixtureURL()
         let file = database.deletingLastPathComponent().appendingPathComponent("Short.mp4")
