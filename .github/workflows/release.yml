@@ -8,29 +8,6 @@ concurrency:
 # Stage a signed build for smoke testing, then promote the exact tested assets.
 
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/release.yml'
-      - 'Info.plist'
-      - 'Package.swift'
-      - 'Package.resolved'
-      - 'scripts/build.sh'
-      - 'scripts/select-stable-xcode.sh'
-      - 'scripts/smoke-macos15-bundle.sh'
-      - 'scripts/check-sparkle-release-bundle.sh'
-      - 'scripts/component_sources.py'
-      - 'scripts/mpv-pkg-config-path.sh'
-      - 'scripts/promote-release.sh'
-      - 'scripts/release-version.sh'
-      - 'scripts/release-library-drift.py'
-      - 'scripts/test-release-library-drift.py'
-      - 'scripts/test-promote-release.py'
-      - 'scripts/read-keg-recipe.rb'
-      - 'scripts/source-manifest.py'
-      - 'scripts/install-sparkle-release-tools.sh'
-      - 'scripts/test-sparkle-appcast.sh'
-      - 'scripts/update-tap.sh'
-      - 'scripts/verify-sparkle-appcast.swift'
   workflow_dispatch:
     inputs:
       operation:
@@ -67,7 +44,7 @@ permissions:
 
 jobs:
   preflight:
-    if: github.event_name == 'pull_request' || inputs.dry_run
+    if: inputs.dry_run
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -88,8 +65,7 @@ jobs:
           codesign --verify --deep --strict vidp.app
       - name: Launch the packaged app and verify its macOS 15 floor
         run: bash scripts/smoke-macos15-bundle.sh vidp.app
-      - name: Check the real Sparkle bundle on release-bump PRs
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/v')
+      - name: Check the real Sparkle bundle
         run: |
           bash scripts/check-sparkle-release-bundle.sh vidp.app \
             "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml"
@@ -105,8 +81,47 @@ jobs:
           swiftc scripts/verify-sparkle-appcast.swift -o "$WORK/verify"
           bash scripts/test-sparkle-appcast.sh vidp.app "$WORK/tools/bin/generate_appcast" "$WORK/verify"
 
-  release-readiness:
+  release-gate:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.operation == 'stage'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      checked_main: ${{ steps.verify.outputs.checked_main }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact main's tested release readiness
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXACT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          source scripts/release-version.sh
+          if [ -n "$EXACT" ]; then
+            valid_release_version "$EXACT"
+            # Keep the original exact-tag and interrupted bump recovery path.
+            if git show-ref --verify --quiet "refs/tags/v$EXACT"; then
+              exit 0
+            fi
+            MERGED=$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=closed -f base=main -f "head=$GITHUB_REPOSITORY_OWNER:release/v$EXACT" -f per_page=100 \
+              --jq '.[] | select(.merged_at != null) | .number')
+            if [ -n "$MERGED" ]; then
+              exit 0
+            fi
+          fi
+          python3 -B scripts/ci-release-evidence.py readiness >> "$GITHUB_OUTPUT"
+
+  release-readiness:
+    needs: release-gate
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.operation == 'stage' && needs.release-gate.outputs.checked_main == ''
     runs-on: macos-latest
     timeout-minutes: 30
     permissions:
@@ -174,6 +189,8 @@ jobs:
           fi
           unset GH_TOKEN
           brew install mpv
+          ./scripts/make-icns.sh
+          git diff --exit-code -- resources/vidp.icns
           ./scripts/build.sh
           codesign --verify --deep --strict vidp.app
           bash "$CHECKER" vidp.app \
@@ -181,9 +198,9 @@ jobs:
           echo "$CHECKED=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   prepare:
-    needs: release-readiness
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.operation == 'stage'
-    runs-on: macos-latest
+    needs: [release-gate, release-readiness]
+    if: always() && !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.operation == 'stage' && needs.release-gate.result == 'success' && ((needs.release-gate.outputs.checked_main == github.sha && needs.release-readiness.result == 'skipped') || needs.release-readiness.result == 'success')
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
       version: ${{ steps.resolve.outputs.version }}
@@ -208,6 +225,9 @@ jobs:
         with:
           token: ${{ steps.app-token.outputs.token }}
 
+      - name: Retain portable plist helper for historical tag recovery
+        run: cp scripts/release-plist.py "$RUNNER_TEMP/release-plist.py"
+
       - name: Resolve version
         id: resolve
         env:
@@ -216,7 +236,7 @@ jobs:
         run: |
           set -euo pipefail
           source scripts/release-version.sh
-          CURRENT=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist)
+          CURRENT=$(python3 "$RUNNER_TEMP/release-plist.py" get Info.plist CFBundleShortVersionString)
           valid_release_version "$CURRENT" || {
             echo "::error::The current bundle version is not canonical MAJOR.MINOR.PATCH."; exit 1; }
           IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
@@ -239,7 +259,7 @@ jobs:
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
           EXACT: ${{ inputs.version }}
-          CHECKED_MAIN: ${{ needs.release-readiness.outputs.checked_main }}
+          CHECKED_MAIN: ${{ needs.release-gate.outputs.checked_main || needs.release-readiness.outputs.checked_main }}
           CHECKED_RETRY: ${{ needs.release-readiness.outputs.checked_retry }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
@@ -275,8 +295,8 @@ jobs:
             [ "$TAG_SHA" = "$EXPECTED_SHA" ] && git merge-base --is-ancestor "$TAG_SHA" origin/main || {
               echo "::error::Tag $TAG changed or is not on the release branch."; exit 1; }
             git checkout --detach "$TAG_SHA"
-            SHORT=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)
-            BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)
+            SHORT=$(python3 "$RUNNER_TEMP/release-plist.py" get Info.plist CFBundleShortVersionString)
+            BUILD=$(python3 "$RUNNER_TEMP/release-plist.py" get Info.plist CFBundleVersion)
             [ "$SHORT" = "$VERSION" ] && [ "$BUILD" = "$VERSION" ] || {
               echo "::error::App version at $TAG does not match $VERSION."; exit 1; }
             # Find the first main revision that introduced the Sparkle key,
@@ -325,6 +345,7 @@ jobs:
         if: steps.resume.outputs.use_existing_commit != 'true'
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
+          CHECKED_MAIN: ${{ needs.release-gate.outputs.checked_main || needs.release-readiness.outputs.checked_main }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
@@ -345,9 +366,11 @@ jobs:
             fi
             git merge-base --is-ancestor "$MERGE_SHA" origin/main || {
               echo "::error::Release PR merge commit is not on main."; exit 1; }
+            [ "$(git rev-parse "$MERGE_SHA^1")" = "$CHECKED_MAIN" ] || {
+              echo "::error::Main changed while the release version bump was merging; inspect the exact release revision before retrying."; exit 1; }
             git checkout --detach "$MERGE_SHA"
-            [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)" = "$VERSION" ] && \
-              [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)" = "$VERSION" ] || {
+            [ "$(python3 "$RUNNER_TEMP/release-plist.py" get Info.plist CFBundleShortVersionString)" = "$VERSION" ] && \
+              [ "$(python3 "$RUNNER_TEMP/release-plist.py" get Info.plist CFBundleVersion)" = "$VERSION" ] || {
               echo "::error::Release PR merge commit does not declare $VERSION."; exit 1; }
           }
 
@@ -358,18 +381,16 @@ jobs:
           [ -z "$MERGED_PRS" ] || {
             echo "::error::A previous bump exists. Retry using the exact version."; exit 1; }
 
-          if [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)" = "$VERSION" ] ||
-             [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)" = "$VERSION" ]; then
+          if [ "$(python3 "$RUNNER_TEMP/release-plist.py" get Info.plist CFBundleShortVersionString)" = "$VERSION" ] ||
+             [ "$(python3 "$RUNNER_TEMP/release-plist.py" get Info.plist CFBundleVersion)" = "$VERSION" ]; then
             echo "::error::The version is already set, but no original release bump PR was found."
             exit 1
           fi
 
-          # Regenerated in the same commit as Info.plist, so the icon in the
-          # bundle always matches the sources it was built from.
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" Info.plist
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" Info.plist
-          ./scripts/make-icns.sh
-          git add Info.plist resources/vidp.icns
+          # Native CI/readiness has already regenerated and checked the
+          # committed icon. Version changes must modify only the two version fields.
+          python3 "$RUNNER_TEMP/release-plist.py" bump Info.plist "$VERSION"
+          git add Info.plist
 
           git checkout -b "$BR"
           git commit -m "Bump version to $VERSION"
@@ -419,7 +440,7 @@ jobs:
           echo "build_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           # Build with dependencies from Sequoia when 15.0 support is required.
           # Homebrew bottles from newer hosts may require a newer macOS.
-          minimum=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' Info.plist)
+          minimum=$(python3 "$RUNNER_TEMP/release-plist.py" get Info.plist LSMinimumSystemVersion)
           if [ "$minimum" = 15.0 ]; then
             echo "build_runner=macos-15" >> "$GITHUB_OUTPUT"
           else
@@ -453,6 +474,7 @@ jobs:
           sparse-checkout: |
             scripts/release-library-drift.py
             scripts/select-stable-xcode.sh
+            scripts/check-sparkle-release-bundle.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -535,6 +557,8 @@ jobs:
               "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml" ]
             [ -n "$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$PLIST")" ]
             [ -d "$BUNDLE/Contents/Frameworks/Sparkle.framework" ]
+            bash release-workflow-tools/scripts/check-sparkle-release-bundle.sh "$BUNDLE" \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml"
             SPARKLE=true
           elif [ "$LEGACY_UPDATER" != true ]; then
             echo "::error::Sparkle configuration and framework are required for a new release."

@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
 
 # Only first-attempt PR runs cancel superseded heads. Re-runs retain their
 # original commit/ref and must not cancel a newer PR run. Version the PR group
@@ -24,6 +26,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
+      reuse_native: ${{ steps.reuse.outputs.reuse_native }}
+      version_only: ${{ steps.version.outputs.version_only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,10 +42,45 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/ci-changes.py >> "$GITHUB_OUTPUT"
+      - name: Test exact-tree reuse verifier
+        run: |
+          python3 -B scripts/test-ci-reuse.py
+          python3 -B scripts/test-ci-release-evidence.py
+      - name: Verify prior native checks on main
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            python3 scripts/ci-reuse.py >> "$GITHUB_OUTPUT"
+          else
+            echo reuse_native=false >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify isolated version-only change
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          # A PR changing the gate itself must never use its own new
+          # shortcuts. Only unchanged, already-reviewed gate code may
+          # classify a version-only change; otherwise run native CI.
+          BASE="${PR_BASE:-$PUSH_BEFORE}"
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE:scripts/ci-release-evidence.py" 2>/dev/null &&
+             git diff --quiet "$BASE" "$GITHUB_SHA" -- .github/workflows scripts/ci-release-evidence.py scripts/ci-reuse.py scripts/release-plist.py; then
+            python3 -B scripts/ci-release-evidence.py version >> "$GITHUB_OUTPUT"
+          else
+            echo version_only=false >> "$GITHUB_OUTPUT"
+          fi
 
   test-matrix:
     needs: [classify-changes]
-    if: github.actor != 'github-actions[bot]' && needs.classify-changes.outputs.docs_only == 'false'
+    if: github.actor != 'github-actions[bot]' && needs.classify-changes.outputs.docs_only == 'false' && needs.classify-changes.outputs.reuse_native == 'false' && needs.classify-changes.outputs.version_only == 'false'
     name: ${{ matrix.runner == 'macos-15' && 'macOS Legacy' || 'macOS Latest' }}
     strategy:
       fail-fast: false
@@ -104,7 +143,8 @@ jobs:
             # Test the candidate floor without changing the plist in main.
             /usr/libexec/PlistBuddy -c 'Set :LSMinimumSystemVersion 15.0' Info.plist
           fi
-          VIDP_WRITE_SOURCE_MANIFEST=1 ./scripts/build.sh
+          VIDP_WRITE_SOURCE_MANIFEST=1 VIDP_RELEASE_TAG=v0.0.0 \
+            VIDP_RELEASE_REPO_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" ./scripts/build.sh
           RES=vidp.app/Contents/Resources
           test -s "$RES/licenses/vingine/LICENSE"
           test -s "$RES/licenses/vingine/REVISION"
@@ -117,6 +157,27 @@ jobs:
           codesign --verify --deep --strict vidp.app
           find "$RES" -type f | LC_ALL=C sort > bundle-licence-files.txt
           cat "$RES/SOURCES.txt"
+
+      - name: Check release bundle readiness
+        run: |
+          # Native fork builds use the canonical upstream feed in Info.plist.
+          # Protected release workflows still require their repository-specific feed.
+          bash scripts/check-sparkle-release-bundle.sh vidp.app \
+            "https://github.com/vidplabs/vidp/releases/latest/download/appcast.xml"
+          test -s vidp.app/Contents/Resources/COMPONENT-SOURCES.md
+          unzip -tq vidp.app/Contents/Resources/SOURCE-RECIPES.zip
+          ./scripts/make-icns.sh
+          git diff --exit-code -- resources/vidp.icns
+
+      - name: Release packaging fixtures
+        if: matrix.runner == 'macos-15'
+        run: |
+          python3 scripts/test-release-library-drift.py
+          python3 scripts/test-promote-release.py
+          WORK="$RUNNER_TEMP/sparkle-fixture"
+          bash scripts/install-sparkle-release-tools.sh "$WORK"
+          swiftc scripts/verify-sparkle-appcast.swift -o "$WORK/verify"
+          bash scripts/test-sparkle-appcast.sh vidp.app "$WORK/tools/bin/generate_appcast" "$WORK/verify"
 
       - name: Retain bundle licence audit evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -135,10 +196,29 @@ jobs:
         if: matrix.runner == 'macos-15'
         run: bash scripts/smoke-macos15-bundle.sh vidp.app
 
-  # Preserve the required check; only a verified docs-only PR may skip macOS.
+      - name: Record tested tree
+        if: github.event_name == 'pull_request'
+        env:
+          CI_RUNNER: ${{ matrix.runner }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PROOF_PATH: ${{ runner.temp }}/ci-proof.json
+        run: python3 scripts/ci-reuse.py record
+      - name: Upload tested tree
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-proof-${{ matrix.runner }}
+          path: ${{ runner.temp }}/ci-proof.json
+          if-no-files-found: error
+          overwrite: true
+
+  # Preserve the required check; only verified docs, exact-tree main reuse,
+  # or exact version-only metadata with certified base CI may skip macOS.
   test:
     if: always() && github.actor != 'github-actions[bot]'
-    needs: [classify-changes, test-matrix]
+    needs: [classify-changes, test-matrix, dco]
     runs-on: ubuntu-latest
     steps:
       - name: Require successful classification and appropriate macOS checks
@@ -146,9 +226,19 @@ jobs:
           CLASSIFY_RESULT: ${{ needs.classify-changes.result }}
           DOCS_ONLY: ${{ needs.classify-changes.outputs.docs_only }}
           MATRIX_RESULT: ${{ needs.test-matrix.result }}
+          REUSE_NATIVE: ${{ needs.classify-changes.outputs.reuse_native }}
+          DCO_RESULT: ${{ needs.dco.result }}
+          VERSION_ONLY: ${{ needs.classify-changes.outputs.version_only }}
         run: |
           test "$CLASSIFY_RESULT" = success
-          case "$DOCS_ONLY:$MATRIX_RESULT" in
-            true:skipped|false:success) ;;
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            test "$DCO_RESULT" = success
+            test "$REUSE_NATIVE" = false
+          fi
+          case "$DOCS_ONLY:$REUSE_NATIVE:$VERSION_ONLY:$MATRIX_RESULT:$GITHUB_EVENT_NAME" in
+            true:false:false:skipped:pull_request|false:false:false:success:*|false:true:false:skipped:push|false:false:true:skipped:*) ;;
             *) exit 1 ;;
           esac
+      - name: Record release readiness
+        if: github.event_name == 'push'
+        run: echo "Exact main revision has certified release readiness."
