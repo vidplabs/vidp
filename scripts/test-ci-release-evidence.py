@@ -6,6 +6,8 @@ import os
 import subprocess
 import itertools
 import textwrap
+import tempfile
+import shutil
 import sys
 import unittest
 from pathlib import Path
@@ -151,6 +153,35 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(m.release_plist.is_version_only(OLD, NEW))
         self.assertEqual(NEW, OLD.replace(b"0.24.0", b"0.24.1"))
 
+
+    def test_native_bundle_readiness_accepts_canonical_feed_on_forks(self):
+        # Execute the exact readiness checker invocation from the workflow.
+        # A fork builds the upstream feed unchanged; a tampered feed must fail.
+        root = Path(__file__).resolve().parent.parent
+        workflow = (root / ".github/workflows/ci.yml").read_text()
+        block = workflow.split("- name: Check release bundle readiness", 1)[1]
+        command = textwrap.dedent(block.split("run: |\n", 1)[1].split(
+            "          test -s vidp.app/Contents/Resources/COMPONENT-SOURCES.md", 1)[0])
+        with tempfile.TemporaryDirectory(prefix="vidp-feed-fixture-") as temp:
+            fixture = Path(temp)
+            contents = fixture / "vidp.app/Contents"
+            framework = contents / "Frameworks/Sparkle.framework"
+            framework.mkdir(parents=True)
+            (framework / "Sparkle").touch()
+            shutil.copyfile(root / "Info.plist", contents / "Info.plist")
+            (fixture / "scripts").symlink_to(root / "scripts", target_is_directory=True)
+            for repo in ("vidplabs/vidp", "contributor/fork"):
+                with self.subTest(repo=repo):
+                    env = dict(os.environ, GITHUB_SERVER_URL="https://github.com", GITHUB_REPOSITORY=repo)
+                    result = subprocess.run(["bash", "-e", "-c", command], cwd=fixture, env=env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+            info = plistlib.loads((contents / "Info.plist").read_bytes())
+            info["SUFeedURL"] = "https://github.com/contributor/fork/releases/latest/download/appcast.xml"
+            (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+            result = subprocess.run(["bash", "-e", "-c", command], cwd=fixture, env=env,
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, "A fork-specific feed must not silently pass")
 
     def test_actual_aggregate_gate_fail_closed_matrix(self):
         # Exercise the exact shell used by the required GitHub status, not

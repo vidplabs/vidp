@@ -160,8 +160,10 @@ jobs:
 
       - name: Check release bundle readiness
         run: |
+          # Native fork builds use the canonical upstream feed in Info.plist.
+          # Protected release workflows still require their repository-specific feed.
           bash scripts/check-sparkle-release-bundle.sh vidp.app \
-            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml"
+            "https://github.com/vidplabs/vidp/releases/latest/download/appcast.xml"
           test -s vidp.app/Contents/Resources/COMPONENT-SOURCES.md
           unzip -tq vidp.app/Contents/Resources/SOURCE-RECIPES.zip
           ./scripts/make-icns.sh
