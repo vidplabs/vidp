@@ -1346,9 +1346,10 @@ public actor LibraryFolderStore {
     /// while the user's exact movie opt-in remains enabled. Re-registering
     /// the same folder changes only its database ID, not that authorization.
     /// Rebind the durable rule separately; never recreate an old deadline.
-    /// All other physical and pathname fields must match before adopting a
-    /// fresh strict proof. Renames, replacements and linked copies do not
-    /// acquire consent through this recovery.
+    /// A recorded folder unregistration permits the same verified file to
+    /// return at its new pathname. Legacy rules without that marker may
+    /// only change registration ID at the original exact path. Replacements
+    /// and linked copies never acquire consent through recovery.
     private func rebindMovieRulesWithoutPendingRequests(_ state: inout LibraryAutoDeleteState,
                                                         onlyRules: Set<String>?) throws {
         let pendingRuleIDs = Set(state.pending.map { $0.eligibility.ruleID })
@@ -1358,18 +1359,19 @@ public actor LibraryFolderStore {
                   onlyRules?.contains(rule.id) ?? true,
                   let old = rule.movieProof else { continue }
             let manifest = try diskManifest(.video(old.mediaID))
+            let wasUnregistered = rule.needsFolderRebind == true
             guard manifest.count == 1, let row = manifest.first, row.state == "present",
-                  row.folderID != old.folderID, row.folderPath == old.folderPath,
-                  row.relativePath == old.relativePath, row.volume == old.volume,
-                  row.size == old.size, row.mtime == old.mtime,
+                  wasUnregistered || (row.folderID != old.folderID && row.folderPath == old.folderPath && row.relativePath == old.relativePath),
+                  row.volume == old.volume, row.size == old.size, row.mtime == old.mtime,
                   old.fingerprint != nil, row.fingerprint == old.fingerprint,
-                  row.resourceID == old.resourceID,
-                  let candidate = try autoDeleteCandidate(path: old.path, state: state),
+                  row.resourceID == old.resourceID else { continue }
+            let path = URL(fileURLWithPath: row.folderPath, isDirectory: true).appendingPathComponent(row.relativePath).path
+            guard let candidate = try autoDeleteCandidate(path: path, state: state),
                   !candidate.scope.isSeries, candidate.scope.movieID == rule.scope.movieID else { continue }
             let fresh = candidate.proof
-            guard fresh.mediaID == old.mediaID, fresh.path == old.path,
-                  fresh.identity == old.identity, fresh.parentIdentity == old.parentIdentity,
-                  fresh.fingerprint == old.fingerprint else { continue }
+            guard fresh.mediaID == old.mediaID,
+                  wasUnregistered || (fresh.path == old.path && fresh.parentIdentity == old.parentIdentity),
+                  fresh.identity == old.identity, fresh.fingerprint == old.fingerprint else { continue }
             state.rules[index] = .init(id: rule.id, scope: candidate.scope, movieProof: fresh,
                                       delayHours: rule.delayHours, gap: rule.gap)
         }
@@ -1408,6 +1410,9 @@ public actor LibraryFolderStore {
             let path = URL(fileURLWithPath: row.folderPath, isDirectory: true).appendingPathComponent(row.relativePath).path
             guard let candidate = try autoDeleteCandidate(path: path, state: state) else { continue }
             let fresh = candidate.proof
+            // Consent belongs to the exact physical file, not its directory.
+            // A fresh proof from the currently registered, authorized path
+            // validates the new parent before the strict unlink-time check.
             let same = fresh.mediaID == old.mediaID && old.fingerprint != nil && fresh.fingerprint == old.fingerprint
                 && fresh.identity == old.identity && fresh.volume == old.volume
             let rule = state.rules[ruleIndex]
@@ -2319,11 +2324,18 @@ public actor LibraryFolderStore {
         try pool().write { db in
             guard let root = try String.fetchOne(db, sql: "SELECT last_known_path FROM library_folder WHERE id = ?",
                                                 arguments: [id]) else { return }
+            let detachedVolume = try String.fetchOne(db, sql: "SELECT volume_uuid FROM library_folder WHERE id=?", arguments: [id])
             try Self.pruneAutoDeleteEpisodeReceipts(in: db)
             var enrolledMovieIDs: Set<Int64> = []
             if var state = try? LibraryAutoDeleteState.load(db) {
                 enrolledMovieIDs = Set(state.rules.compactMap { $0.movieProof?.mediaID })
                 let previous = state
+                let registeredMovieIDs = Set(try Int64.fetchAll(db, sql: "SELECT id FROM media_file WHERE folder_id=?", arguments: [id]))
+                for index in state.rules.indices {
+                    if let movie = state.rules[index].movieProof, registeredMovieIDs.contains(movie.mediaID) {
+                        state.rules[index].needsFolderRebind = true
+                    }
+                }
                 for index in state.pending.indices where !state.pending[index].executing && state.pending[index].eligibility.proof.folderID == id {
                     state.pending[index].pausedForUnregisteredFolder = true
                     state.pending[index].blocked = true
@@ -2394,8 +2406,9 @@ public actor LibraryFolderStore {
                 // three row IDs rather than rebuilding a logical entry.
                 try db.execute(sql: """
                     UPDATE media_file SET folder_id = NULL,
-                        rel_path = ?, state = 'present', missing_since = NULL, playback_detached = 1 WHERE id = ?
-                    """, arguments: [absolute, fileID])
+                        rel_path = ?, state = 'present', missing_since = NULL, playback_detached = 1,
+                        detached_volume_uuid = ? WHERE id = ?
+                    """, arguments: [absolute, detachedVolume, fileID])
             }
             for item in affected {
                 try db.execute(sql: "DELETE FROM item WHERE id = ? AND user_hidden = 0 AND user_visibility_updated_at IS NULL AND NOT EXISTS (SELECT 1 FROM media_file WHERE item_id = ?)",

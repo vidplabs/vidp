@@ -255,6 +255,47 @@ enum LibraryScanIndex {
         let foundFingerprints = Dictionary(grouping: discoveries.compactMap { entry in
             entry.fallback.map { ($0, entry.absolutePath) }
         }, by: { $0.0 }).mapValues { Set($0.map { $0.1 }) }
+        let enabledCount = try Int.fetchOne(db, sql: "SELECT count(*) FROM library_folder WHERE enabled = 1") ?? 0
+        let fullyObserved = scanned.count == enabledCount
+        // A detached row can be identified by the same volume, resource
+        // identity and content even when its original pathname is vacant.
+        // Do not guess from equal fingerprints (copies) or incomplete walks.
+        var verifiedDetachedByPath: [String: Int64] = [:]
+        let detachedEvidence = try Row.fetchAll(db, sql: """
+            SELECT id,rel_path,detached_volume_uuid,file_resource_id,fingerprint,size,mtime
+            FROM media_file WHERE folder_id IS NULL AND playback_detached=1 AND app_trashed=0
+              AND detached_volume_uuid IS NOT NULL AND file_resource_id IS NOT NULL AND fingerprint IS NOT NULL
+            """)
+        let listedByResource = Dictionary(grouping: listed.compactMap { entry in
+            entry.file.resourceID.map { ($0, entry) }
+        }, by: { $0.0 }).mapValues { $0.map(\.1) }
+        let allPathsByIdentity = Dictionary(grouping: listed.compactMap { entry in
+            entry.identity.map { ($0, entry.absolutePath) }
+        }, by: { $0.0 }).mapValues { Set($0.map { $0.1 }) }
+        if fullyObserved {
+            var matches: [String: Set<Int64>] = [:]
+            for row in detachedEvidence {
+                let oldPath: String = row["rel_path"]
+                let volume: String = row["detached_volume_uuid"], resource: Data = row["file_resource_id"]
+                let identity = Identity(volume: volume, resource: resource)
+                guard let destinations = allPathsByIdentity[identity], destinations.count == 1,
+                      let newPath = destinations.first, newPath != oldPath,
+                      !listedAbsolutePaths.contains(oldPath), !deferredPaths.contains(newPath),
+                      newerByPath[oldPath] == nil,
+                      !removalGuards.contains(LibraryPlaybackStore.permanentRemovalPathKey(oldPath)),
+                      let origin = available.first(where: { input in
+                          scanned.contains(input.result.root.id) && input.result.root.volume == volume &&
+                          oldPath.hasPrefix(input.registeredPath == "/" ? "/" : input.registeredPath + "/")
+                      }),
+                      confirmedAbsent(oldPath, root: origin.registeredPath, expectedVolume: volume),
+                      let incoming = currentByAbsolute[newPath]?.first(where: { $0.identity == identity }),
+                      let digest: Data = row["fingerprint"], incoming.file.fingerprint == digest,
+                      let size: Int64 = row["size"], incoming.file.size == size,
+                      let mtime: Double = row["mtime"], incoming.file.mtime == mtime else { continue }
+                matches[newPath, default: []].insert(row["id"])
+            }
+            verifiedDetachedByPath = matches.compactMapValues { $0.count == 1 ? $0.first : nil }
+        }
         // Snapshot standalone evidence before any discovery can be attached
         // to the newly re-added folder. Either file may be enumerated first.
         var detachedByPath: [String: Int64] = [:]
@@ -274,8 +315,6 @@ enum LibraryScanIndex {
             }
         }
 
-        let enabledCount = try Int.fetchOne(db, sql: "SELECT count(*) FROM library_folder WHERE enabled = 1") ?? 0
-        let fullyObserved = scanned.count == enabledCount
         var assigned: [Path: Int64] = [:]
         var reused: Set<Int64> = []
 
@@ -419,9 +458,25 @@ enum LibraryScanIndex {
                 }
             }
 
-            let detached = detachedByPath[entry.absolutePath].flatMap { reused.contains($0) ? nil : $0 }
+            let strongDetached = verifiedDetachedByPath[entry.absolutePath].flatMap { reused.contains($0) ? nil : $0 }
+            if let strongDetached, let target = matchID, target != strongDetached {
+                // A prior scoped scan may have indexed this exact inode at
+                // its new path. Keep the original durable ID when the
+                // destination is verified as that same physical version.
+                let targetRow = previous.first { $0.id == target }
+                if targetRow?.identity == entry.identity && targetRow?.fingerprint == entry.file.fingerprint {
+                    try absorbPlayback(from: target, into: strongDetached, in: db)
+                    try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [target])
+                    reused.insert(target)
+                    matchID = strongDetached
+                }
+            }
+            let detached = (strongDetached ?? detachedByPath[entry.absolutePath]).flatMap { reused.contains($0) ? nil : $0 }
             if let detached {
                 if let target = matchID, target != detached {
+                    // A strong move source with a conflicting destination
+                    // record remains unresolved rather than losing its ID.
+                    if strongDetached == detached { continue }
                     try absorbPlayback(from: detached, into: target, in: db)
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [detached])
                 } else {
@@ -444,7 +499,7 @@ enum LibraryScanIndex {
                 try db.execute(sql: """
                     UPDATE media_file SET folder_id = ?, rel_path = ?, size = ?, mtime = ?,
                       file_resource_id = ?, fingerprint = ?, state = 'present', missing_since = NULL, app_trashed = 0,
-                      scan_provisional = ?, playback_detached = 0,
+                      scan_provisional = ?, playback_detached = 0, detached_volume_uuid = NULL,
                       finder_added_at = coalesce(?, finder_added_at)
                     WHERE id = ?
                     """, arguments: [entry.root.id, file.path, file.size, file.mtime,
@@ -502,17 +557,6 @@ enum LibraryScanIndex {
             // Recheck the root and the exact old path immediately before the
             // DB purge. A root disappearing after its walk, an unreadable
             // path, or a file returning after enumeration is not absence.
-            func confirmedAbsent(_ path: String, root: String, expectedVolume: String?) -> Bool {
-                var directory: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: root, isDirectory: &directory), directory.boolValue,
-                      FileManager.default.isReadableFile(atPath: root) else { return false }
-                if let expectedVolume {
-                    guard (try? URL(fileURLWithPath: root).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString) == expectedVolume else { return false }
-                }
-                var node = stat()
-                guard lstat(path, &node) != 0 else { return false }
-                return errno == ENOENT || errno == ENOTDIR
-            }
             var purge: [(id: Int64, path: String?, fingerprint: Data?, item: Int64?)] = []
             for old in previous where !reused.contains(old.id) && scanned.contains(old.path.folder)
                 && !hasNewerObservation(old.path) && !deferredPaths.contains(old.absolutePath) {
@@ -538,7 +582,7 @@ enum LibraryScanIndex {
             // stale detached row can be cleaned too. Standalone playback
             // outside the registered roots is not in scope.
             let detached = try Row.fetchAll(db, sql: """
-                SELECT id, rel_path, fingerprint, item_id, file_resource_id FROM media_file
+                SELECT id, rel_path, fingerprint, item_id, file_resource_id, detached_volume_uuid FROM media_file
                 WHERE folder_id IS NULL AND playback_detached = 1 AND app_trashed = 0
                 """)
             for row in detached {
@@ -550,8 +594,17 @@ enum LibraryScanIndex {
                 guard let covering, confirmedAbsent(path, root: covering.registeredPath, expectedVolume: covering.result.root.volume),
                       !listedAbsolutePaths.contains(path), newerByPath[path] == nil,
                       !removalGuards.contains(LibraryPlaybackStore.permanentRemovalPathKey(path)) else { continue }
-                if let volume = covering.result.root.volume, let resource: Data = row["file_resource_id"],
-                   unverifiedMoveIdentities.contains(Identity(volume: volume, resource: resource)) { continue }
+                if let resource: Data = row["file_resource_id"] {
+                    let oldVolume: String? = row["detached_volume_uuid"]
+                    let digest: Data? = row["fingerprint"]
+                    // Legacy detached rows may not have saved a volume.
+                    // Matching resource/content is evidence to hold, not
+                    // enough by itself to transfer deletion consent.
+                    if listedByResource[resource]?.contains(where: { entry in
+                        (oldVolume == nil || entry.root.volume == oldVolume)
+                            && (entry.file.fingerprint == nil || entry.file.fingerprint == digest)
+                    }) == true { continue }
+                }
                 purge.append((row["id"], path, row["fingerprint"], row["item_id"]))
             }
             try purgeMediaRows(purge, in: db)
@@ -625,6 +678,18 @@ enum LibraryScanIndex {
               AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = season.show_id AND season_number = season.number)
             """)
         try LibraryAutoDeleteState.purgeUnenrolledOrphanLocalShows(in: db)
+    }
+
+    private static func confirmedAbsent(_ path: String, root: String, expectedVolume: String?) -> Bool {
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: root, isDirectory: &directory), directory.boolValue,
+              FileManager.default.isReadableFile(atPath: root) else { return false }
+        if let expectedVolume {
+            guard (try? URL(fileURLWithPath: root).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString) == expectedVolume else { return false }
+        }
+        var node = stat()
+        guard lstat(path, &node) != 0 else { return false }
+        return errno == ENOENT || errno == ENOTDIR
     }
 
     // Multiple vacated paths can describe the same verified inode after

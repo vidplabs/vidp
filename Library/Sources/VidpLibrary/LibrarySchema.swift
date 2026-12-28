@@ -244,6 +244,23 @@ enum LibrarySchema {
             // ordinary external disappearance does not.
             try db.execute(sql: "ALTER TABLE media_file ADD COLUMN app_trashed INTEGER NOT NULL DEFAULT 0 CHECK(app_trashed IN (0,1))")
         }
+        migrator.registerMigration("library-v15-detached-file-volume-identity") { db in
+            try db.execute(sql: "ALTER TABLE media_file ADD COLUMN detached_volume_uuid TEXT")
+            // Existing detached requests may already contain exact original
+            // volume evidence. Do not infer a volume from a newly mounted path.
+            if let state = try? LibraryAutoDeleteState.load(db) {
+                let proofs = state.rules.compactMap(\.movieProof) + state.pending.map { $0.eligibility.proof }
+                for proof in proofs {
+                    guard let volume = proof.volume, let fingerprint = proof.fingerprint, let resource = proof.resourceID else { continue }
+                    try db.execute(sql: """
+                        UPDATE media_file SET detached_volume_uuid=?
+                        WHERE id=? AND folder_id IS NULL AND playback_detached=1
+                          AND rel_path=? AND fingerprint=? AND file_resource_id=?
+                          AND detached_volume_uuid IS NULL
+                        """, arguments: [volume, proof.mediaID, proof.path, fingerprint, resource])
+                }
+            }
+        }
         return migrator
     }
 

@@ -147,6 +147,9 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         let movieProof: LibraryAutoDeleteProof?
         let delayHours: Int
         let gap: Int
+        // The durable opt-in may have no pending deadline yet. Record an
+        // explicit folder unregistration separately from ordinary renames.
+        var needsFolderRebind: Bool? = nil
     }
     struct Eligibility: Codable, Equatable, Sendable {
         let ruleID: String
