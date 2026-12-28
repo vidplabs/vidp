@@ -143,8 +143,8 @@ enum LibraryScanIndex {
         for entry in discoveries where !previouslyObserved.isEmpty && previouslyObserved.contains(entry.absolutePath) {
             if let fingerprint = entry.file.fingerprint {
                 try db.execute(sql: """
-                    UPDATE playback_path_identity SET fingerprint = ?, revision = ? WHERE path = ? AND revision <= ?
-                    """, arguments: [fingerprint, revision, entry.absolutePath, revision])
+                    UPDATE playback_path_identity SET fingerprint = ?, revision = ?, volume_uuid = ? WHERE path = ? AND revision <= ?
+                    """, arguments: [fingerprint, revision, entry.root.volume, entry.absolutePath, revision])
             }
         }
         let previous = try Row.fetchAll(db, sql: """
@@ -305,12 +305,16 @@ enum LibraryScanIndex {
             """))
         if !retained.isEmpty {
             var observed: [String: Data] = [:]
+            var observedVolumes: [String: String] = [:]
             for entry in discoveries {
-                if let digest = entry.file.fingerprint { observed[entry.absolutePath] = digest }
+                if let digest = entry.file.fingerprint {
+                    observed[entry.absolutePath] = digest
+                    observedVolumes[entry.absolutePath] = entry.root.volume
+                }
             }
             let byDigest = Dictionary(grouping: observed, by: { $0.value })
             for (path, digest) in observed where retained.contains(digest) && byDigest[digest]?.count == 1 {
-                if let id = try LibraryPlaybackStore.detachedHistoryID(at: path, fingerprint: digest, observed: observed, in: db),
+                if let id = try LibraryPlaybackStore.detachedHistoryID(at: path, fingerprint: digest, observed: observed, observedVolumes: observedVolumes, in: db),
                    let source = try Row.fetchOne(db, sql: "SELECT rel_path,detached_volume_uuid FROM media_file WHERE id=?", arguments: [id]) {
                     let oldPath: String = source["rel_path"]
                     let volume: String? = source["detached_volume_uuid"]

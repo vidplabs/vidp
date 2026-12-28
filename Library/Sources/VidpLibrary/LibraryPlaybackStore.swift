@@ -58,6 +58,9 @@ struct LibraryPlaybackStore {
         let observations = Dictionary(uniqueKeysWithValues: snapshot.entries.compactMap { entry in
             observe(entry.path).map { (entry.path, $0) }
         })
+        let observationVolumes = observations.compactMapValues { observation in
+            volumeUUID(URL(fileURLWithPath: observation.canonicalPath))
+        }
         // Resolve path aliases outside the database transaction. The stored
         // permanent-removal marker is a path hash only, not former media data.
         let canonical = Dictionary(uniqueKeysWithValues: entries.map { entry in
@@ -81,6 +84,7 @@ struct LibraryPlaybackStore {
                     continue
                 }
                 let fingerprint = observation.fingerprint
+                let volume = observationVolumes[entry.path]
                 // A newer conflicting scan/open makes this observation stale.
                 guard try Bool.fetchOne(db, sql: """
                     SELECT EXISTS(SELECT 1 FROM playback_path_identity WHERE path = ? AND revision > ? AND fingerprint != ?)
@@ -88,7 +92,7 @@ struct LibraryPlaybackStore {
                     outcome.deferred += entry.sourceKeys
                     continue
                 }
-                let exact = try Int64.fetchOne(db, sql: Self.resolvedPathsSQL(count: 1, requireFingerprint: true, includeUnavailable: true) + "SELECT media_id FROM resolved", arguments: [entry.path, fingerprint, fingerprint])
+                let exact = try Int64.fetchOne(db, sql: Self.resolvedPathsSQL(count: 1, requireFingerprint: true, includeUnavailable: true, volumeScoped: true) + "SELECT media_id FROM resolved", arguments: [entry.path, volume, fingerprint, fingerprint])
                 let id: Int64
                 if let exact {
                     // Match the actual content, not a cached path observation.
@@ -109,7 +113,7 @@ struct LibraryPlaybackStore {
                     // Preserve both sources until a normal scan/open latches
                     // the identity. A known *different* fingerprint is not a
                     // conflict: create a distinct row for this current file.
-                    let known = try Int64.fetchOne(db, sql: Self.resolvedPathsSQL(count: 1, includeUnavailable: true) + "SELECT media_id FROM resolved", arguments: [entry.path])
+                    let known = try Int64.fetchOne(db, sql: Self.resolvedPathsSQL(count: 1, includeUnavailable: true, volumeScoped: true) + "SELECT media_id FROM resolved", arguments: [entry.path, volume])
                     let knownRow = try known.flatMap { try Row.fetchOne(db, sql: "SELECT fingerprint, state FROM media_file WHERE id = ?", arguments: [$0]) }
                     if let knownRow, (knownRow["fingerprint"] as Data?) == nil, (knownRow["state"] as String) != "ignored" {
                         outcome.deferred += entry.sourceKeys
@@ -117,14 +121,15 @@ struct LibraryPlaybackStore {
                     }
                     // The scanner subsequently adopts/merges this exact
                     // fingerprinted standalone row, without touching old A.
-                    try db.execute(sql: "INSERT INTO media_file (rel_path, added_at, fingerprint) VALUES (?, ?, ?)", arguments: [entry.path, timestamp, fingerprint])
+                    try db.execute(sql: "INSERT INTO media_file (rel_path, added_at, fingerprint, detached_volume_uuid) VALUES (?, ?, ?, ?)", arguments: [entry.path, timestamp, fingerprint, volume])
                     id = db.lastInsertedRowID
                 }
                 try db.execute(sql: """
-                    INSERT INTO playback_path_identity(path, fingerprint, revision) VALUES (?, ?, ?)
-                    ON CONFLICT(path) DO UPDATE SET fingerprint = excluded.fingerprint, revision = excluded.revision
+                    INSERT INTO playback_path_identity(path, fingerprint, revision, volume_uuid) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(path) DO UPDATE SET fingerprint = excluded.fingerprint, revision = excluded.revision,
+                        volume_uuid = excluded.volume_uuid
                     WHERE excluded.revision > playback_path_identity.revision
-                    """, arguments: [entry.path, fingerprint, revision])
+                    """, arguments: [entry.path, fingerprint, revision, volume])
                 // Preserve any effective clocks from older rows before a
                 // fallback import advances the row's bookkeeping updated_at.
                 try Self.normalizeFieldClocks(for: id, in: db)
@@ -351,9 +356,13 @@ struct LibraryPlaybackStore {
         // Reuse the existing bounded file observation when the player needs
         // indexed metadata. If identity cannot be proven, preserve the normal
         // playback binding behavior and let the HUD keep its filename title.
+        let url = URL(fileURLWithPath: path)
+        let initialVolume = volumeUUID(url)
         let observation = captureMetadataIdentity ? LibraryScanWalk.stablePlaybackObservation(at: path) : nil
         let fingerprint = observation?.fingerprint ?? LibraryScanWalk.playbackFingerprint(at: path)
-        let volume = volumeUUID(URL(fileURLWithPath: path))
+        let finalVolume = volumeUUID(URL(fileURLWithPath: path))
+        guard initialVolume == finalVolume else { throw CocoaError(.fileReadUnknown) }
+        let volume = finalVolume
         return try pool.write { db in
             if let deletedAt = try Int64.fetchOne(db, sql: "SELECT revision FROM permanent_removal_path_epoch WHERE path_hash = ?",
                                                     arguments: [Self.permanentRemovalPathKey(path)]),
@@ -368,10 +377,11 @@ struct LibraryPlaybackStore {
                 // Only opening or scanning can establish what is on disk at
                 // this path. A checkpoint from an already-open stream cannot.
                 try db.execute(sql: """
-                    INSERT INTO playback_path_identity(path, fingerprint, revision) VALUES (?, ?, ?)
-                    ON CONFLICT(path) DO UPDATE SET fingerprint = excluded.fingerprint, revision = excluded.revision
+                    INSERT INTO playback_path_identity(path, fingerprint, revision, volume_uuid) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(path) DO UPDATE SET fingerprint = excluded.fingerprint, revision = excluded.revision,
+                        volume_uuid = excluded.volume_uuid
                     WHERE excluded.revision > playback_path_identity.revision
-                    """, arguments: [path, fingerprint, revision])
+                    """, arguments: [path, fingerprint, revision, volume])
             }
             let row = try Row.fetchOne(db, sql: """
                 SELECT position, duration, watched, aid, sid FROM playback_state WHERE media_file_id = ?
@@ -469,6 +479,7 @@ struct LibraryPlaybackStore {
     /// enumerate a folder that the user removed or claim an ambiguous match.
     static func detachedHistoryID(
         at path: String, fingerprint: Data, observed: [String: Data] = [:],
+        observedVolumes: [String: String] = [:],
         volumeScoped: Bool = false, volume: String? = nil, in db: Database
     ) throws -> Int64? {
         let rows = try Row.fetchAll(db, sql: """
@@ -482,11 +493,12 @@ struct LibraryPlaybackStore {
             if volumeScoped, let originalVolume, originalVolume != volume { continue }
             let replaced: Bool
             if let fresh = observed[oldPath] {
-                replaced = fresh != fingerprint
+                replaced = fresh != fingerprint && (originalVolume == nil || observedVolumes[oldPath] == originalVolume)
             } else {
                 replaced = try Bool.fetchOne(db, sql: """
-                    SELECT EXISTS(SELECT 1 FROM playback_path_identity WHERE path = ? AND fingerprint != ?)
-                    """, arguments: [oldPath, fingerprint]) == true
+                    SELECT EXISTS(SELECT 1 FROM playback_path_identity WHERE path = ? AND fingerprint != ?
+                        AND (? IS NULL OR volume_uuid IS ?))
+                    """, arguments: [oldPath, fingerprint, originalVolume, originalVolume]) == true
             }
             if replaced {
                 guard match == nil else { return nil }

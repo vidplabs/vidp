@@ -336,7 +336,7 @@ final class LibraryPlaybackSessionTests: XCTestCase {
             // scanner/open before the first migration reaches its writer.
             try? database.pool.write { db in
                 let revision = try LibraryPlaybackStore.nextObservationRevision(in: db)
-                try db.execute(sql: "INSERT INTO playback_path_identity VALUES (?, ?, ?)", arguments: [path, Data(repeating: 0xAB, count: 32), revision])
+                try db.execute(sql: "INSERT INTO playback_path_identity(path,fingerprint,revision) VALUES (?, ?, ?)", arguments: [path, Data(repeating: 0xAB, count: 32), revision])
             }
             return observation
         })

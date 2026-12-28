@@ -261,6 +261,11 @@ enum LibrarySchema {
                 }
             }
         }
+        migrator.registerMigration("library-v16-playback-observation-volume") { db in
+            // Old observations have no trustworthy volume provenance. Leave
+            // it unknown until the path is actually observed again.
+            try db.execute(sql: "ALTER TABLE playback_path_identity ADD COLUMN volume_uuid TEXT")
+        }
         return migrator
     }
 
