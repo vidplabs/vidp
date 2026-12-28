@@ -956,6 +956,49 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertGreaterThan(observations.count, beforeDue)
     }
 
+    func testPausedExactLinkedFileIgnoreRestoreCannotReactivateOverdueDeadline() async throws {
+        let (root, db, store, files) = try await fixture(["QA Film (2025).mkv", "Versions/QA Film (2025).mp4"])
+        let a = try await candidate(store, files[0])
+        let b = try await candidate(store, files[1])
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            let item = try XCTUnwrap(Int64.fetchOne(db, sql: "SELECT item_id FROM media_file WHERE id=?", arguments: [a.proof.mediaID]))
+            try db.execute(sql: "UPDATE item SET locked=1 WHERE id=?", arguments: [item])
+            try db.execute(sql: "UPDATE media_file SET item_id=? WHERE id=?", arguments: [item, b.proof.mediaID])
+        }
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        try await mark(store, files, at: completion)
+        let previously = try XCTUnwrap(state(db).pending.first)
+        XCTAssertEqual(previously.eligibility.proof.mediaID, a.proof.mediaID)
+        XCTAssertEqual(try state(db).pending.count, 1)
+        try await store.remove(previously.eligibility.proof.folderID)
+        try await store.add(files[0].deletingLastPathComponent())
+        _ = try await store.scan()
+        let registered = try await store.indexedVideos()
+        let exact = try XCTUnwrap(registered.first { $0.id == a.proof.mediaID })
+        XCTAssertEqual(exact.linkedVersionCount, 2, "The Ignore This File menu is actually available")
+        let parked = root.appendingPathComponent("Temporarily unavailable.mkv")
+        try FileManager.default.moveItem(at: files[0], to: parked)
+        let overdue = previously.due.addingTimeInterval(60)
+        _ = try await store.pollAutoDelete(now: overdue)
+        XCTAssertEqual(try state(db).pending.first?.pausedForUnregisteredFolder, true)
+        let ignored = try await store.setUserIgnored(mediaID: a.proof.mediaID, ignored: true)
+        XCTAssertTrue(ignored)
+        XCTAssertFalse(try state(db).pending.contains { $0.id == previously.id }, "Explicit Ignore must withdraw old exact-file consent")
+        let restored = try await store.setUserIgnored(mediaID: a.proof.mediaID, ignored: false)
+        XCTAssertTrue(restored)
+        try FileManager.default.moveItem(at: parked, to: files[0])
+        _ = try await store.pollAutoDelete(now: overdue.addingTimeInterval(300))
+        let due = try await store.processAutoDeleteDue(now: overdue.addingTimeInterval(300))
+        XCTAssertTrue(due.deletedPaths.isEmpty, "Restoring a file must not immediately delete it with an old expired deadline")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[1].path), "The unrelated linked version must remain untouched")
+        let fresh = try XCTUnwrap(state(db).pending.first)
+        XCTAssertNotEqual(fresh.id, previously.id)
+        XCTAssertEqual(fresh.due, overdue.addingTimeInterval(3900))
+        XCTAssertEqual(fresh.eligibility.proof.mediaID, a.proof.mediaID)
+    }
+
     func testPausedFolderRequestRecoversOnSecondRetryWithoutNewIndexChange() async throws {
         let (root, db, store, files) = try await fixture(["QA Film (2025).mkv"])
         try await store.enableAutoDelete(candidate(store, files[0]), now: completion)

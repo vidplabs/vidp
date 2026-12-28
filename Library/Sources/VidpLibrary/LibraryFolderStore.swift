@@ -1305,10 +1305,32 @@ public actor LibraryFolderStore {
         let potential = try Dictionary(uniqueKeysWithValues: affected.map {
             ($0.id, try autoDeletePotential($0, state: state, in: db))
         })
-        state.pending.removeAll { request in
-            !request.executing && request.pausedForUnregisteredFolder != true && potential[request.eligibility.ruleID].map {
-                !$0.contains(request.eligibility.proof.mediaID)
-            } == true
+        try state.pending.removeAll { request in
+            guard !request.executing,
+                  potential[request.eligibility.ruleID]?.contains(request.eligibility.proof.mediaID) == false else { return false }
+            // A temporarily absent registered file still appears in the
+            // structural potential check above. Only a truly detached row
+            // needs the folder-unregistration exception. Explicit Ignore,
+            // Hide, classification or loss of watched state is not temporary
+            // unavailability and must withdraw even a paused authorization.
+            guard request.pausedForUnregisteredFolder == true,
+                  let row = try Row.fetchOne(db, sql: """
+                      SELECT m.folder_id, m.user_ignored, i.kind,
+                          coalesce(i.user_hidden,0) AS item_hidden,
+                          coalesce(s.user_hidden,0) AS show_hidden,
+                          coalesce(p.watched,0) AS watched
+                      FROM media_file m LEFT JOIN item i ON i.id=m.item_id
+                      LEFT JOIN show s ON s.id=i.show_id
+                      LEFT JOIN playback_state p ON p.media_file_id=m.id
+                      WHERE m.id=?
+                      """, arguments: [request.eligibility.proof.mediaID]),
+                  (row["folder_id"] as Int64?) == nil,
+                  !(row["user_ignored"] as Bool), !(row["item_hidden"] as Bool),
+                  !(row["show_hidden"] as Bool), (row["watched"] as Bool),
+                  let rule = affected.first(where: { $0.id == request.eligibility.ruleID }),
+                  (row["kind"] as String?) == (rule.scope.isSeries ? "episode" : "movie")
+            else { return true }
+            return false
         }
     }
 
