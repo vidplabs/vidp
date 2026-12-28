@@ -4,6 +4,31 @@ A GitHub prerelease is public for direct download, but is not GitHub Latest.
 Sparkle, the 0.18.x updater, and the Homebrew cask should stay on the stable
 release until promotion. Only stage or promote with the maintainer's approval.
 
+## CI and release readiness
+
+All native application changes still run the macOS Legacy and Latest jobs,
+including packaging, licence, Sparkle and disposable-key tests. On a
+protected main push, the required aggregate check may reuse those results
+only when GitHub identifies the exact merged same-repository PR, each
+required job passed before merge, and both native jobs' retained proofs
+match the merged Git tree, workflow, and PR base/head. A missing, expired,
+mismatched or ambiguous proof, a direct/batched push, or changes to CI,
+scripts, dependencies or bundle configuration run the full native matrix.
+
+A version bump may use the Ubuntu-only gate when the only byte changes
+are the two canonical increasing version strings in Info.plist and the
+exact base has certified main CI. The committed icon is regenerated and
+verified by native CI; icon-source edits belong in their own tested PR.
+The release workflow verifies main's explicit readiness certification
+before preparing the version bump on Ubuntu. Older or unverifiable CI,
+exact-tag recovery and interrupted bumps retain the independent native
+readiness path. The final release build always packages the exact tagged
+source commit with licence and source manifests, checks bundle signing,
+compatibility and Sparkle configuration, and attests the archive before
+isolated protected Sparkle signing and publication. No PR executable is
+reused as a release artifact. Promotion still needs the maintainer's
+approval and the exact tested archive checksum.
+
 ## Release checklist
 
 1. On [Actions → Release](https://github.com/vidplabs/vidp/actions/workflows/release.yml),
@@ -97,8 +122,10 @@ for those releases. Park unrelated features until the follow-up is confirmed.
 
 Before merging changes to release workflows or scripts:
 
-- [ ] Review the exact PR head and verify CI and the packaging-only release
-  preflight are green. Keep credentials and publishing steps out of PR jobs.
+- [ ] Review the exact PR head and verify both native CI jobs and the
+  integrated packaging-only release fixtures are green. When changing
+  a release gate, additionally exercise the manual dry-run path.
+  Keep credentials and publishing steps out of PR jobs.
 - [ ] Exercise affected fresh, retry and failure paths using fixtures. Keep
   signing and promotion protected, and test with a disposable signing key.
 - [ ] Keep the tag, tested archive, appcast and source files tied to the same
