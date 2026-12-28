@@ -454,6 +454,34 @@ final class LibraryNavigationTests: XCTestCase {
         XCTAssertFalse(LibraryDestination.librarySections(needsReviewCount: 0).contains(.needsReview))
         XCTAssertTrue(LibraryDestination.librarySections(needsReviewCount: 1).contains(.needsReview))
     }
+    func testNoFoldersPresentationSharesLayoutContractAcrossLibraryTabs() throws {
+        let destinations: [LibraryDestination] = [.home, .search, .recentlyAdded, .movies, .tvShows, .otherVideos, .genres, .needsReview]
+        let values = try destinations.map { try XCTUnwrap(LibraryNoFoldersPresentation.forDestination($0, hasFolders: false)) }
+        XCTAssertEqual(values.first?.title, "Your Library Is Empty")
+        XCTAssertEqual(values.first?.guidance, "Add a folder of local movies or shows to start watching.")
+        XCTAssertEqual(Set(values.map(\.title)).count, destinations.count)
+        XCTAssertTrue(values.allSatisfy { !$0.symbol.isEmpty && $0.guidance.hasPrefix("Add a folder") })
+        for destination in destinations + [.folder(5), .settings] {
+            XCTAssertNil(LibraryNoFoldersPresentation.forDestination(destination, hasFolders: true), "A registered empty or offline folder must use normal browse presentation")
+        }
+        XCTAssertNil(LibraryNoFoldersPresentation.forDestination(.settings, hasFolders: false))
+    }
+
+    func testLastFolderRemovalClearsStaleDetailsAndHistoryButKeepsTab() {
+        var navigation = LibraryNavigation()
+        navigation.select(.movies)
+        navigation.openDetail(.video(1))
+        navigation.openDetail(.video(2))
+        navigation.goBack()
+        XCTAssertTrue(navigation.canGoBack)
+        XCTAssertTrue(navigation.canGoForward)
+        navigation.reconcile(folders: [], needsReviewCount: 0)
+        XCTAssertEqual(navigation.destination, .movies)
+        XCTAssertNil(navigation.detail)
+        XCTAssertFalse(navigation.canGoBack)
+        XCTAssertFalse(navigation.canGoForward)
+    }
+
     func testSettingsIsTopLevelFooterDestinationAndClearsDetailHistory() {
         var navigation = LibraryNavigation()
         navigation.select(.movies)

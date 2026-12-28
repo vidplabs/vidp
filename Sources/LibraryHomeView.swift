@@ -269,14 +269,76 @@ struct LibraryHeroArtwork: View {
     }
 }
 
+/// The first-folder experience is shared by every Library browse destination.
+/// Only the copy and symbol change; layout and the Add Folder action do not.
+struct LibraryNoFoldersPresentation: Equatable {
+    let title: String
+    let symbol: String
+    let guidance: String
+
+    static func forDestination(_ destination: LibraryDestination, hasFolders: Bool) -> Self? {
+        guard !hasFolders else { return nil }
+        return switch destination {
+        case .home, .folder:
+            .init(title: "Your Library Is Empty", symbol: "film.stack",
+                  guidance: "Add a folder of local movies or shows to start watching.")
+        case .search:
+            .init(title: "Search Your Library", symbol: "magnifyingglass",
+                  guidance: "Add a folder to search your videos.")
+        case .recentlyAdded:
+            .init(title: "Recently Added", symbol: "clock",
+                  guidance: "Add a folder to see recently added videos.")
+        case .movies:
+            .init(title: "Your Movies", symbol: "film",
+                  guidance: "Add a folder to browse your movies.")
+        case .tvShows:
+            .init(title: "Your TV Shows", symbol: "tv",
+                  guidance: "Add a folder to browse your TV shows.")
+        case .otherVideos:
+            .init(title: "Other Videos", symbol: "play.rectangle",
+                  guidance: "Add a folder to browse your other videos.")
+        case .genres:
+            .init(title: "Explore Genres", symbol: "square.grid.2x2",
+                  guidance: "Add a folder to browse videos by genre.")
+        case .needsReview:
+            .init(title: "Needs Review", symbol: "exclamationmark.circle",
+                  guidance: "Add a folder to review videos that need attention.")
+        case .settings:
+            nil
+        }
+    }
+}
+
+struct LibraryNoFoldersView: View {
+    let presentation: LibraryNoFoldersPresentation
+    let canAddFolder: Bool
+    let addFolder: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: presentation.symbol).font(.system(size: 40, weight: .regular)).foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text(presentation.title).font(.system(size: 20, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+            Text(presentation.guidance)
+                .font(.system(size: 13)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            LibraryHeroButton(title: "Add Folder", symbol: "plus", horizontalPadding: 20, height: 40, action: addFolder)
+                .disabled(!canAddFolder)
+                .accessibilityIdentifier("LibraryNoFoldersAddFolder")
+        }
+        .padding(40).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(LibraryV2Theme.canvas(scheme))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("LibraryNoFoldersState")
+    }
+}
+
 struct LibraryHomeView: View {
     let videos: [LibraryFolderStore.IndexedVideo]
-    let hasFolders: Bool
-    let canAddFolder: Bool
     @Binding var heroHeight: CGFloat
     @Binding var scrollOffset: CGFloat
     let play: (LibraryFolderStore.IndexedVideo) -> Void
-    let addFolder: () -> Void
     let openPoster: (LibraryPosterEntry) -> Void
     let openInfo: (LibraryFolderStore.IndexedVideo) -> Void
     let loadTracks: (LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?
@@ -288,7 +350,6 @@ struct LibraryHomeView: View {
     let isScanning: Bool
     let allFoldersOffline: Bool
     var allShowVideos: [LibraryFolderStore.IndexedVideo]? = nil
-    @Environment(\.colorScheme) private var scheme
 
     static func emptyMessage(hasFolders: Bool, isScanning: Bool, allFoldersOffline: Bool) -> String {
         if !hasFolders { return "Add a folder to get started." }
@@ -356,17 +417,6 @@ struct LibraryHomeView: View {
     var body: some View {
         let presentation = Self.continueWatchingPresentation(in: videos, hero: hero, canPlay: canPlay)
         let watching = presentation.shelf
-        if !hasFolders {
-            VStack(spacing: 16) {
-                Image(systemName: "film.stack").font(.system(size: 40, weight: .regular)).foregroundStyle(.secondary)
-                Text("Your Library Is Empty").font(.system(size: 20, weight: .semibold))
-                Text("Add a folder of local movies or shows to start watching.")
-                    .font(.system(size: 13)).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                LibraryHeroButton(title: "Add Folder", symbol: "plus", horizontalPadding: 20, height: 40, action: addFolder)
-                    .disabled(!canAddFolder)
-            }.padding(40).frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(LibraryV2Theme.canvas(scheme))
-        } else {
         LibraryHeroPage(heroHeight: $heroHeight, scrollOffset: $scrollOffset, posterStyle: hero.map(LibraryPosterStyle.init(video:)), artworkHeight: LibraryHomeLayout.homeHeroHeight) {
             LibraryHeroCopy(title: hero?.showTitle ?? hero?.title ?? "Your Library", subtitle: hero.flatMap(LibraryHeroPlaybackControls.episodeSubtitle(for:)),
                             posterStyle: hero.map(LibraryPosterStyle.init(video:))) {
@@ -376,11 +426,8 @@ struct LibraryHomeView: View {
                                                 watchedTarget: LibraryHeroWatchedTarget(video: hero),
                                                 markWatched: markPortraitWatched, fileInfo: fileInfo(hero))
                 } else {
-                    Text(Self.emptyMessage(hasFolders: hasFolders, isScanning: isScanning, allFoldersOffline: allFoldersOffline))
+                    Text(Self.emptyMessage(hasFolders: true, isScanning: isScanning, allFoldersOffline: allFoldersOffline))
                         .font(.subheadline).foregroundStyle(.secondary)
-                    if !hasFolders {
-                        LibraryHeroButton(title: "Add Folder", symbol: "plus", action: addFolder).disabled(!canAddFolder)
-                    }
                 }
             }
         } top: {
@@ -404,7 +451,6 @@ struct LibraryHomeView: View {
                         emptyMessage: "No TV shows yet.", destination: .tvShows)
             posterShelf("Other Videos", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "other" }),
                         emptyMessage: "No other videos yet.", destination: .otherVideos)
-        }
         }
     }
 
@@ -1070,7 +1116,6 @@ struct LibraryCardShelf<Content: View>: View {
             if let emptyMessage {
                 VStack(alignment: .leading, spacing: LibrarySpacing.controlGap) {
                     Text(emptyMessage).foregroundStyle(.secondary)
-                    if let emptyAction { emptyAction }
                 }
                 .padding(.horizontal, contentInset)
             } else {
@@ -1170,7 +1215,6 @@ struct LibraryRecentlyAddedView: View {
     let markPortraitWatched: ([Int64], Bool) -> Void
     var loadTracks: ((LibraryFolderStore.IndexedVideo) async -> LibraryTrackDetails?)? = nil
     var titleFilter = LibraryTitleFilter()
-    var emptyLibraryAction: AnyView? = nil
     var allShowVideos: [LibraryFolderStore.IndexedVideo]? = nil
 
     var body: some View {
@@ -1183,10 +1227,9 @@ struct LibraryRecentlyAddedView: View {
                         let entries = titleFilter.entries(original, for: .recentlyAdded)
                         let emptyMessage: String = !original.isEmpty && titleFilter.hasQuery
                             ? "No matching titles in this period."
-                            : (shelf == .thisWeek && emptyLibraryAction != nil ? "Add a folder to bring in more videos." : "No additions in this period.")
+                            : "No additions in this period."
                         LibraryRecentPeriodGrid(title: shelf.rawValue,
-                                                emptyMessage: entries.isEmpty ? emptyMessage : nil,
-                                                emptyAction: shelf == .thisWeek ? emptyLibraryAction : nil) {
+                                                emptyMessage: entries.isEmpty ? emptyMessage : nil) {
                             ForEach(entries) { entry in
                                 LibraryPortraitCard(entry: entry, canPlay: canPlay(entry.video),
                                                     loadTracks: loadTracks, markWatched: markPortraitWatched) { openPoster(entry) }
@@ -1206,7 +1249,6 @@ struct LibraryRecentlyAddedView: View {
 struct LibraryRecentPeriodGrid<Content: View>: View {
     let title: String
     var emptyMessage: String?
-    var emptyAction: AnyView?
     @ViewBuilder let content: () -> Content
     @Environment(\.libraryContentInset) private var contentInset
 
@@ -1220,7 +1262,6 @@ struct LibraryRecentPeriodGrid<Content: View>: View {
             if let emptyMessage {
                 VStack(alignment: .leading, spacing: LibrarySpacing.controlGap) {
                     Text(emptyMessage).foregroundStyle(.secondary)
-                    if let emptyAction { emptyAction }
                 }
             } else {
                 LibraryPosterGrid(content: content)

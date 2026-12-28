@@ -8,6 +8,63 @@ import VidpLibrary
 @testable import Vidp
 
 final class LibraryV2BrowseTests: XCTestCase {
+    @MainActor
+    func testFirstFolderStateHidesBrowseControlsAndRestoresThemAfterRegistration() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("Empty QA Folder")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite"))
+        let scanner = LibraryScanActions(store: store)
+        let shell = LibraryWindowShellView(playerContainer: NSView(), scanner: scanner, startLocation: .library) { _ in XCTFail("Empty state cannot play") }
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: LibraryHomeLayout.windowSize),
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = shell
+        window.alphaValue = 0
+        window.orderBack(nil)
+        defer { window.close() }
+        func settle() async throws {
+            for _ in 0..<8 {
+                try await Task.sleep(for: .milliseconds(40))
+                window.layoutIfNeeded()
+                shell.layoutSubtreeIfNeeded()
+            }
+        }
+        func fields(_ view: NSView) -> [NSTextField] {
+            (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap { fields($0) }
+        }
+        func browseFields() -> [NSTextField] { fields(shell).filter(\.isEditable) }
+        let tabs: [LibraryDestination] = [.home, .search, .recentlyAdded, .movies, .tvShows, .otherVideos, .genres]
+        for destination in tabs {
+            shell.selectLibraryDestination(destination)
+            try await settle()
+            XCTAssertTrue(browseFields().isEmpty, "No browse fields before adding a folder: \(destination)")
+            if let path = ProcessInfo.processInfo.environment["VIDP_BROWSE_QA_DIR"] {
+                let bitmap = try XCTUnwrap(shell.bitmapImageRepForCachingDisplay(in: shell.bounds))
+                shell.cacheDisplay(in: shell.bounds, to: bitmap)
+                try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path).appendingPathComponent("no-folders-\(destination).png"))
+            }
+        }
+        shell.selectLibraryDestination(.recentlyAdded)
+        try await settle()
+        try await store.add(folder)
+        scanner.scan()
+        for _ in 0..<40 {
+            try await settle()
+            if !browseFields().isEmpty { break }
+        }
+        XCTAssertTrue(browseFields().contains { $0.placeholderString == LibraryDestination.recentlyAdded.titleFilterPlaceholder }, "An added but empty folder restores Recently Added's normal header")
+        let registered = try await store.folders()
+        let folderID = try XCTUnwrap(registered.first?.id)
+        try await scanner.removeFolder(folderID)
+        for _ in 0..<40 {
+            try await settle()
+            if browseFields().isEmpty { break }
+        }
+        XCTAssertTrue(browseFields().isEmpty, "Removing the last folder hides the normal browse header again")
+    }
+
     /// AppKit limits a window's requested frame to its actual display's
     /// visible height. In particular, the hosted CI desktop can be shorter
     /// than the app's 720-point default. Calculate that native limit before
