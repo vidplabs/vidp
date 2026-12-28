@@ -9,6 +9,18 @@ import XCTest
 @testable import Vidp
 
 final class LibraryWindowShellTests: XCTestCase {
+    func testRecentlyAddedScheduleRefreshesAtCalendarDayBoundariesNotMinutes() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        let start = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 3, day: 13, hour: 19, minute: 41)))
+        let dates = Array(LibraryRecentDaySchedule(calendar: calendar).entries(from: start, mode: .normal).prefix(4))
+        XCTAssertEqual(dates.first, start)
+        XCTAssertEqual(dates[1], calendar.date(from: DateComponents(year: 2027, month: 3, day: 14)))
+        XCTAssertEqual(dates[2], calendar.date(from: DateComponents(year: 2027, month: 3, day: 15)))
+        XCTAssertEqual(dates[2].timeIntervalSince(dates[1]), 23 * 3600)
+        XCTAssertEqual(dates[3], calendar.date(from: DateComponents(year: 2027, month: 3, day: 16)))
+    }
+
     @MainActor
     func testNativeSidebarFirstRowClearsWindowControls() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
