@@ -1326,7 +1326,7 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertEqual(LibraryHomeView.featuredVideo(in: confirmedBrowse)?.id, episode3.id)
         XCTAssertEqual(LibrarySeriesPage.featuredEpisode(in: confirmedDetails, canPlay: { $0.isOnline })?.id, episode3.id)
         let reader = try DatabaseQueue(path: db.path)
-        try reader.read { connection in
+        try await reader.read { connection in
             XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM media_file WHERE id = ?", arguments: [episode2.id]), 0)
             XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM playback_state WHERE media_file_id = ?", arguments: [episode2.id]), 0)
         }
@@ -1468,7 +1468,7 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertTrue(purgedMovie.isEmpty)
         XCTAssertTrue(purgedSeries.isEmpty)
         let reader = try DatabaseQueue(path: db.path)
-        try reader.read { connection in
+        try await reader.read { connection in
             XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM media_file"), 0)
             XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM playback_state"), 0)
         }
