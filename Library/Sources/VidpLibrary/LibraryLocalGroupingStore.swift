@@ -155,7 +155,10 @@ enum LibraryLocalGroupingStore {
         }
 
         func supports(_ other: Self) -> Bool {
-            adjoins(other) || (overlaps(other) && year != nil && year == other.year)
+            // Equal explicit release years are evidence regardless of
+            // episode/season coordinates. Adjacency is only needed when
+            // a group lacks a date; overlap conflicts are checked separately.
+            (year != nil && year == other.year) || adjoins(other)
         }
 
         func adjoins(_ other: Self) -> Bool {

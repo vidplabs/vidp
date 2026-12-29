@@ -48,6 +48,56 @@ final class LibraryScannerTests: XCTestCase {
         try handle.truncate(atOffset: size)
     }
 
+    func testSameExplicitYearBridgesGapsAndSeasonsIncrementally() async throws {
+        for arrival in ["Example.Show.2024.S02E04.mkv", "Example.Show.2024.S03E01.mkv"] {
+            for incremental in [false, true] {
+                for enrolled in [false, true] {
+                    let (root, folder) = try fixture()
+                    let dir = folder.appendingPathComponent("Example Show")
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+                    let a = dir.appendingPathComponent("Example Show S02E01.mkv")
+                    try video(a)
+                    try video(dir.appendingPathComponent("Example.Show.2024.S02E02.mkv"), size: 1_110_000)
+                    if !incremental { try video(dir.appendingPathComponent(arrival), size: 1_120_000) }
+                    let database = root.appendingPathComponent("library.sqlite")
+                    let store = LibraryFolderStore(databaseURL: database)
+                    try await store.add(folder)
+                    _ = try await store.scan()
+                    let initial = try await store.indexedVideos()
+                    let show = try XCTUnwrap(initial.first?.showID)
+                    XCTAssertEqual(Set(initial.compactMap(\.showID)), [show])
+                    if enrolled {
+                        try await store.setAutoDeleteMasterEnabled(true)
+                        let candidate = try await store.autoDeleteCandidate(path: a.path)
+                        try await store.enableAutoDelete(try XCTUnwrap(candidate))
+                    }
+                    let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+                    let before = try await pool.read { try LibraryAutoDeleteState.load($0) }
+                    if incremental {
+                        try video(dir.appendingPathComponent(arrival), size: 1_120_000)
+                        _ = try await store.scan()
+                    }
+                    let rows = try await store.indexedVideos()
+                    XCTAssertEqual(rows.count, 3)
+                    XCTAssertEqual(Set(rows.compactMap(\.showID)), [show], "arrival=\(arrival), incremental=\(incremental)")
+                    XCTAssertTrue(Set(initial.map(\.id)).isSubset(of: Set(rows.map(\.id))))
+                    XCTAssertTrue(rows.allSatisfy { $0.showYear == 2024 })
+                    let after = try await pool.read { try LibraryAutoDeleteState.load($0) }
+                    XCTAssertEqual(after.rules.first?.scope, before.rules.first?.scope)
+                    XCTAssertEqual(after.rules.first?.id, before.rules.first?.id)
+                    // These same coordinates with a conflicting explicit
+                    // year must not join, regardless of adjacency.
+                    let other = dir.appendingPathComponent(arrival.replacingOccurrences(of: "2024", with: "2015"))
+                    try video(other, size: 1_130_000)
+                    _ = try await store.scan()
+                    let conflicting = try await store.indexedVideos()
+                    XCTAssertEqual(Set(conflicting.filter { !$0.relativePath.hasSuffix(other.lastPathComponent) }.compactMap(\.showID)), [show])
+                    XCTAssertNotEqual(conflicting.first { $0.relativePath.hasSuffix(other.lastPathComponent) }?.showID, show)
+                }
+            }
+        }
+    }
+
     func testIncrementalSameYearAlternateEncodeMatchesFreshScan() async throws {
         for incremental in [false, true] {
             for enrolled in [false, true] {
