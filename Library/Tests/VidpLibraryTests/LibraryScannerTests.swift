@@ -48,6 +48,46 @@ final class LibraryScannerTests: XCTestCase {
         try handle.truncate(atOffset: size)
     }
 
+    func testIncrementalMixedYearOverlapMatchesFreshScan() async throws {
+        for variant in 0...3 {
+            let (root, folder) = try fixture()
+            let dir = folder.appendingPathComponent("Example Show")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            let a = dir.appendingPathComponent(variant == 2 ? "Example.Show.2024.S02E01.mkv" : "Example Show S02E01.mkv")
+            let b = dir.appendingPathComponent(variant == 2 ? "Example Show S02E02.mkv"
+                : variant == 3 ? "Example.Show.2024.S02E02E04.mkv" : "Example.Show.2024.S02E02.mkv")
+            let duplicate = dir.appendingPathComponent(variant == 2 ? "Example.Show.2024.S02E02.mkv"
+                : variant == 3 ? "Example Show S02E04.mkv" : "Example Show S02E02.mkv")
+            try video(a)
+            if variant != 2 { try video(b, size: 1_110_000) }
+            if variant == 0 { try video(duplicate, size: 1_120_000) }
+            let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("library.sqlite"))
+            try await store.add(folder)
+            _ = try await store.scan()
+            if variant == 2 {
+                try video(b, size: 1_110_000)
+                _ = try await store.scan()
+            }
+            if variant != 0 {
+                let initial = try await store.indexedVideos()
+                XCTAssertEqual(Set(initial.compactMap(\.showID)).count, 1)
+                let show = try XCTUnwrap(initial.first?.showID)
+                try video(duplicate, size: 1_120_000)
+                _ = try await store.scan()
+                let updated = try await store.indexedVideos()
+                XCTAssertEqual(Set(updated.filter { initial.map(\.id).contains($0.id) }.compactMap(\.showID)), [show])
+            }
+            let rows = try await store.indexedVideos()
+            XCTAssertEqual(rows.count, 3)
+            let member = try XCTUnwrap(rows.first { $0.relativePath.hasSuffix(b.lastPathComponent) })
+            let added = try XCTUnwrap(rows.first { $0.relativePath.hasSuffix(duplicate.lastPathComponent) })
+            XCTAssertNotEqual(member.showID, added.showID, "Mixed-year duplicate must not merge, variant=\(variant)")
+            _ = try await store.scan()
+            let repeated = try await store.indexedVideos()
+            XCTAssertEqual(Set(repeated.compactMap(\.showID)), Set(rows.compactMap(\.showID)))
+        }
+    }
+
     func testRemovingOneDateFromOriginallyDatedShowKeepsIdentity() async throws {
         for mode in 0...2 {
             let (root, folder) = try fixture()

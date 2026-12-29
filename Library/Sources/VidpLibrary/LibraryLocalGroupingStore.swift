@@ -76,7 +76,9 @@ enum LibraryLocalGroupingStore {
         let name = grouping.name
         let title = name.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? filename : name.title
 
-        let showID = try grouping.kind == .episode ? show(title: title, year: name.year, in: db) : nil
+        let showID = try grouping.kind == .episode
+            ? show(title: title, year: name.year, season: name.season,
+                   episodes: Set(name.episodes), replacingItemID: itemID, in: db) : nil
         let season = grouping.kind == .episode ? name.season : nil
         if let showID, let season {
             try db.execute(sql: """
@@ -355,7 +357,35 @@ enum LibraryLocalGroupingStore {
             .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 
-    private static func show(title: String, year: Int?, in db: Database) throws -> Int64 {
+    // A repaired show keeps its key for durable rule identity. A later
+    // assignment through that key must not bypass cross-year overlap checks.
+    // Same-year alternate encodes retain the existing grouping behavior.
+    private static func hasMixedYearOverlap(showID: Int64, year: Int?, season: Int?,
+                                            episodes: Set<Int>, replacingItemID: Int64?,
+                                            in db: Database) throws -> Bool {
+        guard let season, !episodes.isEmpty else { return false }
+        let rows = try Row.fetchAll(db, sql: """
+            SELECT i.episode_number, i.episode_end, m.parsed
+            FROM item i LEFT JOIN media_file m ON m.item_id = i.id
+            WHERE i.show_id = ? AND i.kind = 'episode' AND i.season_number = ?
+              AND (? IS NULL OR i.id != ?)
+              AND ((? IS NULL AND i.year IS NOT NULL) OR (? IS NOT NULL AND i.year IS NULL))
+            """, arguments: [showID, season, replacingItemID, replacingItemID, year, year])
+        for row in rows {
+            // Fail closed for an opposite-year member without a complete
+            // parse, so noncontiguous episodes never disappear from evidence.
+            guard let json: String = row["parsed"],
+                  let parsed = try? JSONDecoder().decode(SiblingParsedEpisodes.self, from: Data(json.utf8)),
+                  parsed.season == season, !parsed.episodes.isEmpty,
+                  parsed.episodes.first == (row["episode_number"] as Int?),
+                  parsed.episodes.allSatisfy({ $0 > 0 }) else { return true }
+            if !episodes.isDisjoint(with: parsed.episodes) { return true }
+        }
+        return false
+    }
+
+    private static func show(title: String, year: Int?, season: Int?, episodes: Set<Int>,
+                             replacingItemID: Int64?, in db: Database) throws -> Int64 {
         let normalized = normalizedTitle(title)
         let canonical = normalized + "\\u{0}" + (year.map(String.init) ?? "")
         var key = canonical
@@ -363,8 +393,12 @@ enum LibraryLocalGroupingStore {
         while let row = try Row.fetchOne(db, sql: "SELECT id, year FROM show WHERE local_group_key = ?", arguments: [key]) {
             // A durable dated key may have been retained after correcting its
             // display year. Don't route the old explicit year into that show.
+            let id: Int64 = row["id"]
             if year == nil || (row["year"] as Int?) == year {
-                return row["id"]
+                if try !hasMixedYearOverlap(showID: id, year: year, season: season,
+                                           episodes: episodes, replacingItemID: replacingItemID, in: db) {
+                    return id
+                }
             }
             suffix += 1
             key = canonical + "\\u{0}" + String(suffix)
