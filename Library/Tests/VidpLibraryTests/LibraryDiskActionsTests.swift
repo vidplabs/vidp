@@ -100,6 +100,307 @@ final class LibraryDiskActionsTests: XCTestCase {
         }
     }
 
+    func testSuccessfulTrashUndoRetainsHistoryAfterDatabaseUpdateFailure() async throws {
+        try await verifySuccessfulTrashUndoAfterIndexFailure(restart: false)
+    }
+
+    func testRestartRecoversSuccessfulTrashUndoAfterDatabaseUpdateFailure() async throws {
+        try await verifySuccessfulTrashUndoAfterIndexFailure(restart: true)
+    }
+
+    private func verifySuccessfulTrashUndoAfterIndexFailure(restart: Bool) async throws {
+        let f = try await fixture(["QA Movie (2024).mkv"])
+        let original = f.rows[0]
+        try await f.store.setAutoDeleteMasterEnabled(true)
+        let candidate = try await f.store.autoDeleteCandidate(path: f.paths[0].path)
+        try await f.store.enableAutoDelete(try XCTUnwrap(candidate))
+        try await f.store.setWatched([original.id], watched: true)
+        let saved = try await f.store.saveTrackMetadata(.init(audio: ["English"], subtitles: [], duration: 2000), for: original)
+        XCTAssertTrue(saved)
+        let db = try DatabaseQueue(path: f.database.path)
+        let due = try await db.read { connection in
+            try XCTUnwrap(LibraryAutoDeleteState.load(connection).pending.first {
+                $0.eligibility.proof.mediaID == original.id
+            }).due
+        }
+        try await db.write { connection in
+            try connection.execute(sql: "UPDATE playback_state SET aid = 2 WHERE media_file_id = ?", arguments: [original.id])
+        }
+        let plan = try await f.store.prepareDiskRemoval(.video(original.id), expected: [original], folderPaths: f.folders)
+        let result = try await f.store.removeDiskFiles(plan, action: .trash)
+        let receipt = try XCTUnwrap(result.trashReceipts.first)
+        try await db.write { connection in
+            try connection.execute(sql: """
+                CREATE TRIGGER fixture_abort_undo_index
+                BEFORE UPDATE OF app_trashed ON media_file
+                WHEN OLD.app_trashed = 1 AND NEW.app_trashed = 0
+                BEGIN SELECT RAISE(ABORT, 'fixture restore index failure'); END
+                """)
+        }
+        let undo = try await f.store.restoreTrashedFiles([receipt])
+        XCTAssertEqual(undo.restoredCount, 1)
+        XCTAssertTrue(undo.remaining.isEmpty)
+        XCTAssertTrue(undo.needsRescan)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.paths[0].path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: receipt.trashedURL.path))
+        try await db.read { connection in
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT app_trashed FROM media_file WHERE id = ?", arguments: [original.id]), 1)
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT app_undo_pending FROM media_file WHERE id = ?", arguments: [original.id]), 1)
+        }
+        // Expiring the old receipt cannot affect a successfully restored file.
+        let expired = try await f.store.expireTrashUndo([receipt])
+        XCTAssertTrue(expired.isEmpty)
+        try await db.write { try $0.execute(sql: "DROP TRIGGER fixture_abort_undo_index") }
+
+        let recovery = restart ? LibraryFolderStore(databaseURL: f.database) : f.store
+        _ = try await recovery.scan()
+        let restored = try await recovery.indexedVideos()
+        let restoredFile = try XCTUnwrap(restored.first { $0.relativePath == f.paths[0].lastPathComponent })
+        XCTAssertEqual(restoredFile.id, original.id)
+        XCTAssertTrue(restoredFile.isWatched)
+        XCTAssertEqual(restoredFile.trackMetadata?.audio, ["English"])
+        try await db.read { connection in
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT app_trashed FROM media_file WHERE id = ?", arguments: [original.id]), 0)
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT app_undo_pending FROM media_file WHERE id = ?", arguments: [original.id]), 0)
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT aid FROM playback_state WHERE media_file_id = ?", arguments: [original.id]), 2)
+            let state = try LibraryAutoDeleteState.load(connection)
+            XCTAssertTrue(state.rules.contains { $0.scope.movieID == original.id })
+            XCTAssertEqual(state.pending.first { $0.eligibility.proof.mediaID == original.id }?.due, due)
+        }
+    }
+
+    func testInitialTrashIndexFailurePreservesUndoAndHistoryAcrossRecoveryScan() async throws {
+        let f = try await fixture(["QA Movie (2024).mkv"])
+        let original = f.rows[0]
+        try await f.store.setAutoDeleteMasterEnabled(true)
+        let candidate = try await f.store.autoDeleteCandidate(path: f.paths[0].path)
+        try await f.store.enableAutoDelete(try XCTUnwrap(candidate))
+        try await f.store.setWatched([original.id], watched: true)
+        let saved = try await f.store.saveTrackMetadata(.init(audio: ["English"], subtitles: [], duration: 2000), for: original)
+        XCTAssertTrue(saved)
+        let db = try DatabaseQueue(path: f.database.path)
+        let due = try await db.read { connection in
+            try XCTUnwrap(LibraryAutoDeleteState.load(connection).pending.first {
+                $0.eligibility.proof.mediaID == original.id
+            }).due
+        }
+        try await db.write { connection in
+            try connection.execute(sql: "UPDATE playback_state SET aid = 2 WHERE media_file_id = ?", arguments: [original.id])
+            try connection.execute(sql: """
+                CREATE TRIGGER fixture_abort_trash_index
+                BEFORE UPDATE OF app_trashed ON media_file
+                WHEN OLD.app_trashed = 0 AND NEW.app_trashed = 1
+                BEGIN SELECT RAISE(ABORT, 'fixture initial Trash index failure'); END
+                """)
+        }
+        let plan = try await f.store.prepareDiskRemoval(.video(original.id), expected: [original], folderPaths: f.folders)
+        let result = try await f.store.removeDiskFiles(plan, action: .trash)
+        XCTAssertEqual(result.succeededCount, 1)
+        XCTAssertTrue(result.needsRescan)
+        let receipt = try XCTUnwrap(result.trashReceipts.first)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.paths[0].path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: receipt.trashedURL.path))
+        try await db.read { connection in
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT app_trashed FROM media_file WHERE id = ?", arguments: [original.id]), 0)
+        }
+        // Keep the injected write failure active throughout the recovery scan.
+        _ = try await f.store.scan()
+        try await db.read { connection in
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM playback_state WHERE media_file_id = ?", arguments: [original.id]), 1)
+        }
+        try await db.write { try $0.execute(sql: "DROP TRIGGER fixture_abort_trash_index") }
+        let undo = try await f.store.restoreTrashedFiles([receipt])
+        XCTAssertEqual(undo.restoredCount, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.paths[0].path))
+        _ = try await f.store.scan()
+        let rows = try await f.store.indexedVideos()
+        let restored = try XCTUnwrap(rows.first { $0.relativePath == f.paths[0].lastPathComponent })
+        XCTAssertEqual(restored.id, original.id)
+        XCTAssertTrue(restored.isWatched)
+        XCTAssertEqual(restored.trackMetadata?.audio, ["English"])
+        try await db.read { connection in
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT aid FROM playback_state WHERE media_file_id = ?", arguments: [original.id]), 2)
+            let state = try LibraryAutoDeleteState.load(connection)
+            XCTAssertTrue(state.rules.contains { $0.scope.movieID == original.id })
+            XCTAssertEqual(state.pending.first { $0.eligibility.proof.mediaID == original.id }?.due, due)
+        }
+    }
+
+    func testInitialTrashIndexFailureProtectsOverlappingFolderHistory() async throws {
+        let f = try await fixture(["Sub/QA Movie (2024).mkv"])
+        try await f.store.add(f.paths[0].deletingLastPathComponent())
+        _ = try await f.store.scan()
+        let rows = try await f.store.indexedVideos()
+        XCTAssertEqual(rows.count, 2)
+        let selected = try XCTUnwrap(rows.first { $0.id == f.rows[0].id })
+        let ids = Set(rows.map(\.id))
+        let db = try DatabaseQueue(path: f.database.path)
+        try await db.write { connection in
+            try connection.execute(sql: "INSERT INTO playback_state (media_file_id, position, duration, updated_at) SELECT id, 90, 2000, 1 FROM media_file")
+            try connection.execute(sql: """
+                CREATE TRIGGER fixture_abort_alias_trash BEFORE UPDATE OF app_trashed ON media_file
+                WHEN OLD.app_trashed = 0 AND NEW.app_trashed = 1
+                BEGIN SELECT RAISE(ABORT, 'fixture initial Trash index failure'); END
+                """)
+        }
+        let folders = try await f.store.folders()
+        let plan = try await f.store.prepareDiskRemoval(.video(selected.id), expected: [selected],
+            folderPaths: Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.path) }))
+        let result = try await f.store.removeDiskFiles(plan, action: .trash)
+        let receipt = try XCTUnwrap(result.trashReceipts.first)
+        XCTAssertTrue(result.needsRescan)
+        _ = try await f.store.scan()
+        try await db.read { connection in
+            XCTAssertEqual(Set(try Int64.fetchAll(connection, sql: "SELECT media_file_id FROM playback_state")), ids)
+        }
+        try await db.write { try $0.execute(sql: "DROP TRIGGER fixture_abort_alias_trash") }
+        let undo = try await f.store.restoreTrashedFiles([receipt])
+        XCTAssertEqual(undo.restoredCount, 1)
+        _ = try await f.store.scan()
+        let restored = try await f.store.indexedVideos()
+        XCTAssertEqual(Set(restored.map(\.id)), ids)
+        XCTAssertTrue(restored.allSatisfy { $0.resumePosition == 90 })
+    }
+
+    func testInitialTrashIndexFailureStillPurgesOnUndoExpiry() async throws {
+        let f = try await fixture(["QA Movie (2024).mkv"])
+        let original = f.rows[0]
+        try await f.store.setWatched([original.id], watched: true)
+        let db = try DatabaseQueue(path: f.database.path)
+        try await db.write { connection in
+            try connection.execute(sql: """
+                CREATE TRIGGER fixture_abort_initial_trash BEFORE UPDATE OF app_trashed ON media_file
+                WHEN OLD.app_trashed = 0 AND NEW.app_trashed = 1
+                BEGIN SELECT RAISE(ABORT, 'fixture initial Trash index failure'); END
+                """)
+        }
+        let plan = try await f.store.prepareDiskRemoval(.video(original.id), expected: [original], folderPaths: f.folders)
+        let result = try await f.store.removeDiskFiles(plan, action: .trash)
+        let receipt = try XCTUnwrap(result.trashReceipts.first)
+        XCTAssertTrue(result.needsRescan)
+        _ = try await f.store.scan()
+        try await db.write { try $0.execute(sql: "DROP TRIGGER fixture_abort_initial_trash") }
+        let expired = try await f.store.expireTrashUndo([receipt])
+        XCTAssertEqual(expired, [f.paths[0].path])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: receipt.trashedURL.path))
+        try await db.read { connection in
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM media_file"), 0)
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM playback_state"), 0)
+        }
+    }
+
+    func testTrashExpiryRemovesOnlyPurgedFilenameFromSearchIndex() async throws {
+        let f = try await fixture(["DeadUnique (2024).mkv", "SurvivorUnique (2024).mp4"])
+        let original = try row(f, file: f.paths[0])
+        let linked = try row(f, file: f.paths[1])
+        let db = try DatabaseQueue(path: f.database.path)
+        let itemID = try await db.write { connection in
+            let item = try XCTUnwrap(Int64.fetchOne(connection, sql: "SELECT item_id FROM media_file WHERE id = ?", arguments: [original.id]))
+            try connection.execute(sql: "UPDATE item SET title = 'Shared Title' WHERE id = ?", arguments: [item])
+            try connection.execute(sql: "UPDATE media_file SET item_id = ? WHERE id = ?", arguments: [item, linked.id])
+            try connection.execute(sql: "DELETE FROM item WHERE id != ? AND NOT EXISTS (SELECT 1 FROM media_file WHERE item_id = item.id)", arguments: [item])
+            try LibrarySchema.rebuildSearchIndex(in: connection)
+            return item
+        }
+        try await db.read { connection in
+            XCTAssertEqual(try Int64.fetchAll(connection, sql: "SELECT rowid FROM search_fts WHERE search_fts MATCH 'DeadUnique'"), [itemID])
+            XCTAssertEqual(try Int64.fetchAll(connection, sql: "SELECT rowid FROM search_fts WHERE search_fts MATCH 'SurvivorUnique'"), [itemID])
+        }
+        let plan = try await f.store.prepareDiskRemoval(.video(original.id), expected: [original], folderPaths: f.folders)
+        let result = try await f.store.removeDiskFiles(plan, action: .trash)
+        let receipt = try XCTUnwrap(result.trashReceipts.first)
+        let expired = try await f.store.expireTrashUndo([receipt])
+        XCTAssertEqual(expired, [f.paths[0].path])
+        try await db.read { connection in
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM media_file WHERE id = ?", arguments: [original.id]), 0)
+            XCTAssertEqual(try Int64.fetchAll(connection, sql: "SELECT rowid FROM search_fts WHERE search_fts MATCH 'DeadUnique'"), [])
+            XCTAssertEqual(try Int64.fetchAll(connection, sql: "SELECT rowid FROM search_fts WHERE search_fts MATCH 'SurvivorUnique'"), [itemID])
+        }
+
+        // Purging the last linked file removes the shared title and all
+        // remaining filename terms as well, without touching the Trash file.
+        let remaining = try await f.store.indexedVideos()
+        let survivor = try XCTUnwrap(remaining.first { $0.id == linked.id })
+        let secondPlan = try await f.store.prepareDiskRemoval(.video(survivor.id), expected: [survivor], folderPaths: f.folders)
+        let secondTrash = try await f.store.removeDiskFiles(secondPlan, action: .trash)
+        let secondReceipt = try XCTUnwrap(secondTrash.trashReceipts.first)
+        _ = try await f.store.expireTrashUndo([secondReceipt])
+        try await db.read { connection in
+            for term in ["DeadUnique", "SurvivorUnique", "Shared"] {
+                XCTAssertEqual(try Int64.fetchAll(connection, sql: "SELECT rowid FROM search_fts WHERE search_fts MATCH ?", arguments: [term]), [])
+            }
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: receipt.trashedURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: secondReceipt.trashedURL.path))
+    }
+
+    func testConfirmedExternalAbsenceRemovesStaleSearchTerms() async throws {
+        let f = try await fixture(["ExternalUnique (2024).mkv"])
+        let db = try DatabaseQueue(path: f.database.path)
+        try await db.write { connection in
+            try LibrarySchema.rebuildSearchIndex(in: connection)
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM search_fts WHERE search_fts MATCH 'ExternalUnique'"), 1)
+        }
+        try FileManager.default.removeItem(at: f.paths[0])
+        _ = try await f.store.scan()
+        try await db.read { connection in
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM media_file"), 0)
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM search_fts WHERE search_fts MATCH 'ExternalUnique'"), 0)
+        }
+    }
+
+    func testTrashUndoExpiryPurgesHistoryAndPendingButLeavesTrashFileAndLinkedCopy() async throws {
+        let f = try await fixture(["QA Movie (2024).mkv", "Versions/QA Movie (2024).mp4"])
+        let original = try row(f, file: f.paths[0]), linked = try row(f, file: f.paths[1])
+        try await f.store.setAutoDeleteMasterEnabled(true)
+        let candidate = try await f.store.autoDeleteCandidate(path: f.paths[0].path)
+        try await f.store.enableAutoDelete(try XCTUnwrap(candidate))
+        try await f.store.setWatched([original.id, linked.id], watched: true)
+        let plan = try await f.store.prepareDiskRemoval(.video(original.id), expected: [original], folderPaths: f.folders)
+        let result = try await f.store.removeDiskFiles(plan, action: .trash)
+        let receipt = try XCTUnwrap(result.trashReceipts.first)
+        let db = try LibraryDatabase(url: f.database, migrator: LibrarySchema.migrator).pool
+        _ = try await f.store.scan()
+        try await db.read { connection in
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM playback_state WHERE media_file_id = ?", arguments: [original.id]), 1)
+        }
+        let expired = try await f.store.expireTrashUndo([receipt])
+        XCTAssertEqual(expired, [f.paths[0].path])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: receipt.trashedURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.paths[1].path))
+        try await db.read { connection in
+            XCTAssertNil(try Int64.fetchOne(connection, sql: "SELECT id FROM media_file WHERE id = ?", arguments: [original.id]))
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM playback_state WHERE media_file_id = ?", arguments: [linked.id]), 1)
+            let state = try LibraryAutoDeleteState.load(connection)
+            XCTAssertFalse(state.pending.contains { $0.eligibility.proof.mediaID == original.id })
+            XCTAssertFalse(state.rules.contains { $0.scope.movieID == original.id })
+        }
+        let late = try await f.store.restoreTrashedFiles([receipt])
+        XCTAssertEqual(late.restoredCount, 0)
+        try LibraryDiskOperations.native.restore(receipt.trashedURL, f.paths[0])
+        _ = try await f.store.scan()
+        let returned = try await f.store.indexedVideos()
+        XCTAssertFalse(try XCTUnwrap(returned.first { $0.relativePath == f.paths[0].lastPathComponent }).isWatched)
+        XCTAssertTrue(try XCTUnwrap(returned.first { $0.id == linked.id }).isWatched)
+    }
+
+    func testRestartExpiresLostUndoReceiptBeforeReindexingFinderRestoredFile() async throws {
+        let f = try await fixture(["QA Movie (2024).mkv"])
+        let original = f.rows[0]
+        try await f.store.setWatched([original.id], watched: true)
+        let plan = try await f.store.prepareDiskRemoval(.video(original.id), expected: [original], folderPaths: f.folders)
+        let result = try await f.store.removeDiskFiles(plan, action: .trash)
+        let receipt = try XCTUnwrap(result.trashReceipts.first)
+        try LibraryDiskOperations.native.restore(receipt.trashedURL, f.paths[0])
+        let restarted = LibraryFolderStore(databaseURL: f.database)
+        _ = try await restarted.scan()
+        let rows = try await restarted.indexedVideos()
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertFalse(try XCTUnwrap(rows.first).isWatched)
+        let late = try await restarted.restoreTrashedFiles([receipt])
+        XCTAssertEqual(late.restoredCount, 0)
+    }
+
     func testUndoCollisionAndReplacedTrashIdentityNeverOverwrite() async throws {
         let f = try await fixture(["QA Movie (2024).mkv"])
         let plan = try await f.store.prepareDiskRemoval(.video(f.rows[0].id), expected: f.rows, folderPaths: f.folders)

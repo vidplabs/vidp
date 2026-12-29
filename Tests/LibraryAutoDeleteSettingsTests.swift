@@ -335,7 +335,7 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         XCTAssertEqual(Set(unscheduledMovies.map(LibraryAutoDeleteSettingsSection.actionAccessibilityLabel)).count, 2)
         let unscheduledSeries = try XCTUnwrap(unscheduledEntries.first { $0.isSeries })
         XCTAssertTrue(unscheduledSeries.isRule)
-        XCTAssertEqual(unscheduledSeries.detail, "No episodes scheduled · 24-hour delay starts once watched and eligible · Retain 1 completed episode until all local episodes are watched")
+        XCTAssertEqual(unscheduledSeries.detail, "No episodes scheduled · 24-hour delay starts once watched and eligible · Retain 1 completed episode until the watched local sequence reaches its last episode")
         XCTAssertEqual(LibraryAutoDeleteSettingsSection.groupedEntries(unscheduledEntries).first { $0.id == unscheduledSeries.id }?.actionEntries, [unscheduledSeries])
         let rows = try await store.indexedVideos()
         let eligibility = Date(timeIntervalSince1970: 2_000_000_000)
@@ -369,7 +369,7 @@ final class LibraryAutoDeleteSettingsTests: XCTestCase {
         XCTAssertEqual(series.actionEntries, [try XCTUnwrap(series.rule)] + series.pending)
         XCTAssertTrue(series.showsRuleAction)
         XCTAssertNil(series.combinedMoviePending, "Series pending actions remain nested independent episode rows")
-        XCTAssertEqual(series.rule?.detail, "Future requests: 24-hour delay starts once watched and eligible · Retain 1 completed episode until all local episodes are watched")
+        XCTAssertEqual(series.rule?.detail, "Future requests: 24-hour delay starts once watched and eligible · Retain 1 completed episode until the watched local sequence reaches its last episode")
         let due = eligibility.addingTimeInterval(86_400).formatted(date: .abbreviated, time: .shortened)
         XCTAssertTrue(series.pending.allSatisfy { $0.detail == "Due \(due) · waits until playback and scanning are idle" })
 

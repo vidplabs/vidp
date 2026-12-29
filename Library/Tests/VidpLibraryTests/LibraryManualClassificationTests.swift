@@ -157,7 +157,9 @@ final class LibraryManualClassificationTests: XCTestCase {
             try db.execute(sql: "INSERT INTO playback_state (media_file_id, position, updated_at) VALUES (?, 25, 1)", arguments: [missing.id])
         }
         try FileManager.default.removeItem(at: folder.appendingPathComponent(missing.relativePath))
-        _ = try await store.scan()
+        try await pool.write { db in
+            try db.execute(sql: "UPDATE media_file SET state = 'missing', missing_since = 1 WHERE id = ?", arguments: [missing.id])
+        }
         let visible = try await store.indexedVideos().filter { $0.showID == showID }
         XCTAssertEqual(visible.count, 1)
         let prepared = try await store.prepareClassification(.show(showID), expected: visible)

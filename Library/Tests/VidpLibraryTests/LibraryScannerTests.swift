@@ -657,12 +657,13 @@ final class LibraryScannerTests: XCTestCase {
         _ = try await index.scan()
         XCTAssertNil(try history.position(for: original.path))
         try FileManager.default.moveItem(at: outside, to: original)
-        try history.savePosition(for: original.path, position: 82, duration: 600, now: Date(timeIntervalSince1970: 20))
+        let (fresh, _) = try history.bindPlayback(for: original.path)
+        try history.savePosition(for: original.path, position: 82, duration: 600, now: Date(timeIntervalSince1970: 20), binding: fresh)
         _ = try await index.scan()
 
         let restored = try history.position(for: original.path)
         XCTAssertEqual(restored?.resumePosition, 82)
-        XCTAssertEqual(restored?.subtitleTrackID, 3)
+        XCTAssertNil(restored?.subtitleTrackID)
         try await pool.read { db in
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file"), 1)
         }
@@ -684,11 +685,12 @@ final class LibraryScannerTests: XCTestCase {
         try FileManager.default.moveItem(at: original, to: outside)
         _ = try await index.scan()
         try video(original, size: 1_200_000)
-        try history.savePosition(for: original.path, position: 82, duration: 600, now: Date(timeIntervalSince1970: 20))
+        let (fresh, _) = try history.bindPlayback(for: original.path)
+        try history.savePosition(for: original.path, position: 82, duration: 600, now: Date(timeIntervalSince1970: 20), binding: fresh)
         try FileManager.default.moveItem(at: original, to: replacement)
         try FileManager.default.moveItem(at: outside, to: original)
         _ = try await index.scan()
-        XCTAssertEqual(try history.position(for: original.path)?.resumePosition, 42)
+        XCTAssertNil(try history.position(for: original.path)?.resumePosition)
     }
 
     func testOpeningReplacementBeforeRescanBindsPlaybackToTheNewMovie() async throws {
@@ -987,6 +989,55 @@ final class LibraryScannerTests: XCTestCase {
         try await pool.read { db in
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file"), 1)
         }
+    }
+
+    func testUnreadableRenamedFilePreservesHistoryUntilVerifiedOnNextScan() async throws {
+        let (root, folder) = try fixture()
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        let original = folder.appendingPathComponent("Original (2025).mp4")
+        let renamed = folder.appendingPathComponent("Renamed (2025).mp4")
+        try video(original)
+        _ = try await store.scan()
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let history = LibraryPlaybackStore(pool: pool)
+        let (binding, _) = try history.bindPlayback(for: original.path)
+        try history.savePosition(for: original.path, position: 42, duration: 600, binding: binding)
+        try await store.setAutoDeleteMasterEnabled(true)
+        let candidate = try await store.autoDeleteCandidate(path: original.path)
+        try await store.enableAutoDelete(try XCTUnwrap(candidate))
+        try await store.setWatched([binding.id], watched: true)
+        let pending = try await pool.read { db in try XCTUnwrap(LibraryAutoDeleteState.load(db).pending.first) }
+        // Keep a nonzero position while retaining the canonical watched flag.
+        try await pool.write { db in try db.execute(sql: "UPDATE playback_state SET position=42 WHERE media_file_id=?", arguments: [binding.id]) }
+        try FileManager.default.moveItem(at: original, to: renamed)
+        let row = try await pool.read { db -> (Int64, String, Data, String?) in
+            let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT id,last_known_path,bookmark,volume_uuid FROM library_folder"))
+            return (row[0], row[1], row[2], row[3])
+        }
+        let scan = try LibraryScanWalk.walk(.init(id: row.0, url: folder, volume: row.3), control: LibraryScanControl())
+        let files = scan.files.map { file in
+            LibraryScanWalk.File(path: file.path, size: file.size, mtime: file.mtime, resourceID: file.resourceID, fingerprint: nil)
+        }
+        let transient = LibraryScanWalk.Result(root: scan.root, reachable: true, complete: true, files: files)
+        try await pool.write { db in
+            _ = try LibraryScanIndex.apply([.init(result: transient, registeredPath: row.1, bookmark: row.2)], in: db)
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id = ?", arguments: [binding.id]), 42)
+            let held = try XCTUnwrap(LibraryAutoDeleteState.load(db).pending.first)
+            XCTAssertEqual(held.id, pending.id)
+            XCTAssertEqual(held.due, pending.due)
+        }
+        _ = try await store.scan()
+        XCTAssertEqual(try history.position(for: renamed.path)?.watched, true)
+        try await pool.read { db in
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id = ?", arguments: [binding.id]), 42)
+            let retained = try XCTUnwrap(LibraryAutoDeleteState.load(db).pending.first)
+            XCTAssertEqual(retained.id, pending.id)
+            XCTAssertEqual(retained.due, pending.due)
+        }
+        let migrated = try await store.indexedVideos()
+        XCTAssertEqual(migrated.first?.id, binding.id)
     }
 
     func testAnUnreadableOriginalIsNotTreatedAsAMoveToAReadableCopy() async throws {
@@ -1346,7 +1397,9 @@ final class LibraryScannerTests: XCTestCase {
             }
         }
         try await scan()
-        let history = LibraryPlaybackStore(pool: pool)
+        let history = LibraryPlaybackStore(pool: pool, volumeUUID: {
+            $0.deletingLastPathComponent().lastPathComponent == "OtherVolume" ? "volume-C" : "volume-B"
+        })
         let (original, _) = try history.bindPlayback(for: a.path)
         try history.savePosition(for: a.path, position: 42, duration: 600, binding: original)
         try history.saveTrack(for: a.path, track: .audio, id: 3, binding: original)
@@ -1526,8 +1579,8 @@ final class LibraryScannerTests: XCTestCase {
         _ = try await index.scan()
         XCTAssertNil(try history.position(for: c.path))
         try await pool.read { db in
-            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id = ?",
-                                              arguments: [original.id]), 42)
+            XCTAssertNil(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id = ?",
+                                              arguments: [original.id]))
         }
     }
 
@@ -1566,8 +1619,8 @@ final class LibraryScannerTests: XCTestCase {
         XCTAssertEqual(try history.position(for: c.path)?.resumePosition, 82)
         XCTAssertNil(try history.position(for: c.path)?.audioTrackID)
         try await pool.read { db in
-            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id = ?",
-                                              arguments: [original.id]), 42)
+            XCTAssertNil(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id = ?",
+                                              arguments: [original.id]))
             XCTAssertEqual(try Int64.fetchOne(db, sql: "SELECT id FROM media_file WHERE rel_path = 'C.mp4'"), copy.id)
         }
     }
@@ -1735,7 +1788,7 @@ final class LibraryScannerTests: XCTestCase {
         XCTAssertEqual(secondState?.audioTrackID, 4)
     }
 
-    func testOfflineDoesNotStartMissingClockAndGraceDoesNotDeletePlayback() async throws {
+    func testOfflineAndUnprovenAbsencePreservePlaybackButConfirmedAbsencePurges() async throws {
         let (root, folder) = try fixture()
         let database = root.appendingPathComponent("library.sqlite")
         let store = LibraryFolderStore(databaseURL: database)
@@ -1761,13 +1814,19 @@ final class LibraryScannerTests: XCTestCase {
             _ = try LibraryScanIndex.apply([missing], at: Date(timeIntervalSince1970: 10), in: db)
             XCTAssertEqual(try String.fetchOne(db, sql: "SELECT state FROM media_file"), "missing")
             _ = try LibraryScanIndex.apply([missing], at: Date(timeIntervalSince1970: 31 * 24 * 60 * 60), in: db)
-            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT state FROM media_file"), "ignored")
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT state FROM media_file"), "missing")
             XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state"), 42)
         }
         _ = try await store.scan()
         try await pool.read { db in
             XCTAssertEqual(try String.fetchOne(db, sql: "SELECT state FROM media_file"), "present")
             XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state"), 42)
+        }
+        try FileManager.default.removeItem(at: initial)
+        _ = try await store.scan()
+        try await pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file"), 0)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM playback_state"), 0)
         }
     }
 

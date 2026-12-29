@@ -45,6 +45,77 @@ final class LibraryPlaybackSessionTests: XCTestCase {
         wait(for: [loaded], timeout: 5)
     }
 
+    func testBatchLoadUsesLatestObservedVolumeForIdenticalStandaloneMovies() async throws {
+        try await assertBatchLoadUsesObservedVolume(registeredOriginal: false)
+    }
+
+    func testBatchLoadDoesNotPreferIndexedMovieOnAnotherVolume() async throws {
+        try await assertBatchLoadUsesObservedVolume(registeredOriginal: true)
+    }
+
+    private func assertBatchLoadUsesObservedVolume(registeredOriginal: Bool) async throws {
+        let (db, path, defaults) = try fixture()
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        let a = LibraryPlaybackStore(pool: pool, volumeUUID: { _ in "fixture-volume-A" })
+        let b = LibraryPlaybackStore(pool: pool, volumeUUID: { _ in "fixture-volume-B" })
+        let (original, _) = try a.bindPlayback(for: path)
+        try a.savePosition(for: path, position: 950, duration: 1000, binding: original)
+        try a.saveTrack(for: path, track: .audio, id: 3, binding: original)
+        try a.saveTrack(for: path, track: .subtitle, id: 2, binding: original)
+        if registeredOriginal {
+            let root = URL(fileURLWithPath: path).deletingLastPathComponent().path
+            let relative = URL(fileURLWithPath: path).lastPathComponent
+            try await pool.write { db in
+                try db.execute(sql: """
+                    INSERT INTO library_folder (id, bookmark, last_known_path, display_name, added_at, volume_uuid)
+                    VALUES (1, X'01', ?, 'Volume A', 1, 'fixture-volume-A')
+                    """, arguments: [root])
+                try db.execute(sql: "UPDATE media_file SET folder_id=1,rel_path=?,detached_volume_uuid=NULL WHERE id=?", arguments: [relative, original.id])
+            }
+        }
+        let (copy, initial) = try b.bindPlayback(for: path)
+        XCTAssertNotEqual(copy.id, original.id)
+        XCTAssertNil(initial)
+        let filler = (0..<220).map { "/missing/\($0).mp4" }
+        let empty = try await load(defaults, db, filler + [path])
+        XCTAssertNil(empty[path], "A movie on the newly observed volume has no progress yet")
+        try b.savePosition(for: path, position: 82, duration: 1000, binding: copy)
+        try b.saveTrack(for: path, track: .audio, id: 4, binding: copy)
+        try b.saveTrack(for: path, track: .subtitle, id: 0, binding: copy)
+        let loadedB = try await load(defaults, db, filler + [path])
+        XCTAssertEqual(loadedB[path], .init(position: 82, duration: 1000, watched: false, audioTrackID: 4, subtitleTrackID: 0))
+        // A pre-migration row with unknown provenance must not outrank a
+        // record that actually matches the latest observed volume.
+        try await pool.write { db in
+            if registeredOriginal {
+                try db.execute(sql: "UPDATE library_folder SET volume_uuid=NULL WHERE id=1")
+            } else {
+                try db.execute(sql: "UPDATE media_file SET detached_volume_uuid=NULL WHERE id=?", arguments: [original.id])
+            }
+        }
+        let legacyCollision = try await load(defaults, db, [path])
+        XCTAssertEqual(legacyCollision[path], loadedB[path])
+        let (knownBinding, knownState) = try b.bindPlayback(for: path)
+        XCTAssertEqual(knownBinding.id, copy.id)
+        XCTAssertEqual(knownState, loadedB[path])
+        try await pool.write { db in
+            if registeredOriginal {
+                try db.execute(sql: "UPDATE library_folder SET volume_uuid='fixture-volume-A' WHERE id=1")
+            } else {
+                try db.execute(sql: "UPDATE media_file SET detached_volume_uuid='fixture-volume-A' WHERE id=?", arguments: [original.id])
+            }
+        }
+        let (reopened, _) = try a.bindPlayback(for: path)
+        XCTAssertEqual(reopened.id, original.id)
+        let loadedA = try await load(defaults, db, [path])
+        XCTAssertEqual(loadedA[path], .init(position: 950, duration: 1000, watched: true, audioTrackID: 3, subtitleTrackID: 2))
+        // Check that an old open stream's checkpoint cannot switch the
+        // current mount observation back to its volume.
+        try b.savePosition(for: path, position: 100, duration: 1000, binding: copy)
+        let afterLateCheckpoint = try await load(defaults, db, [path])
+        XCTAssertEqual(afterLateCheckpoint[path], loadedA[path])
+    }
+
     func testCorruptDatabaseDoesNotClearLegacyDefaultsOrReplaceFile() throws {
         let (url, path, defaults) = try fixture()
         let corrupt = Data("not SQLite".utf8)
@@ -265,25 +336,22 @@ final class LibraryPlaybackSessionTests: XCTestCase {
         debugSession.saveTrack(path: file.path, track: .audio, id: 2)
         await withCheckedContinuation { continuation in debugSession.flush { continuation.resume() } }
         try FileManager.default.removeItem(at: file); _ = try await scanner.scan()
-        let missing = try await scanner.indexedVideos(includingMissingFor: .video(old.id))
-        XCTAssertTrue(try XCTUnwrap(missing.first).isMissing)
-        try Data(repeating: 62, count: 1_100_001).write(to: file)
-        production.set(112.0, forKey: "pos:" + file.path); production.set(4, forKey: "aid:" + file.path); production.set(0, forKey: "sid:" + file.path)
-        let before = try await load(production, db, [file.path])
-        XCTAssertEqual(before[file.path], .init(position: 112, duration: nil, watched: false, audioTrackID: 4, subtitleTrackID: 0))
-        for prefix in ["pos:", "aid:", "sid:"] { XCTAssertNil(production.object(forKey: prefix + file.path)) }
-        _ = try await scanner.scan()
-        let indexed = try await scanner.indexedVideos()
-        let replacement = try XCTUnwrap(indexed.first { $0.relativePath == file.lastPathComponent })
-        XCTAssertNotEqual(replacement.id, old.id); XCTAssertEqual(replacement.resumePosition, 112)
-        let after = try await load(production, db, [file.path]); XCTAssertEqual(after, before)
         let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
         try await database.pool.read { db in
-            let oldState = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT p.position, p.aid, p.sid FROM playback_state p WHERE media_file_id = ?", arguments: [old.id]))
-            XCTAssertEqual(oldState["position"] as Double, 375); XCTAssertEqual(oldState["aid"] as Int, 2); XCTAssertNil(oldState["sid"] as Int?)
-            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM permanent_removal_path_epoch"), 0)
+            XCTAssertNil(try Int64.fetchOne(db, sql: "SELECT id FROM media_file WHERE id = ?", arguments: [old.id]))
+            XCTAssertNil(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id = ?", arguments: [old.id]))
         }
+        try Data(repeating: 62, count: 1_100_001).write(to: file)
+        _ = try await scanner.scan()
+        let history = LibraryPlaybackStore(pool: database.pool)
+        let (fresh, _) = try history.bindPlayback(for: file.path)
+        XCTAssertNil(try history.position(for: file.path)?.resumePosition)
+        try history.savePosition(for: file.path, position: 112, duration: 1000, binding: fresh)
+        try history.saveTrack(for: file.path, track: .audio, id: 4, binding: fresh)
+        XCTAssertEqual(try history.position(for: file.path)?.resumePosition, 112)
+        XCTAssertEqual(try history.position(for: file.path)?.audioTrackID, 4)
     }
+
 
     func testUnfingerprintedV1StandaloneHistoryDefersUntilScanEstablishesIdentity() async throws {
         let (db, _, defaults) = try fixture()
@@ -339,7 +407,7 @@ final class LibraryPlaybackSessionTests: XCTestCase {
             // scanner/open before the first migration reaches its writer.
             try? database.pool.write { db in
                 let revision = try LibraryPlaybackStore.nextObservationRevision(in: db)
-                try db.execute(sql: "INSERT INTO playback_path_identity VALUES (?, ?, ?)", arguments: [path, Data(repeating: 0xAB, count: 32), revision])
+                try db.execute(sql: "INSERT INTO playback_path_identity(path,fingerprint,revision) VALUES (?, ?, ?)", arguments: [path, Data(repeating: 0xAB, count: 32), revision])
             }
             return observation
         })

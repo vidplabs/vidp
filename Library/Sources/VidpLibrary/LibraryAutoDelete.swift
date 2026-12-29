@@ -147,6 +147,9 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         let movieProof: LibraryAutoDeleteProof?
         let delayHours: Int
         let gap: Int
+        // The durable opt-in may have no pending deadline yet. Record an
+        // explicit folder unregistration separately from ordinary renames.
+        var needsFolderRebind: Bool? = nil
     }
     struct Eligibility: Codable, Equatable, Sendable {
         let ruleID: String
@@ -166,6 +169,9 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         var blocked = false
         var executing = false
         var retryAfter: Date?
+        // Explicit folder unregistration suspends, rather than cancels, this
+        // exact pending request. Old JSON decodes nil.
+        var pausedForUnregisteredFolder: Bool? = nil
     }
     /// A rule-confirmed completed unlink, not watch history or a file/path
     /// tombstone. The exact live rows always override these coordinates.
@@ -419,7 +425,7 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
             if rule.scope.isSeries {
                 let status = isScheduled ? "Future requests: " : "No episodes scheduled · "
                 let buffer = "Retain \(rule.gap) completed \(rule.gap == 1 ? "episode" : "episodes")"
-                detail = "\(status)\(rule.delayHours)-hour delay starts once watched and eligible · \(buffer) until all local episodes are watched"
+                detail = "\(status)\(rule.delayHours)-hour delay starts once watched and eligible · \(buffer) until the watched local sequence reaches its last episode"
             } else if isScheduled {
                 // The pending row owns its actual deadline or hold reason;
                 // changing global defaults must not misdescribe that deadline.

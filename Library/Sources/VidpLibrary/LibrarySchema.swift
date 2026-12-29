@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Md Mostafijur Rahman
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import Foundation
 import GRDB
 
 enum LibrarySchema {
@@ -225,6 +226,50 @@ enum LibrarySchema {
         }
         migrator.registerMigration("library-v13-repair-auto-delete-series-bindings") { db in
             try LibraryAutoDeleteState.repairSeriesBindings(in: db)
+        }
+        migrator.registerMigration("library-v14-local-auto-delete-and-scan-cleanup") { db in
+            // Older numeric show IDs could teach an unrelated season or
+            // classification boundary. These ordering caches no longer drive
+            // eligibility; keep the actual classification, watched state,
+            // rules, suppressions and exact valid pending deadlines.
+            try LibraryAutoDeleteState.repairSeriesBindings(in: db)
+            if var state = try? LibraryAutoDeleteState.load(db) {
+                state.seasonStarts = nil
+                state.seasonEnds = nil
+                state.classificationBlocks = nil
+                state.eligibilityInvalidation = UUID()
+                try state.save(db)
+            }
+            // Explicit app Move to Trash still has a recoverable receipt;
+            // ordinary external disappearance does not.
+            try db.execute(sql: "ALTER TABLE media_file ADD COLUMN app_trashed INTEGER NOT NULL DEFAULT 0 CHECK(app_trashed IN (0,1))")
+        }
+        migrator.registerMigration("library-v15-detached-file-volume-identity") { db in
+            try db.execute(sql: "ALTER TABLE media_file ADD COLUMN detached_volume_uuid TEXT")
+            // Existing detached requests may already contain exact original
+            // volume evidence. Do not infer a volume from a newly mounted path.
+            if let state = try? LibraryAutoDeleteState.load(db) {
+                let proofs = state.rules.compactMap(\.movieProof) + state.pending.map { $0.eligibility.proof }
+                for proof in proofs {
+                    guard let volume = proof.volume, let fingerprint = proof.fingerprint, let resource = proof.resourceID else { continue }
+                    try db.execute(sql: """
+                        UPDATE media_file SET detached_volume_uuid=?
+                        WHERE id=? AND folder_id IS NULL AND playback_detached=1
+                          AND rel_path=? AND fingerprint=? AND file_resource_id=?
+                          AND detached_volume_uuid IS NULL
+                        """, arguments: [volume, proof.mediaID, proof.path, fingerprint, resource])
+                }
+            }
+        }
+        migrator.registerMigration("library-v16-playback-observation-volume") { db in
+            // Old observations have no trustworthy volume provenance. Leave
+            // it unknown until the path is actually observed again.
+            try db.execute(sql: "ALTER TABLE playback_path_identity ADD COLUMN volume_uuid TEXT")
+        }
+        migrator.registerMigration("library-v17-trash-undo-recovery") { db in
+            // Record app-initiated Undo before the filesystem rename.
+            // A recovery scan can distinguish it from expired Finder Trash.
+            try db.execute(sql: "ALTER TABLE media_file ADD COLUMN app_undo_pending INTEGER NOT NULL DEFAULT 0 CHECK(app_undo_pending IN (0,1))")
         }
         return migrator
     }

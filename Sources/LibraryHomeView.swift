@@ -441,8 +441,8 @@ struct LibraryHomeView: View {
                 }
             }
             }
-            TimelineView(.everyMinute) { context in
-                let entries = LibraryRecentWindow(now: context.date).flattenedEntries(from: videos, allVideos: allShowVideos)
+            TimelineView(LibraryRecentDaySchedule()) { context in
+                let entries = LibraryRecentWindow(now: max(context.date, Date())).flattenedEntries(from: videos, allVideos: allShowVideos)
                 posterShelf("Recently Added", entries: entries, emptyMessage: "No recent additions.", destination: .recentlyAdded)
             }
             posterShelf("Movies", entries: LibraryPosterEntry.grouped(videos.filter { $0.kind == "movie" }),
@@ -1162,6 +1162,19 @@ struct LibraryCardShelf<Content: View>: View {
     }
 }
 
+/// Library inputs already refresh after scans. The only clock-driven
+/// refresh is the next local calendar day; use calendar arithmetic for DST.
+struct LibraryRecentDaySchedule: TimelineSchedule {
+    var calendar: Calendar = .autoupdatingCurrent
+
+    func entries(from startDate: Date, mode: Mode) -> AnySequence<Date> {
+        let calendar = self.calendar
+        return AnySequence(sequence(first: startDate) { date in
+            calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: date))
+        })
+    }
+}
+
 struct LibraryRecentWindow {
     enum Shelf: String, CaseIterable, Identifiable {
         case thisWeek = "This Week"
@@ -1218,8 +1231,8 @@ struct LibraryRecentlyAddedView: View {
     var allShowVideos: [LibraryFolderStore.IndexedVideo]? = nil
 
     var body: some View {
-        TimelineView(.everyMinute) { context in
-            let rows = LibraryRecentWindow(now: context.date).entries(from: videos, allVideos: allShowVideos)
+        TimelineView(LibraryRecentDaySchedule()) { context in
+            let rows = LibraryRecentWindow(now: max(context.date, Date())).entries(from: videos, allVideos: allShowVideos)
             ScrollView {
                 VStack(alignment: .leading, spacing: LibrarySpacing.sectionGap) {
                     ForEach(LibraryRecentWindow.Shelf.allCases) { shelf in

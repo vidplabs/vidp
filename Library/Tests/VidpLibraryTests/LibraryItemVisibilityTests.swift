@@ -181,25 +181,16 @@ final class LibraryItemVisibilityTests: XCTestCase {
         try FileManager.default.moveItem(at: file, to: outside)
         _ = try await f.store.scan()
         let pool = try LibraryDatabase(url: f.db, migrator: LibrarySchema.migrator).pool
-        try await pool.write { db in
-            try db.execute(sql: "UPDATE media_file SET missing_since = 0 WHERE id = ?", arguments: [id])
-        }
-        _ = try await f.store.scan()
         try await pool.read { db in
-            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT state FROM media_file WHERE id = ?", arguments: [id]), "ignored")
-            XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT user_ignored FROM media_file WHERE id = ?", arguments: [id]), true)
+            XCTAssertNil(try Int64.fetchOne(db, sql: "SELECT id FROM media_file WHERE id = ?", arguments: [id]))
         }
         try FileManager.default.moveItem(at: outside, to: file)
-        let returned = try await f.store.scan()
-        XCTAssertEqual(returned.indexedFiles, 0)
-        let hidden = try await f.store.indexedVideos()
-        XCTAssertTrue(hidden.isEmpty)
-        let restored = try await f.store.setUserIgnored(mediaID: id, ignored: false)
-        XCTAssertTrue(restored)
+        _ = try await f.store.scan()
         let visible = try await f.store.indexedVideos()
-        XCTAssertEqual(visible.map(\.id), [id])
+        XCTAssertEqual(visible.count, 1)
         XCTAssertEqual(visible.first?.isOnline, true)
     }
+
 
     func testFolderReRegistrationRetainsIgnoreWithoutCreatingPlaybackHistory() async throws {
         let f = try await fixture()

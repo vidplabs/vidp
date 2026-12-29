@@ -1336,12 +1336,14 @@ private struct LibraryShellContent: View {
                 let partial = successes != result.requestedCount
                 let count = partial ? "\(successes) of \(result.requestedCount) files" : (successes == 1 ? "File" : "\(successes) files")
                 if action == .trash {
+                    expireTrashUndoIfNeeded()
                     lastUndo = nil
                     let undo = result.trashReceipts.isEmpty ? nil : ItemUndo.trashed(result.trashReceipts)
                     let suffix = result.trashReceipts.count < successes && !result.trashReceipts.isEmpty
                         ? " · Undo for \(result.trashReceipts.count)" : ""
                     showItemToast("\(count) moved to Trash\(suffix)", undo: undo)
                 } else {
+                    expireTrashUndoIfNeeded()
                     lastUndo = nil // Permanent removal must never suggest an Undo.
                     let suffix = result.cleanupFailures.isEmpty ? "" : " · History cleanup pending"
                     showItemToast("\(count) permanently deleted\(suffix)")
@@ -1366,7 +1368,25 @@ private struct LibraryShellContent: View {
         }
     }
 
+    private func expireTrashUndoIfNeeded() {
+        guard case .trashed(let receipts) = lastUndo else { return }
+        lastUndo = nil
+        toastOffersUndo = false
+        edits.enqueue {
+            do {
+                let paths = try await scanner.store.expireTrashUndo(receipts)
+                clearPermanentQueueHistory(paths)
+                if !paths.isEmpty { scanner.publishLibraryItemChange(); await refresh() }
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
     private func showItemToast(_ message: String, undo: ItemUndo? = nil) {
+        if case .trashed(let current) = lastUndo {
+            if case .trashed(let next) = undo, Set(current.map(\.id)) == Set(next.map(\.id)) {
+                // A failed partial Undo gets another visible opportunity.
+            } else { expireTrashUndoIfNeeded() }
+        }
         if let undo { lastUndo = undo }
         toastOffersUndo = undo != nil
         let generation = UUID()
@@ -1380,6 +1400,7 @@ private struct LibraryShellContent: View {
                 if !toastHovered { elapsed += 1 }
             }
             if toastGeneration == generation {
+                expireTrashUndoIfNeeded()
                 withAnimation(.easeInOut(duration: 0.10)) { toastMessage = nil }
             }
         }
@@ -1393,6 +1414,7 @@ private struct LibraryShellContent: View {
                 return
             }
             diskActionGate.isActive = true
+            toastGeneration = UUID()
             lastUndo = nil
             edits.enqueue {
                 defer { diskActionGate.isActive = false }
@@ -1409,7 +1431,10 @@ private struct LibraryShellContent: View {
                         showItemToast(summary, undo: .trashed(result.remaining))
                         errorMessage = ([summary] + result.failures).joined(separator: "\n")
                     } else { showItemToast(result.restoredCount == 1 ? "File restored" : "\(result.restoredCount) files restored") }
-                } catch { lastUndo = undo; errorMessage = error.localizedDescription }
+                } catch {
+                    showItemToast("Could not restore files", undo: undo)
+                    errorMessage = error.localizedDescription
+                }
             }
             return
         }
