@@ -289,6 +289,66 @@ final class LibraryDiskActionsTests: XCTestCase {
         }
     }
 
+    func testTrashExpiryRemovesOnlyPurgedFilenameFromSearchIndex() async throws {
+        let f = try await fixture(["DeadUnique (2024).mkv", "SurvivorUnique (2024).mp4"])
+        let original = try row(f, file: f.paths[0])
+        let linked = try row(f, file: f.paths[1])
+        let db = try DatabaseQueue(path: f.database.path)
+        let itemID = try await db.write { connection in
+            let item = try XCTUnwrap(Int64.fetchOne(connection, sql: "SELECT item_id FROM media_file WHERE id = ?", arguments: [original.id]))
+            try connection.execute(sql: "UPDATE item SET title = 'Shared Title' WHERE id = ?", arguments: [item])
+            try connection.execute(sql: "UPDATE media_file SET item_id = ? WHERE id = ?", arguments: [item, linked.id])
+            try connection.execute(sql: "DELETE FROM item WHERE id != ? AND NOT EXISTS (SELECT 1 FROM media_file WHERE item_id = item.id)", arguments: [item])
+            try LibrarySchema.rebuildSearchIndex(in: connection)
+            return item
+        }
+        try await db.read { connection in
+            XCTAssertEqual(try Int64.fetchAll(connection, sql: "SELECT rowid FROM search_fts WHERE search_fts MATCH 'DeadUnique'"), [itemID])
+            XCTAssertEqual(try Int64.fetchAll(connection, sql: "SELECT rowid FROM search_fts WHERE search_fts MATCH 'SurvivorUnique'"), [itemID])
+        }
+        let plan = try await f.store.prepareDiskRemoval(.video(original.id), expected: [original], folderPaths: f.folders)
+        let result = try await f.store.removeDiskFiles(plan, action: .trash)
+        let receipt = try XCTUnwrap(result.trashReceipts.first)
+        let expired = try await f.store.expireTrashUndo([receipt])
+        XCTAssertEqual(expired, [f.paths[0].path])
+        try await db.read { connection in
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM media_file WHERE id = ?", arguments: [original.id]), 0)
+            XCTAssertEqual(try Int64.fetchAll(connection, sql: "SELECT rowid FROM search_fts WHERE search_fts MATCH 'DeadUnique'"), [])
+            XCTAssertEqual(try Int64.fetchAll(connection, sql: "SELECT rowid FROM search_fts WHERE search_fts MATCH 'SurvivorUnique'"), [itemID])
+        }
+
+        // Purging the last linked file removes the shared title and all
+        // remaining filename terms as well, without touching the Trash file.
+        let remaining = try await f.store.indexedVideos()
+        let survivor = try XCTUnwrap(remaining.first { $0.id == linked.id })
+        let secondPlan = try await f.store.prepareDiskRemoval(.video(survivor.id), expected: [survivor], folderPaths: f.folders)
+        let secondTrash = try await f.store.removeDiskFiles(secondPlan, action: .trash)
+        let secondReceipt = try XCTUnwrap(secondTrash.trashReceipts.first)
+        _ = try await f.store.expireTrashUndo([secondReceipt])
+        try await db.read { connection in
+            for term in ["DeadUnique", "SurvivorUnique", "Shared"] {
+                XCTAssertEqual(try Int64.fetchAll(connection, sql: "SELECT rowid FROM search_fts WHERE search_fts MATCH ?", arguments: [term]), [])
+            }
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: receipt.trashedURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: secondReceipt.trashedURL.path))
+    }
+
+    func testConfirmedExternalAbsenceRemovesStaleSearchTerms() async throws {
+        let f = try await fixture(["ExternalUnique (2024).mkv"])
+        let db = try DatabaseQueue(path: f.database.path)
+        try await db.write { connection in
+            try LibrarySchema.rebuildSearchIndex(in: connection)
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM search_fts WHERE search_fts MATCH 'ExternalUnique'"), 1)
+        }
+        try FileManager.default.removeItem(at: f.paths[0])
+        _ = try await f.store.scan()
+        try await db.read { connection in
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM media_file"), 0)
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM search_fts WHERE search_fts MATCH 'ExternalUnique'"), 0)
+        }
+    }
+
     func testTrashUndoExpiryPurgesHistoryAndPendingButLeavesTrashFileAndLinkedCopy() async throws {
         let f = try await fixture(["QA Movie (2024).mkv", "Versions/QA Movie (2024).mp4"])
         let original = try row(f, file: f.paths[0]), linked = try row(f, file: f.paths[1])

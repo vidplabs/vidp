@@ -718,6 +718,9 @@ enum LibraryScanIndex {
               AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = season.show_id AND season_number = season.number)
             """)
         try LibraryAutoDeleteState.purgeUnenrolledOrphanLocalShows(in: db)
+        // The external-content FTS projection includes linked filenames and
+        // item/show metadata. Synchronize it in the same purge transaction.
+        try LibrarySchema.rebuildSearchIndex(in: db)
     }
 
     private static func confirmedAbsent(_ path: String, root: String, expectedVolume: String?) -> Bool {
