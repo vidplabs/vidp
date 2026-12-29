@@ -44,8 +44,11 @@ enum LibraryLocalGroupingStore {
     static func assign(mediaID: Int64, path: String, folderName: String, hint: LibraryLocalGrouping.Hint,
                        inferenceYear: Int, allowHiddenReclassification: Bool = false, in db: Database) throws {
         let row = try Row.fetchOne(db, sql: """
-            SELECT m.item_id, m.local_grouping_context, i.local_grouping, i.locked, i.provider, i.match_state,
-                   i.user_hidden, s.user_hidden AS show_hidden
+            SELECT m.item_id, m.local_grouping_context, m.parsed,
+                   i.local_grouping, i.locked, i.provider, i.match_state, i.kind, i.show_id,
+                   i.year AS item_year, i.season_number, i.episode_number,
+                   i.user_hidden, s.user_hidden AS show_hidden, s.title AS show_title,
+                   s.year AS show_year, s.local_group_key AS show_key
             FROM media_file m LEFT JOIN item i ON i.id = m.item_id LEFT JOIN show s ON s.id = i.show_id
             WHERE m.id = ?
             """, arguments: [mediaID])
@@ -76,9 +79,32 @@ enum LibraryLocalGroupingStore {
         let name = grouping.name
         let title = name.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? filename : name.title
 
-        let showID = try grouping.kind == .episode
-            ? show(title: title, year: name.year, season: name.season,
-                   episodes: Set(name.episodes), replacingItemID: itemID, in: db) : nil
+        let showID: Int64?
+        if grouping.kind != .episode {
+            showID = nil
+        } else if !allowHiddenReclassification,
+                  (row["kind"] as String?) == "episode",
+                  let previous: Int64 = row["show_id"],
+                  let _: String = row["show_key"],
+                  let oldShowTitle: String = row["show_title"],
+                  normalizedTitle(oldShowTitle) == normalizedTitle(title),
+                  let json: String = row["parsed"],
+                  let old = try? JSONDecoder().decode(StoredEpisodeIdentity.self, from: Data(json.utf8)),
+                  normalizedTitle(old.title) == normalizedTitle(title),
+                  old.year == name.year, old.season == name.season, old.episodes == name.episodes,
+                  (row["item_year"] as Int?) == old.year,
+                  (row["season_number"] as Int?) == old.season,
+                  (row["episode_number"] as Int?) == old.episodes.first,
+                  name.year == nil || (row["show_year"] as Int?) == name.year {
+            // A context change (including calendar rollover or parser version)
+            // does not change membership when the same verified item's series
+            // evidence is unchanged. Preserve a reconciled historical key and
+            // enrollment instead of reassigning to a canonical key anew.
+            showID = previous
+        } else {
+            showID = try show(title: title, year: name.year, season: name.season,
+                              episodes: Set(name.episodes), replacingItemID: itemID, in: db)
+        }
         let season = grouping.kind == .episode ? name.season : nil
         if let showID, let season {
             try db.execute(sql: """
@@ -128,6 +154,13 @@ enum LibraryLocalGroupingStore {
     private struct SiblingScope: Hashable {
         let folderID: Int64
         let directory: String
+    }
+
+    private struct StoredEpisodeIdentity: Decodable {
+        let title: String
+        let year: Int?
+        let season: Int?
+        let episodes: [Int]
     }
 
     private struct SiblingParsedEpisodes: Decodable {

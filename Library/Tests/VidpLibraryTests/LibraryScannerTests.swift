@@ -48,6 +48,63 @@ final class LibraryScannerTests: XCTestCase {
         try handle.truncate(atOffset: size)
     }
 
+    func testYearRolloverKeepsCorrectedShowEnrollmentAndDeadlines() async throws {
+        let (root, folder) = try fixture()
+        let dir = folder.appendingPathComponent("Example Show")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        let dated = dir.appendingPathComponent("Example.Show.2024.S02E02.mkv")
+        let first = dir.appendingPathComponent("Example Show S02E01.mkv")
+        let corrected = dir.appendingPathComponent("Example.Show.2015.S02E02.mkv")
+        try video(dated)
+        let database = root.appendingPathComponent("library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        _ = try await store.scan()
+        let initial = try await store.indexedVideos()
+        let show = try XCTUnwrap(initial.first?.showID)
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        try await store.setAutoDeleteMasterEnabled(true)
+        let candidate = try await store.autoDeleteCandidate(path: dated.path)
+        try await store.enableAutoDelete(try XCTUnwrap(candidate), now: now)
+        try video(first, size: 1_110_000)
+        _ = try await store.scan()
+        try FileManager.default.moveItem(at: dated, to: corrected)
+        _ = try await store.scan()
+        let revised = try await store.indexedVideos()
+        XCTAssertTrue(revised.allSatisfy { $0.showID == show && $0.showYear == 2015 })
+        try await store.setWatched(revised.map(\.id), watched: true, now: now)
+        let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+        let before = try await pool.read { try LibraryAutoDeleteState.load($0) }
+        XCTAssertFalse(before.pending.isEmpty)
+        let contexts = try await pool.read { db in
+            try String.fetchAll(db, sql: "SELECT local_grouping_context FROM media_file ORDER BY id")
+        }
+        let registered = try await pool.read { db -> (Int64, String, Data, String?) in
+            let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT id,last_known_path,bookmark,volume_uuid FROM library_folder"))
+            return (row[0], row[1], row[2], row[3])
+        }
+        let walk = try LibraryScanWalk.walk(.init(id: registered.0, url: URL(fileURLWithPath: registered.1), volume: registered.3), control: LibraryScanControl())
+        let input = LibraryScanIndex.Input(result: walk, registeredPath: registered.1, bookmark: registered.2)
+        let calendar = Calendar(identifier: .gregorian)
+        let year = calendar.component(.year, from: Date())
+        let nextYear = try XCTUnwrap(calendar.date(from: DateComponents(year: year + 1, month: 1, day: 1, hour: 12)))
+        try await pool.write { db in _ = try LibraryScanIndex.apply([input], at: nextYear, in: db) }
+        let reparsed = try await store.indexedVideos()
+        XCTAssertEqual(Set(reparsed.map(\.id)), Set(revised.map(\.id)))
+        XCTAssertEqual(Set(reparsed.compactMap(\.itemID)), Set(revised.compactMap(\.itemID)))
+        XCTAssertTrue(reparsed.allSatisfy { $0.showID == show && $0.showYear == 2015 })
+        let newContexts = try await pool.read { db in
+            try String.fetchAll(db, sql: "SELECT local_grouping_context FROM media_file ORDER BY id")
+        }
+        XCTAssertNotEqual(contexts, newContexts)
+        let after = try await pool.read { try LibraryAutoDeleteState.load($0) }
+        XCTAssertEqual(after.rules.first?.scope, before.rules.first?.scope)
+        XCTAssertEqual(after.rules.first?.id, before.rules.first?.id)
+        for pending in before.pending {
+            XCTAssertEqual(after.pending.first { $0.id == pending.id }?.due, pending.due)
+        }
+    }
+
     func testBatchedArrivalsAfterYearCorrectionPreserveOriginalRule() async throws {
         for conflictMode in 0...2 {
             let (root, folder) = try fixture()
