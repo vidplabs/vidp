@@ -148,17 +148,17 @@ enum LibraryLocalGroupingStore {
             season == other.season && !episodes.isDisjoint(with: other.episodes)
         }
 
-        // Overlap is ambiguous only without matching explicit year evidence.
-        // Distinct alternate encodes of the same dated episode are legitimate.
+        // Matching year buckets, including two yearless alternate encodes,
+        // retain the ordinary same-show version behavior. Mixed-year overlap
+        // remains ambiguous and is rejected independently of adjacency.
         func conflicts(_ other: Self) -> Bool {
-            overlaps(other) && (year == nil || year != other.year)
+            overlaps(other) && year != other.year
         }
 
         func supports(_ other: Self) -> Bool {
-            // Equal explicit release years are evidence regardless of
-            // episode/season coordinates. Adjacency is only needed when
-            // a group lacks a date; overlap conflicts are checked separately.
-            (year != nil && year == other.year) || adjoins(other)
+            // Equal explicit years work across gaps/seasons. Equal yearless
+            // encodes can witness the same slot; otherwise require adjacency.
+            (year == other.year && (year != nil || overlaps(other))) || adjoins(other)
         }
 
         func adjoins(_ other: Self) -> Bool {
