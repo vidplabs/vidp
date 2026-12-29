@@ -605,7 +605,9 @@ struct LibraryPlaybackStore {
         } else {
             fingerprintClause = ""
         }
-        let columns = ["idx", "path"] + (volumeScoped ? ["volume"] : []) + (requireFingerprint ? ["observed"] : [])
+        var columns: [String] = ["idx", "path"]
+        if volumeScoped { columns.append("volume") }
+        if requireFingerprint { columns.append("observed") }
         let parameters = String(repeating: ", ?", count: columns.count - 1)
         let placeholders = (0..<count).map { "(\($0)\(parameters))" }.joined(separator: ", ")
         // Resolve roots first, then look up the suffix through the existing

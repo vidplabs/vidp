@@ -1256,6 +1256,9 @@ final class LibraryWindowShellTests: XCTestCase {
         let db = root.appendingPathComponent("Library.sqlite")
         let store = LibraryFolderStore(databaseURL: db)
         try await store.add(folder)
+        let sibling = root.appendingPathComponent("Other Videos")
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: false)
+        try await store.add(sibling)
         _ = try await store.scan()
         let defaultsName = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
@@ -1280,9 +1283,10 @@ final class LibraryWindowShellTests: XCTestCase {
         let saved = try await store.saveTrackMetadata(.init(audio: ["English"], subtitles: [], duration: 2400), for: episode2)
         XCTAssertTrue(saved)
 
-        // Missing records are retained only for the opened detail page.
+        // A scoped scan cannot rule out a move to another registered folder.
+        // Until a complete scan proves absence, retain missing detail records.
         try FileManager.default.removeItem(at: second)
-        _ = try await store.scan()
+        _ = try await store.scan(episode2.folderID)
         let browse = try await store.indexedVideos()
         let details = try await store.indexedVideos(includingMissingFor: .show(showID))
         XCTAssertEqual(Set(browse.map(\.id)), [episode1.id, episode3.id])
@@ -1294,10 +1298,13 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertEqual(LibraryHomeView.featuredVideo(in: browse)?.id, episode3.id)
         XCTAssertEqual(LibrarySeriesPage.featuredEpisode(in: details, canPlay: { $0.isOnline })?.id, episode3.id)
 
-        // When every file is missing, retain its cached last-played detail.
-        try FileManager.default.removeItem(at: first)
-        try FileManager.default.removeItem(at: third)
-        _ = try await store.scan()
+        // If a scoped scan finds no playable files, keep cached last-played
+        // details until the remaining registered roots can be checked.
+        let heldFirst = root.appendingPathComponent("held-first.mkv")
+        let heldThird = root.appendingPathComponent("held-third.mkv")
+        try FileManager.default.moveItem(at: first, to: heldFirst)
+        try FileManager.default.moveItem(at: third, to: heldThird)
+        _ = try await store.scan(episode2.folderID)
         let allMissing = try await store.indexedVideos(includingMissingFor: .show(showID))
         XCTAssertEqual(allMissing.count, 3)
         XCTAssertTrue(allMissing.allSatisfy(\.isMissing))
@@ -1305,6 +1312,24 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertEqual(fallback.id, episode2.id)
         XCTAssertEqual(fallback.resumePosition, 120)
         XCTAssertEqual(fallback.trackMetadata?.audio, ["English"])
+
+        // A complete scan now verifies E2 is absent. Returning E1 and E3
+        // keeps their identities and progression, but E2's data is purged.
+        try FileManager.default.moveItem(at: heldFirst, to: first)
+        try FileManager.default.moveItem(at: heldThird, to: third)
+        _ = try await store.scan()
+        let confirmedBrowse = try await store.indexedVideos()
+        let confirmedDetails = try await store.indexedVideos(includingMissingFor: .show(showID))
+        XCTAssertEqual(Set(confirmedBrowse.map(\.id)), [episode1.id, episode3.id])
+        XCTAssertEqual(Set(confirmedDetails.map(\.id)), [episode1.id, episode3.id])
+        XCTAssertTrue(try XCTUnwrap(confirmedDetails.first { $0.id == episode1.id }).isWatched)
+        XCTAssertEqual(LibraryHomeView.featuredVideo(in: confirmedBrowse)?.id, episode3.id)
+        XCTAssertEqual(LibrarySeriesPage.featuredEpisode(in: confirmedDetails, canPlay: { $0.isOnline })?.id, episode3.id)
+        let reader = try DatabaseQueue(path: db.path)
+        try reader.read { connection in
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM media_file WHERE id = ?", arguments: [episode2.id]), 0)
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM playback_state WHERE media_file_id = ?", arguments: [episode2.id]), 0)
+        }
     }
 
     @MainActor
@@ -1321,6 +1346,9 @@ final class LibraryWindowShellTests: XCTestCase {
         let db = root.appendingPathComponent("library.sqlite")
         let store = LibraryFolderStore(databaseURL: db)
         try await store.add(folder)
+        let sibling = root.appendingPathComponent("Other Videos")
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: false)
+        try await store.add(sibling)
         _ = try await store.scan()
         let initial = try await store.indexedVideos()
         let movie = try XCTUnwrap(initial.first { $0.kind == "movie" })
@@ -1394,7 +1422,8 @@ final class LibraryWindowShellTests: XCTestCase {
         let heldEpisode = root.appendingPathComponent("held-episode.mkv")
         try FileManager.default.moveItem(at: movieURL, to: heldMovie)
         try FileManager.default.moveItem(at: episodeURL, to: heldEpisode)
-        _ = try await store.scan()
+        // Incomplete coverage retains cached details for a possible move.
+        _ = try await store.scan(movie.folderID)
         let ordinary = try await store.indexedVideos()
         XCTAssertTrue(ordinary.isEmpty, "Missing records must not reappear in ordinary browse")
         let movieDetailRows = try await store.indexedVideos(includingMissingFor: .video(movie.id))
@@ -1426,6 +1455,32 @@ final class LibraryWindowShellTests: XCTestCase {
         XCTAssertEqual(recoveredMovie.resumePosition, 120)
         XCTAssertNil(LibraryHeroPlaybackControls.availabilityReason(for: recoveredMovie, folderAvailable: true))
         try render(moviePage(recoveredMovie, folderAvailable: true))
+
+        // Once every registered folder is scanned and both files are
+        // confirmed absent, the old history and cached details must go.
+        try FileManager.default.moveItem(at: movieURL, to: heldMovie)
+        try FileManager.default.moveItem(at: episodeURL, to: heldEpisode)
+        _ = try await store.scan()
+        let purged = try await store.indexedVideos()
+        let purgedMovie = try await store.indexedVideos(includingMissingFor: .video(movie.id))
+        let purgedSeries = try await store.indexedVideos(includingMissingFor: .show(showID))
+        XCTAssertTrue(purged.isEmpty)
+        XCTAssertTrue(purgedMovie.isEmpty)
+        XCTAssertTrue(purgedSeries.isEmpty)
+        let reader = try DatabaseQueue(path: db.path)
+        try reader.read { connection in
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM media_file"), 0)
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM playback_state"), 0)
+        }
+
+        // Returning a proven-absent file is a new import, not an Undo.
+        try FileManager.default.moveItem(at: heldMovie, to: movieURL)
+        try FileManager.default.moveItem(at: heldEpisode, to: episodeURL)
+        _ = try await store.scan()
+        let reimported = try await store.indexedVideos()
+        XCTAssertEqual(Set(reimported.map(\.relativePath)), Set(initial.map(\.relativePath)))
+        XCTAssertTrue(reimported.allSatisfy { $0.isOnline && !$0.isMissing && !$0.isWatched })
+        XCTAssertTrue(reimported.allSatisfy { $0.resumePosition == nil && $0.lastPlayedAt == nil && $0.trackMetadata == nil })
     }
 
     func testTechnicalProbeReadsDurationFromLocalMediaWithoutPlayback() throws {
