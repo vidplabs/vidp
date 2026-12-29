@@ -449,6 +449,10 @@ jobs:
 
   build:
     needs: prepare
+    # The readiness job may intentionally skip after verified CI evidence.
+    # An implicit success() also checks skipped ancestors; check prepare
+    # explicitly, while still preventing execution after cancellation.
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: ${{ needs.prepare.outputs.build_runner }}
     timeout-minutes: 30
     permissions:
@@ -601,7 +605,7 @@ jobs:
     # New releases must sign the verified ZIP before a tag or release is written.
     # A historical tag with the legacy updater has no Sparkle configuration.
     needs: [prepare, build]
-    if: needs.build.outputs.sparkle == 'true'
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success' && needs.build.outputs.sparkle == 'true' }}
     environment: release
     runs-on: macos-latest
     timeout-minutes: 15
@@ -830,6 +834,23 @@ jobs:
             printf '### Staged %s\n\n%s\n\n' "$TAG" "$RELEASE_URL"
             printf 'Archive SHA-256: `%s`\n' "$EXPECTED_SHA"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  stage-completion:
+    # A real stage request must not look successful when publishing was skipped.
+    needs: [publish]
+    if: ${{ always() && !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.operation == 'stage' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require completed staging publication
+        env:
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH_RESULT" != "success" ]; then
+            echo "::error::Staging publication did not succeed ($PUBLISH_RESULT)."
+            exit 1
+          fi
 
   promote:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.operation == 'promote'
