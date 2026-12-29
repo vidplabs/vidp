@@ -148,6 +148,16 @@ enum LibraryLocalGroupingStore {
             season == other.season && !episodes.isDisjoint(with: other.episodes)
         }
 
+        // Overlap is ambiguous only without matching explicit year evidence.
+        // Distinct alternate encodes of the same dated episode are legitimate.
+        func conflicts(_ other: Self) -> Bool {
+            overlaps(other) && (year == nil || year != other.year)
+        }
+
+        func supports(_ other: Self) -> Bool {
+            adjoins(other) || (overlaps(other) && year != nil && year == other.year)
+        }
+
         func adjoins(_ other: Self) -> Bool {
             guard season == other.season else { return false }
             return episodes.contains { episode in
@@ -279,8 +289,8 @@ enum LibraryLocalGroupingStore {
                 // are insufficient evidence to collapse distinct editions.
                 guard years.count <= 1,
                       !years.isEmpty || aKey == unknownKey || bKey == unknownKey,
-                      !a.episodes.contains(where: { old in b.episodes.contains(where: old.overlaps) }),
-                      a.episodes.contains(where: { old in b.episodes.contains(where: old.adjoins) }) else { continue }
+                      !a.episodes.contains(where: { old in b.episodes.contains(where: old.conflicts) }),
+                      a.episodes.contains(where: { old in b.episodes.contains(where: old.supports) }) else { continue }
                 let year = years.first
                 // Do not reinterpret protected show metadata.
                 guard [a, b].allSatisfy({ group in

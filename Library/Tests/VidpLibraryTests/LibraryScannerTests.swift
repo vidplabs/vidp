@@ -48,6 +48,59 @@ final class LibraryScannerTests: XCTestCase {
         try handle.truncate(atOffset: size)
     }
 
+    func testIncrementalSameYearAlternateEncodeMatchesFreshScan() async throws {
+        for incremental in [false, true] {
+            for enrolled in [false, true] {
+                let (root, folder) = try fixture()
+                let dir = folder.appendingPathComponent("Example Show")
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+                let a = dir.appendingPathComponent("Example Show S02E01.mkv")
+                let b = dir.appendingPathComponent("Example.Show.2024.S02E02.1080p.mkv")
+                let alternate = dir.appendingPathComponent("Example.Show.2024.S02E02.720p.mkv")
+                let next = dir.appendingPathComponent("Example.Show.2024.S02E03.mkv")
+                let unknown = dir.appendingPathComponent("Example Show S02E02.mkv")
+                try video(a)
+                try video(b, size: 1_110_000)
+                if !incremental { try video(alternate, size: 1_120_000) }
+                let database = root.appendingPathComponent("library.sqlite")
+                let store = LibraryFolderStore(databaseURL: database)
+                try await store.add(folder)
+                _ = try await store.scan()
+                let initial = try await store.indexedVideos()
+                let show = try XCTUnwrap(initial.first?.showID)
+                XCTAssertEqual(Set(initial.compactMap(\.showID)), [show])
+                if enrolled {
+                    try await store.setAutoDeleteMasterEnabled(true)
+                    let candidate = try await store.autoDeleteCandidate(path: a.path)
+                    try await store.enableAutoDelete(try XCTUnwrap(candidate))
+                }
+                let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+                let before = try await pool.read { try LibraryAutoDeleteState.load($0) }
+                if incremental {
+                    try video(alternate, size: 1_120_000)
+                    _ = try await store.scan()
+                }
+                let rows = try await store.indexedVideos()
+                XCTAssertEqual(rows.count, 3)
+                XCTAssertEqual(Set(rows.compactMap(\.showID)), [show], "Same-year encodes must remain in one show")
+                XCTAssertTrue(Set(initial.map(\.id)).isSubset(of: Set(rows.map(\.id))))
+                try video(next, size: 1_130_000)
+                _ = try await store.scan()
+                let extended = try await store.indexedVideos()
+                XCTAssertEqual(Set(extended.compactMap(\.showID)), [show])
+                try video(unknown, size: 1_140_000)
+                _ = try await store.scan()
+                let ambiguous = try await store.indexedVideos()
+                XCTAssertEqual(ambiguous.count, 5)
+                XCTAssertEqual(Set(ambiguous.filter { !$0.relativePath.hasSuffix(unknown.lastPathComponent) }.compactMap(\.showID)), [show])
+                XCTAssertNotEqual(ambiguous.first { $0.relativePath.hasSuffix(unknown.lastPathComponent) }?.showID, show)
+                let after = try await pool.read { try LibraryAutoDeleteState.load($0) }
+                XCTAssertEqual(after.rules.first?.id, before.rules.first?.id)
+                XCTAssertEqual(after.rules.first?.scope, before.rules.first?.scope)
+            }
+        }
+    }
+
     func testIncrementalMixedYearOverlapMatchesFreshScan() async throws {
         for variant in 0...3 {
             let (root, folder) = try fixture()
