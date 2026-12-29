@@ -266,6 +266,11 @@ enum LibrarySchema {
             // it unknown until the path is actually observed again.
             try db.execute(sql: "ALTER TABLE playback_path_identity ADD COLUMN volume_uuid TEXT")
         }
+        migrator.registerMigration("library-v17-trash-undo-recovery") { db in
+            // Record app-initiated Undo before the filesystem rename.
+            // A recovery scan can distinguish it from expired Finder Trash.
+            try db.execute(sql: "ALTER TABLE media_file ADD COLUMN app_undo_pending INTEGER NOT NULL DEFAULT 0 CHECK(app_undo_pending IN (0,1))")
+        }
         return migrator
     }
 

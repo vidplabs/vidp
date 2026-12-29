@@ -74,7 +74,8 @@ enum LibraryScanIndex {
     }
 
     static func apply(_ inputs: [Input], at now: Date = Date(),
-                      observationRevision: Int64? = nil, in db: Database) throws -> Report {
+                      observationRevision: Int64? = nil, protectedTrashIDs: Set<Int64> = [],
+                      in db: Database) throws -> Report {
         let revision = try observationRevision ?? LibraryPlaybackStore.nextObservationRevision(in: db)
         let timestamp = now.timeIntervalSince1970
         let inferenceYear = LibraryInferenceYear.year(at: now)
@@ -263,7 +264,7 @@ enum LibraryScanIndex {
         var verifiedDetachedByPath: [String: Int64] = [:]
         let detachedEvidence = try Row.fetchAll(db, sql: """
             SELECT id,rel_path,detached_volume_uuid,file_resource_id,fingerprint,size,mtime
-            FROM media_file WHERE folder_id IS NULL AND playback_detached=1 AND app_trashed=0
+            FROM media_file WHERE folder_id IS NULL AND playback_detached=1 AND (app_trashed=0 OR app_undo_pending=1)
               AND detached_volume_uuid IS NOT NULL AND file_resource_id IS NOT NULL AND fingerprint IS NOT NULL
             """)
         let listedByResource = Dictionary(grouping: listed.compactMap { entry in
@@ -528,7 +529,7 @@ enum LibraryScanIndex {
                     """, arguments: [id, file.size, file.mtime, file.fingerprint])
                 try db.execute(sql: """
                     UPDATE media_file SET folder_id = ?, rel_path = ?, size = ?, mtime = ?,
-                      file_resource_id = ?, fingerprint = ?, state = 'present', missing_since = NULL, app_trashed = 0,
+                      file_resource_id = ?, fingerprint = ?, state = 'present', missing_since = NULL, app_trashed = 0, app_undo_pending = 0,
                       scan_provisional = ?, playback_detached = 0, detached_volume_uuid = NULL,
                       finder_added_at = coalesce(?, finder_added_at)
                     WHERE id = ?
@@ -591,8 +592,10 @@ enum LibraryScanIndex {
             for old in previous where !reused.contains(old.id) && scanned.contains(old.path.folder)
                 && !hasNewerObservation(old.path) && !deferredPaths.contains(old.absolutePath) {
                 guard let current = try Row.fetchOne(db, sql: """
-                    SELECT id, item_id, rel_path, state, missing_since, app_trashed, fingerprint FROM media_file WHERE id = ?
-                    """, arguments: [old.id]), !(current["app_trashed"] as Bool) else { continue }
+                    SELECT id, item_id, rel_path, state, missing_since, app_trashed, app_undo_pending, fingerprint FROM media_file WHERE id = ?
+                    """, arguments: [old.id]),
+                    !(current["app_trashed"] as Bool) ||
+                        ((current["app_undo_pending"] as Bool) && !protectedTrashIDs.contains(old.id)) else { continue }
                 let relative: String = current["rel_path"], state: String = current["state"]
                 // A synthetic retired path represents a displaced identity,
                 // not a real path whose absence was observed. Keep it for a
@@ -613,9 +616,11 @@ enum LibraryScanIndex {
             // outside the registered roots is not in scope.
             let detached = try Row.fetchAll(db, sql: """
                 SELECT id, rel_path, fingerprint, item_id, file_resource_id, detached_volume_uuid FROM media_file
-                WHERE folder_id IS NULL AND playback_detached = 1 AND app_trashed = 0
+                WHERE folder_id IS NULL AND playback_detached = 1 AND (app_trashed = 0 OR app_undo_pending = 1)
                 """)
             for row in detached {
+                let id: Int64 = row["id"]
+                guard !protectedTrashIDs.contains(id) else { continue }
                 let path: String = row["rel_path"]
                 // A mount path can be reused by a completely different
                 // drive. The old volume, not just the pathname, must have

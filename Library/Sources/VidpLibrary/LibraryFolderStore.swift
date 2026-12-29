@@ -777,7 +777,21 @@ public actor LibraryFolderStore {
                         if let fingerprint = original.fingerprint {
                             guard LibraryScanWalk.playbackFingerprint(at: from.path) == fingerprint else { throw LibraryDiskActionError.changed }
                         }
-                        try diskOperations.restore(from, url)
+                        // Persist the recovery intent before touching the filesystem.
+                        // If the later index update fails or the app exits, expired
+                        // Trash cleanup must not purge a successfully restored file.
+                        try setTrashUndoPending(file, pending: true)
+                        do {
+                            try diskOperations.restore(from, url)
+                        } catch {
+                            // Only withdraw the intent when the restore provably
+                            // did not happen. Otherwise let the scanner reconcile.
+                            if (try? LibraryDiskPath.isAbsent(url)) == true,
+                               (try? LibraryDiskPath.fileIdentity(from)) == file.identity {
+                                try? setTrashUndoPending(file, pending: false)
+                            }
+                            throw error
+                        }
                     }
                 }
                 restored += 1
@@ -808,7 +822,7 @@ public actor LibraryFolderStore {
                     CASE WHEN m.folder_id IS NULL THEN m.rel_path
                          ELSE (CASE WHEN f.last_known_path = '/' THEN '/' ELSE f.last_known_path || '/' END) || m.rel_path END AS path
                 FROM media_file m LEFT JOIN library_folder f ON f.id = m.folder_id
-                WHERE m.app_trashed = 1
+                WHERE m.app_trashed = 1 AND m.app_undo_pending = 0
                 """)
             let expired: [(id: Int64, path: String?, fingerprint: Data?, item: Int64?)] = rows.compactMap { row in
                 let path: String? = row["path"], fingerprint: Data? = row["fingerprint"]
@@ -1933,6 +1947,21 @@ public actor LibraryFolderStore {
         }
     }
 
+    private func setTrashUndoPending(_ file: LibraryDiskPreparedFile, pending: Bool) throws {
+        guard let row = file.rows.first else { return }
+        try pool().write { db in
+            // Restrict the intent to the exact trashed indexed version,
+            // including overlapping registrations of the same physical file.
+            try db.execute(sql: """
+                UPDATE media_file SET app_undo_pending = ?
+                WHERE id IN (SELECT m.id FROM media_file m JOIN library_folder f ON f.id = m.folder_id
+                    WHERE (CASE WHEN f.last_known_path = '/' THEN '/' ELSE f.last_known_path || '/' END) || m.rel_path = ?
+                      AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND m.app_trashed = 1
+                      AND (m.file_resource_id IS ? OR m.file_resource_id IS NULL OR ? IS NULL))
+                """, arguments: [pending, file.url.path, row.size, row.mtime, row.fingerprint, row.resourceID, row.resourceID])
+        }
+    }
+
     private func updateDiskIndex(_ file: LibraryDiskPreparedFile, missing: Bool) throws -> Bool {
         guard let row = file.rows.first else { return false }
         return try pool().write { db in
@@ -1941,7 +1970,7 @@ public actor LibraryFolderStore {
             // Leave every playback/metadata/user-decision field untouched.
             try db.execute(sql: """
                 UPDATE media_file SET state = ?, missing_since = CASE WHEN ? THEN coalesce(missing_since, ?) ELSE NULL END,
-                    app_trashed = ?
+                    app_trashed = ?, app_undo_pending = 0
                 WHERE id IN (SELECT m.id FROM media_file m JOIN library_folder f ON f.id = m.folder_id
                     WHERE (CASE WHEN f.last_known_path = '/' THEN '/' ELSE f.last_known_path || '/' END) || m.rel_path = ?
                       AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND f.enabled = 1 AND m.state = ?)
@@ -2291,9 +2320,11 @@ public actor LibraryFolderStore {
         }
         let discoveries = try await withTaskCancellationHandler { try await walk.value } onCancel: { walk.cancel() }
         try Task.checkCancellation()
+        let protectedTrashIDs = Set(activeTrashReceipts.values.flatMap { $0.file.rows.map(\.id) })
         let report = try await pool.write { db in
             try Self.pruneAutoDeleteEpisodeReceipts(in: db)
-            let report = try LibraryScanIndex.apply(discoveries, observationRevision: revision, in: db)
+            let report = try LibraryScanIndex.apply(discoveries, observationRevision: revision,
+                                                    protectedTrashIDs: protectedTrashIDs, in: db)
             try Self.pruneAutoDeleteEpisodeReceipts(in: db)
             try Self.pruneRestoredClassificationBlocks(in: db)
             // A newly indexed duplicate or range can revoke authorization
