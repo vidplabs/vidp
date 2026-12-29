@@ -5,6 +5,7 @@ import plistlib
 import os
 import subprocess
 import itertools
+import re
 import textwrap
 import tempfile
 import shutil
@@ -204,6 +205,102 @@ class EvidenceTests(unittest.TestCase):
                 (event == "push" and (docs, reuse, version, matrix) == ("false", "true", "false", "skipped"))
             )
             self.assertEqual(passed, allowed, (event, docs, reuse, version, matrix, classify, dco))
+
+
+class ReleaseDAGTests(unittest.TestCase):
+    """Exercise the actual stage job conditions, including implicit success()."""
+
+    workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/release.yml").read_text()
+    statuses = ("success", "failure", "skipped", "cancelled")
+
+    def job(self, name):
+        match = re.search(r"^  " + re.escape(name) + r":\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)",
+                          self.workflow, re.M | re.S)
+        self.assertIsNotNone(match, name)
+        return match.group(1)
+
+    def condition(self, name, ancestors=(), cancelled=False, **context):
+        job = self.job(name)
+        match = re.search(r"^    if: (.*)$", job, re.M)
+        success = all(status == "success" for status in ancestors)
+        if not match:
+            return success and not cancelled
+        expr = match.group(1).strip()
+        if expr in (">-", ">", "|-", "|"):
+            expr = " ".join(line.strip() for line in re.match(
+                r"\n((?:      [^\n]*\n?)+)", job[match.end():]).group(1).splitlines())
+        expr = expr.removeprefix("${{").removesuffix("}}").strip()
+        # GitHub implicitly applies success() unless the expression uses a
+        # status function; skipped ancestors can otherwise suppress jobs.
+        explicit_status = re.search(r"\b(?:always|cancelled|failure|success)\(\)", expr)
+        if not explicit_status and (not success or cancelled):
+            return False
+        defaults = {"github.event_name": "workflow_dispatch", "github.ref": "refs/heads/main",
+                    "github.sha": TARGET, "inputs.dry_run": False, "inputs.operation": "stage"}
+        defaults.update(context)
+        expr = re.sub(r"\b(?:github|inputs|needs)(?:\.[a-zA-Z0-9_-]+)+",
+                      lambda match: repr(defaults[match.group()]), expr)
+        for key, value in {"always()": True, "cancelled()": cancelled, "success()": success,
+                           "failure()": "failure" in ancestors}.items():
+            expr = expr.replace(key, repr(value))
+        expr = expr.replace("&&", " and ").replace("||", " or ")
+        expr = re.sub(r"!(?!=)", " not ", expr)
+        return bool(eval(expr.strip(), {"__builtins__": {}}, {}))
+
+    def test_verified_skip_runs_the_full_stage_chain(self):
+        for readiness in ("skipped", "success"):
+            with self.subTest(readiness=readiness):
+                self.assertTrue(self.condition("prepare", ("success", readiness),
+                    **{"needs.release-gate.result": "success",
+                       "needs.release-gate.outputs.checked_main": TARGET,
+                       "needs.release-readiness.result": readiness}))
+                self.assertTrue(self.condition("build", ("success", readiness, "success"),
+                    **{"needs.prepare.result": "success"}))
+                self.assertTrue(self.condition("sign-appcast", ("success", readiness, "success", "success"),
+                    **{"needs.prepare.result": "success", "needs.build.result": "success",
+                       "needs.build.outputs.sparkle": "true"}))
+                self.assertTrue(self.condition("publish", ("success", readiness, "success", "success", "success"),
+                    **{"needs.prepare.result": "success", "needs.build.result": "success",
+                       "needs.build.outputs.sparkle": "true", "needs.sign-appcast.result": "success",
+                       "needs.prepare.outputs.legacy_updater": "false"}))
+
+    def test_stage_chain_fails_closed(self):
+        for gate, readiness, proof in itertools.product(self.statuses, self.statuses, ("", TARGET, BASE)):
+            allowed = gate == "success" and (readiness == "success" or (readiness == "skipped" and proof == TARGET))
+            self.assertEqual(self.condition("prepare", (gate, readiness),
+                    **{"needs.release-gate.result": gate,
+                       "needs.release-gate.outputs.checked_main": proof,
+                       "needs.release-readiness.result": readiness}), allowed)
+        for prepare, build, sign, sparkle, legacy in itertools.product(
+                self.statuses, self.statuses, self.statuses, ("true", "false", ""), ("true", "false")):
+            with self.subTest(prepare=prepare, build=build, sign=sign, sparkle=sparkle, legacy=legacy):
+                self.assertEqual(self.condition("build", ("skipped", prepare),
+                     **{"needs.prepare.result": prepare}), prepare == "success")
+                ctx = {"needs.prepare.result": prepare, "needs.build.result": build,
+                       "needs.build.outputs.sparkle": sparkle,
+                       "needs.sign-appcast.result": sign, "needs.prepare.outputs.legacy_updater": legacy}
+                self.assertEqual(self.condition("sign-appcast", ("skipped", prepare, build), **ctx),
+                    prepare == build == "success" and sparkle == "true")
+                self.assertEqual(self.condition("publish", ("skipped", prepare, build, sign), **ctx),
+                    prepare == build == "success" and (
+                        (sparkle == "true" and sign == "success") or
+                        (sparkle == "false" and legacy == "true" and sign == "skipped")))
+                for job in ("build", "sign-appcast", "publish"):
+                    self.assertFalse(self.condition(job, ("success",), cancelled=True, **ctx))
+
+    def test_staging_cannot_report_green_without_publication(self):
+        job = self.job("stage-completion")
+        self.assertIn("needs: [publish]", job)
+        command = textwrap.dedent(job.split("run: |\n", 1)[1])
+        for result in self.statuses:
+            self.assertTrue(self.condition("stage-completion", (result,)))
+            passed = subprocess.run(["bash", "-e", "-c", command],
+                env=dict(os.environ, PUBLISH_RESULT=result),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+            self.assertEqual(passed, result == "success", result)
+        for context in ({"inputs.operation": "promote"}, {"inputs.dry_run": True},
+                        {"github.ref": "refs/heads/other"}, {"github.event_name": "push"}):
+            self.assertFalse(self.condition("stage-completion", ("skipped",), **context))
 
 
 if __name__ == "__main__":
