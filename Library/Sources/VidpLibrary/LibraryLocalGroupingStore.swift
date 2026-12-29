@@ -233,6 +233,8 @@ enum LibraryLocalGroupingStore {
             normalizedTitle($0["title"] as String)
         }
         let autoDelete = try LibraryAutoDeleteState.load(db)
+        let priorMediaByShow = Dictionary(grouping: priorShowsByMediaID, by: { $0.value })
+            .mapValues { Set($0.map(\.key)) }
         let blockedDirectories = Set(unverified.map { SiblingScope(folderID: $0.folderID, directory: $0.directory) })
 
         func rowsForShow(_ showID: Int64) throws -> [Row] {
@@ -304,7 +306,24 @@ enum LibraryLocalGroupingStore {
                     verified.append((member.show, episodes))
                 }
                 guard verified.count == colocated.count else { continue }
-                if verified.count == 1 {
+                // A simultaneous filename correction can temporarily empty
+                // the original show. Recover it only when every pre-scan
+                // member is present in this verified directory, and no
+                // member belonged to a different pre-existing identity.
+                let currentMedia = Set(verified.flatMap { $0.episodes.map(\.mediaID) })
+                let returning = members.filter { member in
+                    let id: Int64 = member.show["id"]
+                    guard existingShowIDs.contains(id), member.rows.isEmpty,
+                          (member.show["safe"] as Bool),
+                          let prior = priorMediaByShow[id], !prior.isEmpty,
+                          prior.isSubset(of: currentMedia) else { return false }
+                    return currentMedia.allSatisfy { mediaID in
+                        priorShowsByMediaID[mediaID].map { $0 == id } ?? true
+                    }
+                }
+                guard returning.count <= 1 else { continue }
+                let original = returning.first?.show
+                if verified.count == 1 && original == nil {
                     let group = verified[0]
                     guard (group.show["has_no_external_metadata"] as Bool) else { continue }
                     let years = Set(group.episodes.compactMap(\.year))
@@ -323,7 +342,7 @@ enum LibraryLocalGroupingStore {
                 // Without explicit year evidence retain the narrower prior
                 // permission (one canonical yearless group and one peer).
                 guard years.count <= 1,
-                      !years.isEmpty || (verified.count == 2 && verified.contains {
+                      !years.isEmpty || original != nil || (verified.count == 2 && verified.contains {
                           ($0.show["local_group_key"] as String) == unknownKey
                       }) else { continue }
                 let year = years.first
@@ -352,10 +371,11 @@ enum LibraryLocalGroupingStore {
                         frontier.append(peer)
                     }
                 }
+                let metadataCandidates = verified.map(\.show) + (original.map { [$0] } ?? [])
                 guard reachable.count == verified.count,
-                      verified.allSatisfy({ group in
-                          let old: Int? = group.show["year"]
-                          return old == nil || old == year || (group.show["has_no_external_metadata"] as Bool)
+                      metadataCandidates.allSatisfy({ show in
+                          let old: Int? = show["year"]
+                          return old == nil || old == year || (show["has_no_external_metadata"] as Bool)
                       }) else { continue }
 
                 // The pre-scan series identity takes priority. Otherwise
@@ -371,10 +391,10 @@ enum LibraryLocalGroupingStore {
                     }
                     return aID < bID
                 }
-                let survivor = ordered[0]
-                let donors = ordered.dropFirst()
-                let survivorID: Int64 = survivor.show["id"]
-                let survivorKey: String = survivor.show["local_group_key"]
+                let survivor = original ?? ordered[0].show
+                let donors = original == nil ? Array(ordered.dropFirst()) : ordered
+                let survivorID: Int64 = survivor["id"]
+                let survivorKey: String = survivor["local_group_key"]
                 let survivorRules = Set(autoDelete.rules.filter {
                     $0.scope.showID == survivorID && $0.scope.localKey == survivorKey
                         && $0.scope.provider == nil && $0.scope.providerID == nil
