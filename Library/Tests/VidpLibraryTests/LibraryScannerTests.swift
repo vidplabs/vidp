@@ -161,6 +161,22 @@ final class LibraryScannerTests: XCTestCase {
         for request in old.pending where request.eligibility.episode == 1 {
             XCTAssertEqual(updated.pending.first { $0.id == request.id }?.due, request.due)
         }
+        try video(series.appendingPathComponent("Example Show S02E04.mkv"), size: 1_130_000)
+        _ = try await store.scan()
+        let next = try await store.indexedVideos()
+        XCTAssertEqual(next.count, 4)
+        XCTAssertEqual(Set(next.compactMap(\.showID)), [show])
+        let retained = try await pool.read { try LibraryAutoDeleteState.load($0) }
+        XCTAssertEqual(retained.rules.first?.scope, old.rules.first?.scope)
+        for request in old.pending where request.eligibility.episode == 1 {
+            XCTAssertEqual(retained.pending.first { $0.id == request.id }?.due, request.due)
+        }
+        // An explicitly conflicting year must still stay separate.
+        try video(series.appendingPathComponent("Example.Show.2015.S02E05.mkv"), size: 1_140_000)
+        _ = try await store.scan()
+        let conflict = try await store.indexedVideos()
+        XCTAssertEqual(Set(conflict.filter { ($0.episodeNumber ?? 0) < 5 }.compactMap(\.showID)), [show])
+        XCTAssertNotEqual(conflict.first { $0.episodeNumber == 5 }?.showID, show)
     }
 
     func testSiblingYearGroupingDoesNotMergeConflictingOrAmbiguousShows() async throws {
@@ -169,6 +185,10 @@ final class LibraryScannerTests: XCTestCase {
             ("DifferentYears", ["DifferentYears S02E01.mkv", "DifferentYears.2015.S02E02.mkv", "DifferentYears.2024.S02E03.mkv"], 3),
             ("Overlap", ["Overlap S02E01.mkv", "Overlap.2024.S02E01.mkv", "Overlap.2024.S02E02.mkv"], 2),
             ("NotAdjacent", ["NotAdjacent S02E01.mkv", "NotAdjacent.2024.S02E09.mkv"], 2),
+            ("Noncontiguous", ["Noncontiguous S02E03E05.mkv", "Noncontiguous.2024.S02E04.mkv", "Noncontiguous.2024.S02E05.mkv"], 2),
+            ("ContiguousOverlap", ["ContiguousOverlap S02E03E04.mkv", "ContiguousOverlap.2024.S02E04.mkv", "ContiguousOverlap.2024.S02E05.mkv"], 2),
+            ("NoncontiguousAdjacent", ["NoncontiguousAdjacent S02E03E05.mkv", "NoncontiguousAdjacent.2024.S02E04.mkv"], 1),
+            ("ContiguousAdjacent", ["ContiguousAdjacent S02E03E04.mkv", "ContiguousAdjacent.2024.S02E05.mkv"], 1),
         ]
         var size: UInt64 = 1_100_000
         for (dir, files, _) in cases {

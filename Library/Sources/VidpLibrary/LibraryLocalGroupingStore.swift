@@ -128,24 +128,30 @@ enum LibraryLocalGroupingStore {
         let directory: String
     }
 
+    private struct SiblingParsedEpisodes: Decodable {
+        let season: Int?
+        let episodes: [Int]
+    }
+
     private struct SiblingEpisode {
         let mediaID: Int64
         let itemID: Int64
         let scope: SiblingScope
         let season: Int
-        let first: Int
-        let last: Int
+        let episodes: Set<Int>
         let year: Int?
         let addedAt: Double
 
         func overlaps(_ other: Self) -> Bool {
-            season == other.season && first <= other.last && other.first <= last
+            season == other.season && !episodes.isDisjoint(with: other.episodes)
         }
 
         func adjoins(_ other: Self) -> Bool {
             guard season == other.season else { return false }
-            return (other.first > last && other.first - last == 1)
-                || (first > other.last && first - other.last == 1)
+            return episodes.contains { episode in
+                other.episodes.contains(episode - 1)
+                    || (episode < Int.max && other.episodes.contains(episode + 1))
+            }
         }
     }
 
@@ -178,7 +184,7 @@ enum LibraryLocalGroupingStore {
         func rowsForShow(_ showID: Int64) throws -> [Row] {
             try Row.fetchAll(db, sql: """
                 SELECT i.id AS item_id, i.season_number, i.episode_number, i.episode_end, i.year,
-                       m.id AS media_id, m.folder_id, m.rel_path, m.added_at,
+                       m.id AS media_id, m.folder_id, m.rel_path, m.added_at, m.parsed,
                        i.kind = 'episode' AND i.local_grouping = 1 AND i.locked = 0
                          AND i.provider IS NULL AND i.provider_id IS NULL AND i.match_state != 'manual'
                          AND i.user_hidden = 0 AND i.user_visibility_updated_at IS NULL
@@ -205,10 +211,18 @@ enum LibraryLocalGroupingStore {
                       observed.contains(.init(folderID: expectedScope.folderID, relativePath: path)),
                       let season: Int = row["season_number"], season >= 0,
                       let first: Int = row["episode_number"], first > 0 else { return nil }
-                let last = (row["episode_end"] as Int?) ?? first
-                guard last >= first else { return nil }
+                // episode_end only describes contiguous ranges. Use the full
+                // stored parse so E03E05 cannot hide a second E05 witness.
+                guard let json: String = row["parsed"],
+                      let parsed = try? JSONDecoder().decode(SiblingParsedEpisodes.self, from: Data(json.utf8)),
+                      parsed.season == season, parsed.episodes.first == first,
+                      parsed.episodes.allSatisfy({ $0 > 0 }),
+                      Set(parsed.episodes).count == parsed.episodes.count else { return nil }
+                let contiguous = parsed.episodes.count > 1 && zip(parsed.episodes, parsed.episodes.dropFirst())
+                    .allSatisfy { $1 > $0 && $1 - $0 == 1 }
+                guard (row["episode_end"] as Int?) == (contiguous ? parsed.episodes.last : nil) else { return nil }
                 result.append(.init(mediaID: mediaID, itemID: row["item_id"], scope: expectedScope,
-                                    season: season, first: first, last: last, year: row["year"],
+                                    season: season, episodes: Set(parsed.episodes), year: row["year"],
                                     addedAt: row["added_at"]))
             }
             return result
@@ -239,7 +253,8 @@ enum LibraryLocalGroupingStore {
                   (source["local_group_key"] as String) == unknownKey + String(year),
                   (target["year"] as Int?).map({ $0 == year }) ?? true,
                   let incoming = witnesses(sourceRows, expectedScope: directory),
-                  incoming.allSatisfy({ $0.year == year }),
+                  incoming.contains(where: { $0.year == year }),
+                  incoming.allSatisfy({ $0.year == nil || $0.year == year }),
                   existing.allSatisfy({ $0.year == nil || $0.year == year }),
                   !existing.contains(where: { old in incoming.contains(where: old.overlaps) }),
                   existing.contains(where: { old in incoming.contains(where: old.adjoins) }) else { continue }
