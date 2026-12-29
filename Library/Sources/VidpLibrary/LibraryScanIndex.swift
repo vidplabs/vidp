@@ -649,6 +649,17 @@ enum LibraryScanIndex {
             }
             try purgeMediaRows(purge, in: db)
         }
+        var regroupedSiblings = false
+        if fullyObserved && !scanned.isEmpty {
+            let verified = Set(reconcilable.map {
+                LibraryLocalGroupingStore.SiblingObservation(folderID: $0.root.id, relativePath: $0.file.path)
+            })
+            let unverified = Set(listed.map {
+                LibraryLocalGroupingStore.SiblingObservation(folderID: $0.root.id, relativePath: $0.file.path)
+            }).subtracting(verified)
+            regroupedSiblings = try LibraryLocalGroupingStore.reconcileSiblingYears(
+                observed: verified, unverified: unverified, in: db)
+        }
         for id in scanned {
             try db.execute(sql: "UPDATE library_folder SET last_scan_at = ? WHERE id = ?", arguments: [timestamp, id])
         }
@@ -665,7 +676,7 @@ enum LibraryScanIndex {
                 OR EXISTS(SELECT 1 FROM item WHERE user_visibility_updated_at IS NOT NULL)
                 OR EXISTS(SELECT 1 FROM show WHERE user_visibility_updated_at IS NOT NULL)
             """) == true
-        if hasVisibilityDecision {
+        if hasVisibilityDecision || regroupedSiblings {
             try LibrarySchema.rebuildSearchIndex(in: db)
         }
         return report
