@@ -161,6 +161,8 @@ enum LibraryLocalGroupingStore {
     // Never renumber episodes or replace media/item records.
     static func reconcileSiblingYears(observed: Set<SiblingObservation>,
                                       unverified: Set<SiblingObservation>,
+                                      existingShowIDs: Set<Int64>,
+                                      priorShowsByMediaID: [Int64: Int64],
                                       in db: Database) throws -> Bool {
         let shows = try Row.fetchAll(db, sql: """
             SELECT s.id, s.title, s.year, s.local_group_key,
@@ -285,18 +287,16 @@ enum LibraryLocalGroupingStore {
                 }) else { continue }
 
                 let aID: Int64 = a.show["id"], bID: Int64 = b.show["id"]
-                guard let aStart = a.episodes.map(\.addedAt).min(),
-                      let bStart = b.episodes.map(\.addedAt).min() else { continue }
-                // Show identity predates a new split even when a renamed
-                // episode retains an earlier media timestamp. For a fresh
-                // mixed scan, retain the canonical yearless key as before.
+                // Scan timestamps belong to files, not groups. A rename can
+                // create a new group with the same timestamp as its original.
+                // Always keep the pre-existing show before any fresh-scan tie.
+                let aExisted = existingShowIDs.contains(aID)
+                let bExisted = existingShowIDs.contains(bID)
                 let keepA: Bool
-                if aStart == bStart && (aKey == unknownKey || bKey == unknownKey)
-                    && (a.show["year"] as Int?) == nil && (b.show["year"] as Int?) == year {
-                    keepA = aKey == unknownKey || bKey != unknownKey
-                } else if aStart == bStart && bKey == unknownKey && (b.show["year"] as Int?) == nil
-                    && (a.show["year"] as Int?) == year {
-                    keepA = false
+                if aExisted != bExisted {
+                    keepA = aExisted
+                } else if !aExisted && !bExisted && (aKey == unknownKey || bKey == unknownKey) {
+                    keepA = aKey == unknownKey
                 } else {
                     keepA = aID < bID
                 }
@@ -306,10 +306,34 @@ enum LibraryLocalGroupingStore {
                 let donorID: Int64 = donor.show["id"]
                 let donorKey: String = donor.show["local_group_key"]
                 let mediaIDs = Set(donor.episodes.map(\.mediaID))
+                let survivorKey: String = survivor.show["local_group_key"]
+                let survivorRules = Set(autoDelete.rules.filter {
+                    $0.scope.showID == survivorID && $0.scope.localKey == survivorKey
+                        && $0.scope.provider == nil && $0.scope.providerID == nil
+                }.map(\.id))
+                // Only a verified same-media rename from the surviving show
+                // may carry its existing timer/suppression back unchanged.
+                // Independent consent and requests belonging to other shows
+                // still block reconciliation; never move or rewrite a proof.
+                func returnsToOriginalShow(mediaID: Int64, ruleID: String) -> Bool {
+                    !existingShowIDs.contains(donorID) && priorShowsByMediaID[mediaID] == survivorID
+                        && survivorRules.contains(ruleID)
+                }
                 guard (donor.show["has_no_external_metadata"] as Bool),
                       !autoDelete.rules.contains(where: { $0.scope.showID == donorID || $0.scope.localKey == donorKey }),
-                      !autoDelete.pending.contains(where: { mediaIDs.contains($0.eligibility.proof.mediaID) }),
-                      !autoDelete.suppressions.contains(where: { mediaIDs.contains($0.proof.mediaID) }) else { continue }
+                      !autoDelete.pending.contains(where: { request in
+                          let eligibility = request.eligibility
+                          guard mediaIDs.contains(eligibility.proof.mediaID) else { return false }
+                          return !returnsToOriginalShow(mediaID: eligibility.proof.mediaID, ruleID: eligibility.ruleID)
+                            || !donor.episodes.contains { episode in
+                                episode.mediaID == eligibility.proof.mediaID && episode.season == eligibility.season
+                                    && eligibility.episode.map { episode.episodes.contains($0) } == true
+                            }
+                      }),
+                      !autoDelete.suppressions.contains(where: { suppression in
+                          mediaIDs.contains(suppression.proof.mediaID)
+                            && !returnsToOriginalShow(mediaID: suppression.proof.mediaID, ruleID: suppression.ruleID)
+                      }) else { continue }
                 for episode in donor.episodes {
                     try db.execute(sql: """
                         INSERT INTO season (show_id, number) VALUES (?, ?)
