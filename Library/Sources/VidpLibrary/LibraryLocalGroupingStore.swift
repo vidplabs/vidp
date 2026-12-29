@@ -465,10 +465,13 @@ enum LibraryLocalGroupingStore {
         var key = canonical
         var suffix = 0
         while let row = try Row.fetchOne(db, sql: "SELECT id, year FROM show WHERE local_group_key = ?", arguments: [key]) {
-            // A durable dated key may have been retained after correcting its
-            // display year. Don't route the old explicit year into that show.
+            // Durable keys may outlive their original year bucket. New
+            // arrivals cannot directly join a repurposed key, including an
+            // inferred dated show that retains a yearless key. Defer them
+            // to a separate bucket until the complete directory evidence
+            // can establish membership before any deletion eligibility.
             let id: Int64 = row["id"]
-            if year == nil || (row["year"] as Int?) == year {
+            if (row["year"] as Int?) == year {
                 if try !hasMixedYearOverlap(showID: id, year: year, season: season,
                                            episodes: episodes, replacingItemID: replacingItemID, in: db) {
                     return id
