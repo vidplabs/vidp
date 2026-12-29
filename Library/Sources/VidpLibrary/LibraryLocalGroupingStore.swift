@@ -171,13 +171,15 @@ enum LibraryLocalGroupingStore {
                      AND s.backdrop_path IS NULL AND s.logo_path IS NULL
                      AND s.vote_avg IS NULL AND s.fetched_at IS NULL AND s.lang IS NULL
                      AND NOT EXISTS (SELECT 1 FROM credit c WHERE c.owner_type = 'show' AND c.owner_id = s.id)
-                     AS has_no_external_metadata
+                     AS has_no_external_metadata,
+                   s.year IS NOT NULL AND NOT EXISTS (
+                     SELECT 1 FROM item i WHERE i.show_id = s.id AND i.year = s.year
+                   ) AS unsupported_year
             FROM show s WHERE s.local_group_key IS NOT NULL
             """)
         let byTitle = Dictionary(grouping: shows) {
             normalizedTitle($0["title"] as String)
         }
-        guard byTitle.values.contains(where: { $0.count > 1 }) else { return false }
         let autoDelete = try LibraryAutoDeleteState.load(db)
         let blockedDirectories = Set(unverified.map { SiblingScope(folderID: $0.folderID, directory: $0.directory) })
 
@@ -229,71 +231,97 @@ enum LibraryLocalGroupingStore {
         }
 
         var changed = false
-        for (title, candidates) in byTitle where candidates.count > 1 {
+        for (title, candidates) in byTitle {
             let unknownKey = title + "\\u{0}"
-            guard let target = candidates.first(where: { ($0["local_group_key"] as String) == unknownKey }),
-                  (target["safe"] as Bool) else { continue }
-            let targetID: Int64 = target["id"]
-            let targetRows = try rowsForShow(targetID)
-            guard let firstRow = targetRows.first, let directory = scope(firstRow),
-                  !blockedDirectories.contains(directory),
-                  let existing = witnesses(targetRows, expectedScope: directory) else { continue }
-
-            // More than one distinct dated show in the same directory is
-            // ambiguous even if only one of them is an adjacent episode.
-            var colocated: [(Row, [Row])] = []
-            for candidate in candidates where (candidate["id"] as Int64) != targetID {
-                let rows = try rowsForShow(candidate["id"])
-                if rows.contains(where: { scope($0) == directory }) {
-                    colocated.append((candidate, rows))
+            // Single shows only need inspection when their displayed year no
+            // longer has supporting items. Never infer absence from a partial scan.
+            if candidates.count == 1 && !(candidates[0]["unsupported_year"] as Bool) { continue }
+            let members = try candidates.map { candidate in
+                (show: candidate, rows: try rowsForShow(candidate["id"]))
+            }
+            let directories = Set(members.flatMap { $0.rows.compactMap(scope) })
+            for directory in directories where !blockedDirectories.contains(directory) {
+                let colocated = members.filter { member in
+                    member.rows.contains { scope($0) == directory }
                 }
+                // Three or more groups (including an unsafe one) are ambiguous.
+                guard (1...2).contains(colocated.count) else { continue }
+                var verified: [(show: Row, episodes: [SiblingEpisode])] = []
+                for member in colocated {
+                    guard (member.show["safe"] as Bool),
+                          let episodes = witnesses(member.rows, expectedScope: directory) else { break }
+                    verified.append((member.show, episodes))
+                }
+                guard verified.count == colocated.count else { continue }
+                if verified.count == 1 {
+                    let group = verified[0]
+                    guard (group.show["has_no_external_metadata"] as Bool) else { continue }
+                    let years = Set(group.episodes.compactMap(\.year))
+                    let old: Int? = group.show["year"]
+                    guard years.count <= 1, old != years.first else { continue }
+                    try db.execute(sql: "UPDATE show SET year = ? WHERE id = ?",
+                                   arguments: [years.first, group.show["id"] as Int64])
+                    changed = true
+                    continue
+                }
+
+                let a = verified[0], b = verified[1]
+                let aKey: String = a.show["local_group_key"], bKey: String = b.show["local_group_key"]
+                let aYears = Set(a.episodes.compactMap(\.year)), bYears = Set(b.episodes.compactMap(\.year))
+                let years = aYears.union(bYears)
+                // Current episode evidence, not an immutable historical key,
+                // determines whether years conflict. A nil-only pair still
+                // needs a canonical yearless key: two old dated groups alone
+                // are insufficient evidence to collapse distinct editions.
+                guard years.count <= 1,
+                      !years.isEmpty || aKey == unknownKey || bKey == unknownKey,
+                      !a.episodes.contains(where: { old in b.episodes.contains(where: old.overlaps) }),
+                      a.episodes.contains(where: { old in b.episodes.contains(where: old.adjoins) }) else { continue }
+                let year = years.first
+                // Do not reinterpret protected show metadata.
+                guard [a, b].allSatisfy({ group in
+                    let old: Int? = group.show["year"]
+                    return old == nil || old == year || (group.show["has_no_external_metadata"] as Bool)
+                }) else { continue }
+
+                let aID: Int64 = a.show["id"], bID: Int64 = b.show["id"]
+                guard let aStart = a.episodes.map(\.addedAt).min(),
+                      let bStart = b.episodes.map(\.addedAt).min() else { continue }
+                // Show identity predates a new split even when a renamed
+                // episode retains an earlier media timestamp. For a fresh
+                // mixed scan, retain the canonical yearless key as before.
+                let keepA: Bool
+                if aStart == bStart && (aKey == unknownKey || bKey == unknownKey)
+                    && (a.show["year"] as Int?) == nil && (b.show["year"] as Int?) == year {
+                    keepA = aKey == unknownKey || bKey != unknownKey
+                } else if aStart == bStart && bKey == unknownKey && (b.show["year"] as Int?) == nil
+                    && (a.show["year"] as Int?) == year {
+                    keepA = false
+                } else {
+                    keepA = aID < bID
+                }
+                let survivor = keepA ? a : b
+                let donor = keepA ? b : a
+                let survivorID: Int64 = survivor.show["id"]
+                let donorID: Int64 = donor.show["id"]
+                let donorKey: String = donor.show["local_group_key"]
+                let mediaIDs = Set(donor.episodes.map(\.mediaID))
+                guard (donor.show["has_no_external_metadata"] as Bool),
+                      !autoDelete.rules.contains(where: { $0.scope.showID == donorID || $0.scope.localKey == donorKey }),
+                      !autoDelete.pending.contains(where: { mediaIDs.contains($0.eligibility.proof.mediaID) }),
+                      !autoDelete.suppressions.contains(where: { mediaIDs.contains($0.proof.mediaID) }) else { continue }
+                for episode in donor.episodes {
+                    try db.execute(sql: """
+                        INSERT INTO season (show_id, number) VALUES (?, ?)
+                        ON CONFLICT(show_id, number) DO NOTHING
+                        """, arguments: [survivorID, episode.season])
+                    try db.execute(sql: "UPDATE item SET show_id = ? WHERE id = ? AND show_id = ?",
+                                   arguments: [survivorID, episode.itemID, donorID])
+                }
+                try db.execute(sql: "UPDATE show SET year = ? WHERE id = ?",
+                               arguments: [year, survivorID])
+                changed = true
             }
-            guard colocated.count == 1, let (source, sourceRows) = colocated.first,
-                  let year: Int = source["year"], (source["safe"] as Bool),
-                  (source["local_group_key"] as String) == unknownKey + String(year),
-                  // A yearless key can carry a previously inferred display
-                  // year. Only replace it when all current witnesses agree
-                  // and the show has no protected external metadata.
-                  ((target["year"] as Int?).map({ $0 == year }) ?? true)
-                    || (target["has_no_external_metadata"] as Bool),
-                  let incoming = witnesses(sourceRows, expectedScope: directory),
-                  incoming.contains(where: { $0.year == year }),
-                  incoming.allSatisfy({ $0.year == nil || $0.year == year }),
-                  existing.allSatisfy({ $0.year == nil || $0.year == year }),
-                  !existing.contains(where: { old in incoming.contains(where: old.overlaps) }),
-                  existing.contains(where: { old in incoming.contains(where: old.adjoins) }) else { continue }
-            // Existing history survives in whichever group was discovered
-            // first. On a single fresh scan both times are equal; prefer the
-            // yearless key deterministically rather than discovery order.
-            guard let unknownStart = existing.map(\.addedAt).min(),
-                  let knownStart = incoming.map(\.addedAt).min() else { continue }
-            let keepUnknown = unknownStart <= knownStart
-            let survivorID: Int64 = keepUnknown ? targetID : source["id"]
-            let donor = keepUnknown ? source : target
-            let donorID: Int64 = donor["id"]
-            let donorKey: String = donor["local_group_key"]
-            let moving = keepUnknown ? incoming : existing
-            let mediaIDs = Set(moving.map(\.mediaID))
-            // Do not collapse independently enrolled shows or silently drop
-            // any deletion request/suppression owned by the other identity.
-            guard (donor["has_no_external_metadata"] as Bool),
-                  !autoDelete.rules.contains(where: { $0.scope.showID == donorID || $0.scope.localKey == donorKey }),
-                  !autoDelete.pending.contains(where: { mediaIDs.contains($0.eligibility.proof.mediaID) }),
-                  !autoDelete.suppressions.contains(where: { mediaIDs.contains($0.proof.mediaID) }) else { continue }
-            for episode in moving {
-                try db.execute(sql: """
-                    INSERT INTO season (show_id, number) VALUES (?, ?)
-                    ON CONFLICT(show_id, number) DO NOTHING
-                    """, arguments: [survivorID, episode.season])
-                try db.execute(sql: "UPDATE item SET show_id = ? WHERE id = ? AND show_id = ?",
-                               arguments: [survivorID, episode.itemID, donorID])
-            }
-            // The dated survivor already has this year. For the yearless
-            // survivor the current, complete evidence can supersede a stale
-            // inferred year; its stable identity and rule key stay unchanged.
-            try db.execute(sql: "UPDATE show SET year = ? WHERE id = ?",
-                           arguments: [year, survivorID])
-            changed = true
         }
         return changed
     }
@@ -305,9 +333,17 @@ enum LibraryLocalGroupingStore {
 
     private static func show(title: String, year: Int?, in db: Database) throws -> Int64 {
         let normalized = normalizedTitle(title)
-        let key = normalized + "\\u{0}" + (year.map(String.init) ?? "")
-        if let id = try Int64.fetchOne(db, sql: "SELECT id FROM show WHERE local_group_key = ?", arguments: [key]) {
-            return id
+        let canonical = normalized + "\\u{0}" + (year.map(String.init) ?? "")
+        var key = canonical
+        var suffix = 0
+        while let row = try Row.fetchOne(db, sql: "SELECT id, year FROM show WHERE local_group_key = ?", arguments: [key]) {
+            // A durable dated key may have been retained after correcting its
+            // display year. Don't route the old explicit year into that show.
+            if year == nil || (row["year"] as Int?) == year {
+                return row["id"]
+            }
+            suffix += 1
+            key = canonical + "\\u{0}" + String(suffix)
         }
         try db.execute(sql: "INSERT INTO show (title, year, local_group_key) VALUES (?, ?, ?)",
                        arguments: [title, year, key])
