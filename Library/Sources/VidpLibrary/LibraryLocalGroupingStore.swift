@@ -263,8 +263,7 @@ enum LibraryLocalGroupingStore {
                 let colocated = members.filter { member in
                     member.rows.contains { scope($0) == directory }
                 }
-                // Three or more groups (including an unsafe one) are ambiguous.
-                guard (1...2).contains(colocated.count) else { continue }
+                guard !colocated.isEmpty else { continue }
                 var verified: [(show: Row, episodes: [SiblingEpisode])] = []
                 for member in colocated {
                     guard (member.show["safe"] as Bool),
@@ -284,80 +283,107 @@ enum LibraryLocalGroupingStore {
                     continue
                 }
 
-                let a = verified[0], b = verified[1]
-                let aKey: String = a.show["local_group_key"], bKey: String = b.show["local_group_key"]
-                let aYears = Set(a.episodes.compactMap(\.year)), bYears = Set(b.episodes.compactMap(\.year))
-                let years = aYears.union(bYears)
-                // Current episode evidence, not an immutable historical key,
-                // determines whether years conflict. A nil-only pair still
-                // needs a canonical yearless key: two old dated groups alone
-                // are insufficient evidence to collapse distinct editions.
+                let years = Set(verified.flatMap { $0.episodes.compactMap(\.year) })
+                // Evaluate the entire directory before changing any identity.
+                // A stale durable key can create more than two groups when
+                // dated and yearless episodes arrive in the same scan.
+                // Without explicit year evidence retain the narrower prior
+                // permission (one canonical yearless group and one peer).
                 guard years.count <= 1,
-                      !years.isEmpty || aKey == unknownKey || bKey == unknownKey,
-                      !a.episodes.contains(where: { old in b.episodes.contains(where: old.conflicts) }),
-                      a.episodes.contains(where: { old in b.episodes.contains(where: old.supports) }) else { continue }
+                      !years.isEmpty || (verified.count == 2 && verified.contains {
+                          ($0.show["local_group_key"] as String) == unknownKey
+                      }) else { continue }
                 let year = years.first
-                // Do not reinterpret protected show metadata.
-                guard [a, b].allSatisfy({ group in
-                    let old: Int? = group.show["year"]
-                    return old == nil || old == year || (group.show["has_no_external_metadata"] as Bool)
-                }) else { continue }
-
-                let aID: Int64 = a.show["id"], bID: Int64 = b.show["id"]
-                // Scan timestamps belong to files, not groups. A rename can
-                // create a new group with the same timestamp as its original.
-                // Always keep the pre-existing show before any fresh-scan tie.
-                let aExisted = existingShowIDs.contains(aID)
-                let bExisted = existingShowIDs.contains(bID)
-                let keepA: Bool
-                if aExisted != bExisted {
-                    keepA = aExisted
-                } else if !aExisted && !bExisted && (aKey == unknownKey || bKey == unknownKey) {
-                    keepA = aKey == unknownKey
-                } else {
-                    keepA = aID < bID
+                var conflicted = false
+                var neighbors: [Int: Set<Int>] = [:]
+                for i in verified.indices {
+                    for j in verified.indices where j > i {
+                        let a = verified[i].episodes, b = verified[j].episodes
+                        if a.contains(where: { old in b.contains(where: old.conflicts) }) {
+                            conflicted = true
+                        }
+                        if a.contains(where: { old in b.contains(where: old.supports) }) {
+                            neighbors[i, default: []].insert(j)
+                            neighbors[j, default: []].insert(i)
+                        }
+                    }
                 }
-                let survivor = keepA ? a : b
-                let donor = keepA ? b : a
+                guard !conflicted else { continue }
+                // All candidate groups need a connected evidence chain.
+                // Never greedily merge a valid pair while ignoring an
+                // incompatible or independently protected third group.
+                var reachable: Set<Int> = [0]
+                var frontier = [0]
+                while let group = frontier.popLast() {
+                    for peer in neighbors[group, default: []] where reachable.insert(peer).inserted {
+                        frontier.append(peer)
+                    }
+                }
+                guard reachable.count == verified.count,
+                      verified.allSatisfy({ group in
+                          let old: Int? = group.show["year"]
+                          return old == nil || old == year || (group.show["has_no_external_metadata"] as Bool)
+                      }) else { continue }
+
+                // The pre-scan series identity takes priority. Otherwise
+                // choose the canonical yearless key for a fresh mixed scan.
+                let ordered = verified.sorted { a, b in
+                    let aID: Int64 = a.show["id"], bID: Int64 = b.show["id"]
+                    let aExisted = existingShowIDs.contains(aID), bExisted = existingShowIDs.contains(bID)
+                    if aExisted != bExisted { return aExisted }
+                    if !aExisted {
+                        let aUnknown = (a.show["local_group_key"] as String) == unknownKey
+                        let bUnknown = (b.show["local_group_key"] as String) == unknownKey
+                        if aUnknown != bUnknown { return aUnknown }
+                    }
+                    return aID < bID
+                }
+                let survivor = ordered[0]
+                let donors = ordered.dropFirst()
                 let survivorID: Int64 = survivor.show["id"]
-                let donorID: Int64 = donor.show["id"]
-                let donorKey: String = donor.show["local_group_key"]
-                let mediaIDs = Set(donor.episodes.map(\.mediaID))
                 let survivorKey: String = survivor.show["local_group_key"]
                 let survivorRules = Set(autoDelete.rules.filter {
                     $0.scope.showID == survivorID && $0.scope.localKey == survivorKey
                         && $0.scope.provider == nil && $0.scope.providerID == nil
                 }.map(\.id))
-                // Only a verified same-media rename from the surviving show
-                // may carry its existing timer/suppression back unchanged.
-                // Independent consent and requests belonging to other shows
-                // still block reconciliation; never move or rewrite a proof.
-                func returnsToOriginalShow(mediaID: Int64, ruleID: String) -> Bool {
-                    !existingShowIDs.contains(donorID) && priorShowsByMediaID[mediaID] == survivorID
-                        && survivorRules.contains(ruleID)
-                }
-                guard (donor.show["has_no_external_metadata"] as Bool),
-                      !autoDelete.rules.contains(where: { $0.scope.showID == donorID || $0.scope.localKey == donorKey }),
-                      !autoDelete.pending.contains(where: { request in
-                          let eligibility = request.eligibility
-                          guard mediaIDs.contains(eligibility.proof.mediaID) else { return false }
-                          return !returnsToOriginalShow(mediaID: eligibility.proof.mediaID, ruleID: eligibility.ruleID)
-                            || !donor.episodes.contains { episode in
-                                episode.mediaID == eligibility.proof.mediaID && episode.season == eligibility.season
-                                    && eligibility.episode.map { episode.episodes.contains($0) } == true
-                            }
-                      }),
-                      !autoDelete.suppressions.contains(where: { suppression in
-                          mediaIDs.contains(suppression.proof.mediaID)
-                            && !returnsToOriginalShow(mediaID: suppression.proof.mediaID, ruleID: suppression.ruleID)
-                      }) else { continue }
-                for episode in donor.episodes {
-                    try db.execute(sql: """
-                        INSERT INTO season (show_id, number) VALUES (?, ?)
-                        ON CONFLICT(show_id, number) DO NOTHING
-                        """, arguments: [survivorID, episode.season])
-                    try db.execute(sql: "UPDATE item SET show_id = ? WHERE id = ? AND show_id = ?",
-                                   arguments: [survivorID, episode.itemID, donorID])
+
+                // Check every donor's metadata and durable consent before
+                // mutating anything. Same-media renames may keep the original
+                // rule proof/deadline only when their prior show was the survivor.
+                guard donors.allSatisfy({ donor in
+                    let donorID: Int64 = donor.show["id"]
+                    let donorKey: String = donor.show["local_group_key"]
+                    let mediaIDs = Set(donor.episodes.map(\.mediaID))
+                    func returnsToOriginalShow(mediaID: Int64, ruleID: String) -> Bool {
+                        !existingShowIDs.contains(donorID) && priorShowsByMediaID[mediaID] == survivorID
+                            && survivorRules.contains(ruleID)
+                    }
+                    return (donor.show["has_no_external_metadata"] as Bool)
+                        && !autoDelete.rules.contains(where: { $0.scope.showID == donorID || $0.scope.localKey == donorKey })
+                        && !autoDelete.pending.contains(where: { request in
+                            let eligibility = request.eligibility
+                            guard mediaIDs.contains(eligibility.proof.mediaID) else { return false }
+                            return !returnsToOriginalShow(mediaID: eligibility.proof.mediaID, ruleID: eligibility.ruleID)
+                                || !donor.episodes.contains { episode in
+                                    episode.mediaID == eligibility.proof.mediaID && episode.season == eligibility.season
+                                        && eligibility.episode.map { episode.episodes.contains($0) } == true
+                                }
+                        })
+                        && !autoDelete.suppressions.contains(where: { suppression in
+                            mediaIDs.contains(suppression.proof.mediaID)
+                                && !returnsToOriginalShow(mediaID: suppression.proof.mediaID, ruleID: suppression.ruleID)
+                        })
+                }) else { continue }
+                for donor in donors {
+                    let donorID: Int64 = donor.show["id"]
+                    for episode in donor.episodes {
+                        try db.execute(sql: """
+                            INSERT INTO season (show_id, number) VALUES (?, ?)
+                            ON CONFLICT(show_id, number) DO NOTHING
+                            """, arguments: [survivorID, episode.season])
+                        try db.execute(sql: "UPDATE item SET show_id = ? WHERE id = ? AND show_id = ?",
+                                       arguments: [survivorID, episode.itemID, donorID])
+                    }
                 }
                 try db.execute(sql: "UPDATE show SET year = ? WHERE id = ?",
                                arguments: [year, survivorID])

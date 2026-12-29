@@ -48,6 +48,63 @@ final class LibraryScannerTests: XCTestCase {
         try handle.truncate(atOffset: size)
     }
 
+    func testBatchedArrivalsAfterYearCorrectionPreserveOriginalRule() async throws {
+        for conflictMode in 0...2 {
+            let (root, folder) = try fixture()
+            let dir = folder.appendingPathComponent("Example Show")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            let dated = dir.appendingPathComponent("Example.Show.2024.S02E02.mkv")
+            let first = dir.appendingPathComponent("Example Show S02E01.mkv")
+            let corrected = dir.appendingPathComponent("Example.Show.2015.S02E02.mkv")
+            try video(dated)
+            let database = root.appendingPathComponent("library.sqlite")
+            let store = LibraryFolderStore(databaseURL: database)
+            try await store.add(folder)
+            _ = try await store.scan()
+            let initial = try await store.indexedVideos()
+            let show = try XCTUnwrap(initial.first?.showID)
+            try await store.setAutoDeleteMasterEnabled(true)
+            let candidate = try await store.autoDeleteCandidate(path: dated.path)
+            try await store.enableAutoDelete(try XCTUnwrap(candidate))
+            try video(first, size: 1_110_000)
+            _ = try await store.scan()
+            let joined = try await store.indexedVideos()
+            XCTAssertTrue(joined.allSatisfy { $0.showID == show })
+            try FileManager.default.moveItem(at: dated, to: corrected)
+            _ = try await store.scan()
+            let revised = try await store.indexedVideos()
+            XCTAssertTrue(revised.allSatisfy { $0.showID == show && $0.showYear == 2015 })
+            let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+            let old = try await pool.read { try LibraryAutoDeleteState.load($0) }
+            let a = dir.appendingPathComponent("Example.Show.2015.S02E03.mkv")
+            let b = dir.appendingPathComponent(conflictMode == 2 ? "Example Show S02E03.mkv" : "Example Show S02E04.mkv")
+            try video(a, size: 1_120_000)
+            try video(b, size: 1_130_000)
+            if conflictMode == 1 {
+                try video(dir.appendingPathComponent("Example.Show.2024.S02E05.mkv"), size: 1_140_000)
+            }
+            _ = try await store.scan()
+            let batch = try await store.indexedVideos()
+            XCTAssertEqual(batch.count, conflictMode == 1 ? 5 : 4)
+            if conflictMode == 0 {
+                XCTAssertTrue(batch.allSatisfy { $0.showID == show && $0.showYear == 2015 })
+                XCTAssertTrue(Set(revised.map(\.id)).isSubset(of: Set(batch.map(\.id))))
+            } else {
+                // A third group's conflicting date or overlapping mixed-year
+                // slot prevents any partial merger into the enrolled show.
+                XCTAssertTrue(batch.filter { revised.map(\.id).contains($0.id) }.allSatisfy { $0.showID == show })
+                XCTAssertNotEqual(batch.first { $0.relativePath.hasSuffix(a.lastPathComponent) }?.showID, show)
+                XCTAssertNotEqual(batch.first { $0.relativePath.hasSuffix(b.lastPathComponent) }?.showID, show)
+            }
+            _ = try await store.scan()
+            let repeated = try await store.indexedVideos()
+            XCTAssertEqual(Set(repeated.compactMap(\.showID)), Set(batch.compactMap(\.showID)))
+            let after = try await pool.read { try LibraryAutoDeleteState.load($0) }
+            XCTAssertEqual(after.rules.first?.id, old.rules.first?.id)
+            XCTAssertEqual(after.rules.first?.scope, old.rules.first?.scope)
+        }
+    }
+
     func testLaterYearlessGapAndSeasonRetainRepairedDatedShow() async throws {
         for (arrival, season, episode) in [("Example Show S02E04.mkv", 2, 4), ("Example Show S03E01.mkv", 3, 1)] {
             for incremental in [false, true] {
