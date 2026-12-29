@@ -810,7 +810,21 @@ public actor LibraryFolderStore {
     /// so the next scan also clears any persisted, expired Trash markers.
     @discardableResult
     public func expireTrashUndo(_ receipts: [LibraryTrashReceipt]) throws -> [String] {
-        for receipt in receipts { activeTrashReceipts.removeValue(forKey: receipt.id) }
+        for receipt in receipts {
+            guard let active = activeTrashReceipts.removeValue(forKey: receipt.id),
+                  let original = active.file.rows.first else { continue }
+            // If the initial Trash index write failed, a recovery scan may
+            // have marked the row missing without its Trash flag. Retry the
+            // exact-file marker on expiry only while the file is still
+            // verified in Trash and its original path is absent.
+            try? withDiskRoot(currentRestoreGrant(original)) { root in
+                let (url, parent) = try LibraryDiskPath.parentAndFile(base: root, relative: original.relativePath)
+                guard url.path == active.file.url.path, parent == active.file.parentIdentity,
+                      try LibraryDiskPath.isAbsent(url),
+                      try LibraryDiskPath.fileIdentity(active.trashedURL) == active.file.identity else { return }
+                _ = try updateDiskIndex(active.file, missing: true)
+            }
+        }
         return try purgeExpiredTrashRows()
     }
 
@@ -1973,9 +1987,10 @@ public actor LibraryFolderStore {
                     app_trashed = ?, app_undo_pending = 0
                 WHERE id IN (SELECT m.id FROM media_file m JOIN library_folder f ON f.id = m.folder_id
                     WHERE (CASE WHEN f.last_known_path = '/' THEN '/' ELSE f.last_known_path || '/' END) || m.rel_path = ?
-                      AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND f.enabled = 1 AND m.state = ?)
+                      AND m.size IS ? AND m.mtime IS ? AND m.fingerprint IS ? AND f.enabled = 1
+                      AND (m.state = ? OR (? AND m.state = 'missing')))
                 """, arguments: [missing ? "missing" : "present", missing, Date().timeIntervalSince1970, missing,
-                                   file.url.path, row.size, row.mtime, row.fingerprint, missing ? "present" : "missing"])
+                                   file.url.path, row.size, row.mtime, row.fingerprint, missing ? "present" : "missing", missing])
             return db.changesCount > 0
         }
     }
@@ -2320,9 +2335,23 @@ public actor LibraryFolderStore {
         }
         let discoveries = try await withTaskCancellationHandler { try await walk.value } onCancel: { walk.cancel() }
         try Task.checkCancellation()
-        let protectedTrashIDs = Set(activeTrashReceipts.values.flatMap { $0.file.rows.map(\.id) })
+        let activeTrash = Array(activeTrashReceipts.values)
         let report = try await pool.write { db in
             try Self.pruneAutoDeleteEpisodeReceipts(in: db)
+            // An active receipt is authoritative even if the initial Trash
+            // index write failed. Protect exact path aliases as well as
+            // selected row IDs, before confirmed-absence cleanup.
+            var protectedTrashIDs = Set(activeTrash.flatMap { $0.file.rows.map(\.id) })
+            for receipt in activeTrash {
+                guard let row = receipt.file.rows.first else { continue }
+                let aliases = try Int64.fetchAll(db, sql: """
+                    SELECT m.id FROM media_file m LEFT JOIN library_folder f ON f.id = m.folder_id
+                    WHERE (CASE WHEN m.folder_id IS NULL THEN m.rel_path
+                      ELSE (CASE WHEN f.last_known_path = '/' THEN '/' ELSE f.last_known_path || '/' END) || m.rel_path END) = ?
+                      AND m.fingerprint IS ?
+                    """, arguments: [receipt.file.url.path, row.fingerprint])
+                protectedTrashIDs.formUnion(aliases)
+            }
             let report = try LibraryScanIndex.apply(discoveries, observationRevision: revision,
                                                     protectedTrashIDs: protectedTrashIDs, in: db)
             try Self.pruneAutoDeleteEpisodeReceipts(in: db)

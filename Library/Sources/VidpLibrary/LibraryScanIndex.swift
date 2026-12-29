@@ -594,8 +594,8 @@ enum LibraryScanIndex {
                 guard let current = try Row.fetchOne(db, sql: """
                     SELECT id, item_id, rel_path, state, missing_since, app_trashed, app_undo_pending, fingerprint FROM media_file WHERE id = ?
                     """, arguments: [old.id]),
-                    !(current["app_trashed"] as Bool) ||
-                        ((current["app_undo_pending"] as Bool) && !protectedTrashIDs.contains(old.id)) else { continue }
+                    !protectedTrashIDs.contains(old.id),
+                    !(current["app_trashed"] as Bool) || (current["app_undo_pending"] as Bool) else { continue }
                 let relative: String = current["rel_path"], state: String = current["state"]
                 // A synthetic retired path represents a displaced identity,
                 // not a real path whose absence was observed. Keep it for a
