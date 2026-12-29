@@ -156,9 +156,11 @@ enum LibraryLocalGroupingStore {
         }
 
         func supports(_ other: Self) -> Bool {
-            // Equal explicit years work across gaps/seasons. Equal yearless
-            // encodes can witness the same slot; otherwise require adjacency.
-            (year == other.year && (year != nil || overlaps(other))) || adjoins(other)
+            // Equal year buckets retain the original title/year grouping
+            // semantics across gaps and seasons, even for yearless members.
+            // Scope, unique year evidence and conflict checks still apply;
+            // adjacency only bridges groups with different year buckets.
+            year == other.year || adjoins(other)
         }
 
         func adjoins(_ other: Self) -> Bool {

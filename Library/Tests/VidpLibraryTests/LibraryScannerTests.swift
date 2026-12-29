@@ -48,6 +48,64 @@ final class LibraryScannerTests: XCTestCase {
         try handle.truncate(atOffset: size)
     }
 
+    func testLaterYearlessGapAndSeasonRetainRepairedDatedShow() async throws {
+        for (arrival, season, episode) in [("Example Show S02E04.mkv", 2, 4), ("Example Show S03E01.mkv", 3, 1)] {
+            for incremental in [false, true] {
+                for enrolled in [false, true] {
+                    let (root, folder) = try fixture()
+                    let dir = folder.appendingPathComponent("Example Show")
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+                    let dated = dir.appendingPathComponent("Example.Show.2024.S02E02.mkv")
+                    let first = dir.appendingPathComponent("Example Show S02E01.mkv")
+                    try video(dated)
+                    if !incremental { try video(first, size: 1_110_000); try video(dir.appendingPathComponent(arrival), size: 1_120_000) }
+                    let database = root.appendingPathComponent("library.sqlite")
+                    let store = LibraryFolderStore(databaseURL: database)
+                    try await store.add(folder)
+                    _ = try await store.scan()
+                    let initial = try await store.indexedVideos()
+                    let show = try XCTUnwrap(initial.first?.showID)
+                    XCTAssertTrue(initial.allSatisfy { $0.showID == show })
+                    if enrolled {
+                        try await store.setAutoDeleteMasterEnabled(true)
+                        let candidate = try await store.autoDeleteCandidate(path: dated.path)
+                        try await store.enableAutoDelete(try XCTUnwrap(candidate))
+                    }
+                    let pool = try LibraryDatabase(url: database, migrator: LibrarySchema.migrator).pool
+                    let before = try await pool.read { try LibraryAutoDeleteState.load($0) }
+                    if incremental {
+                        try video(first, size: 1_110_000)
+                        _ = try await store.scan()
+                        let repaired = try await store.indexedVideos()
+                        XCTAssertEqual(repaired.count, 2)
+                        XCTAssertTrue(repaired.allSatisfy { $0.showID == show })
+                        try video(dir.appendingPathComponent(arrival), size: 1_120_000)
+                        _ = try await store.scan()
+                    }
+                    let rows = try await store.indexedVideos()
+                    XCTAssertEqual(rows.count, 3)
+                    let added = try XCTUnwrap(rows.first { $0.relativePath.hasSuffix(arrival) })
+                    XCTAssertEqual(added.seasonNumber, season)
+                    XCTAssertEqual(added.episodeNumber, episode)
+                    XCTAssertEqual(added.showID, show)
+                    XCTAssertTrue(rows.allSatisfy { $0.showID == show && $0.showYear == 2024 })
+                    let after = try await pool.read { try LibraryAutoDeleteState.load($0) }
+                    XCTAssertEqual(after.rules.first?.id, before.rules.first?.id)
+                    XCTAssertEqual(after.rules.first?.scope, before.rules.first?.scope)
+                    // Overlapping opposite-year files still do not inherit the
+                    // repaired identity regardless of the season or gap.
+                    let conflict = dir.appendingPathComponent("Example.Show.2024." + String(format: "S%02dE%02d.mkv", season, episode))
+                    try video(conflict, size: 1_130_000)
+                    _ = try await store.scan()
+                    let conflicting = try await store.indexedVideos()
+                    XCTAssertEqual(conflicting.count, 4)
+                    XCTAssertTrue(conflicting.filter { !$0.relativePath.hasSuffix(conflict.lastPathComponent) }.allSatisfy { $0.showID == show })
+                    XCTAssertNotEqual(conflicting.first { $0.relativePath.hasSuffix(conflict.lastPathComponent) }?.showID, show)
+                }
+            }
+        }
+    }
+
     func testSecondYearlessAlternateEncodeKeepsDatedShow() async throws {
         for incremental in [false, true] {
             for enrolled in [false, true] {
