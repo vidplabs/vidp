@@ -251,7 +251,11 @@ enum LibraryLocalGroupingStore {
             guard colocated.count == 1, let (source, sourceRows) = colocated.first,
                   let year: Int = source["year"], (source["safe"] as Bool),
                   (source["local_group_key"] as String) == unknownKey + String(year),
-                  (target["year"] as Int?).map({ $0 == year }) ?? true,
+                  // A yearless key can carry a previously inferred display
+                  // year. Only replace it when all current witnesses agree
+                  // and the show has no protected external metadata.
+                  ((target["year"] as Int?).map({ $0 == year }) ?? true)
+                    || (target["has_no_external_metadata"] as Bool),
                   let incoming = witnesses(sourceRows, expectedScope: directory),
                   incoming.contains(where: { $0.year == year }),
                   incoming.allSatisfy({ $0.year == nil || $0.year == year }),
@@ -284,7 +288,10 @@ enum LibraryLocalGroupingStore {
                 try db.execute(sql: "UPDATE item SET show_id = ? WHERE id = ? AND show_id = ?",
                                arguments: [survivorID, episode.itemID, donorID])
             }
-            try db.execute(sql: "UPDATE show SET year = coalesce(year, ?) WHERE id = ?",
+            // The dated survivor already has this year. For the yearless
+            // survivor the current, complete evidence can supersede a stale
+            // inferred year; its stable identity and rule key stay unchanged.
+            try db.execute(sql: "UPDATE show SET year = ? WHERE id = ?",
                            arguments: [year, survivorID])
             changed = true
         }
