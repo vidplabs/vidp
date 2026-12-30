@@ -79,6 +79,11 @@ enum LibraryScanIndex {
         let revision = try observationRevision ?? LibraryPlaybackStore.nextObservationRevision(in: db)
         let timestamp = now.timeIntervalSince1970
         let inferenceYear = LibraryInferenceYear.year(at: now)
+        let existingShowIDs = Set(try Int64.fetchAll(db, sql: "SELECT id FROM show"))
+        let priorShowsByMediaID = Dictionary(uniqueKeysWithValues: try Row.fetchAll(db, sql: """
+            SELECT m.id AS media_id, i.show_id FROM media_file m JOIN item i ON i.id = m.item_id
+            WHERE i.show_id IS NOT NULL
+            """).map { ($0["media_id"] as Int64, $0["show_id"] as Int64) })
         let removalGuards = Set(try Data.fetchAll(db, sql: "SELECT path_hash FROM permanent_removal_path_epoch WHERE revision > ?", arguments: [revision]))
         var report = Report()
         var available: [Input] = []
@@ -649,6 +654,18 @@ enum LibraryScanIndex {
             }
             try purgeMediaRows(purge, in: db)
         }
+        var regroupedSiblings = false
+        if fullyObserved && !scanned.isEmpty {
+            let verified = Set(reconcilable.map {
+                LibraryLocalGroupingStore.SiblingObservation(folderID: $0.root.id, relativePath: $0.file.path)
+            })
+            let unverified = Set(listed.map {
+                LibraryLocalGroupingStore.SiblingObservation(folderID: $0.root.id, relativePath: $0.file.path)
+            }).subtracting(verified)
+            regroupedSiblings = try LibraryLocalGroupingStore.reconcileSiblingYears(
+                observed: verified, unverified: unverified, existingShowIDs: existingShowIDs,
+                priorShowsByMediaID: priorShowsByMediaID, in: db)
+        }
         for id in scanned {
             try db.execute(sql: "UPDATE library_folder SET last_scan_at = ? WHERE id = ?", arguments: [timestamp, id])
         }
@@ -665,7 +682,7 @@ enum LibraryScanIndex {
                 OR EXISTS(SELECT 1 FROM item WHERE user_visibility_updated_at IS NOT NULL)
                 OR EXISTS(SELECT 1 FROM show WHERE user_visibility_updated_at IS NOT NULL)
             """) == true
-        if hasVisibilityDecision {
+        if hasVisibilityDecision || regroupedSiblings {
             try LibrarySchema.rebuildSearchIndex(in: db)
         }
         return report
