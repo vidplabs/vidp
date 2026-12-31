@@ -222,6 +222,80 @@ final class LibraryV2BrowseTests: XCTestCase {
     }
 
     @MainActor
+    func testSearchScrollSurvivesSameQueryWatchedRefresh() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("QA Movies")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for index in 1...36 {
+            try Data(repeating: UInt8(index), count: 1_100_000 + index)
+                .write(to: folder.appendingPathComponent("QA Film \(index) (2024).mkv"))
+        }
+        let store = LibraryFolderStore(databaseURL: root.appendingPathComponent("Library.sqlite"))
+        try await store.add(folder)
+        _ = try await store.scan()
+        let indexed = try await store.indexedVideos()
+        XCTAssertEqual(indexed.count, 36)
+        let scanner = LibraryScanActions(store: store)
+        let shell = LibraryWindowShellView(playerContainer: NSView(), scanner: scanner,
+            startLocation: .library, initialDestination: .search, initialSearchQuery: "QA Film") { _ in
+                XCTFail("Search fixture cannot play")
+            }
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: LibraryHomeLayout.windowSize),
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = shell
+        window.alphaValue = 0
+        window.orderBack(nil)
+        defer { window.close() }
+
+        func resultScroll(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, scroll.bounds.width > 350,
+               let document = scroll.documentView, document.bounds.height > scroll.contentView.bounds.height + 300 {
+                return scroll
+            }
+            return view.subviews.lazy.compactMap { resultScroll(in: $0) }.first
+        }
+        func settle() async throws {
+            try await Task.sleep(for: .milliseconds(40))
+            window.layoutIfNeeded()
+            shell.layoutSubtreeIfNeeded()
+        }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while resultScroll(in: shell) == nil && ContinuousClock.now < deadline { try await settle() }
+        let initial = try XCTUnwrap(resultScroll(in: shell))
+        for _ in 0..<4 { try await settle() }
+        let document = try XCTUnwrap(initial.documentView)
+        let clip = initial.contentView
+        let origin = clip.bounds.origin
+        clip.scroll(to: CGPoint(x: origin.x, y: origin.y + (document.isFlipped ? 400 : -400)))
+        initial.reflectScrolledClipView(clip)
+        for _ in 0..<4 { try await settle() }
+        let scrolledY = clip.bounds.minY
+        XCTAssertGreaterThan(abs(scrolledY - origin.y), 150)
+        try await store.setWatched([indexed[20].id], watched: true)
+        scanner.publishLibraryItemChange()
+        for _ in 0..<20 { try await settle() }
+        let refreshed = try XCTUnwrap(resultScroll(in: shell))
+        XCTAssertTrue(refreshed === initial, "Same-query refresh must keep the native result scroller mounted")
+        XCTAssertEqual(refreshed.contentView.bounds.minY, scrolledY, accuracy: 2, "Watched refresh must preserve the visible scroll position")
+
+        let suiteName = "Vidp.SearchScroll." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let session = LibraryPlaybackSession(defaults: defaults, databaseURL: root.appendingPathComponent("Library.sqlite"))
+        let priorPlaybackRevision = scanner.playbackRevision
+        scanner.reloadAfterPlayback(using: session)
+        let playbackDeadline = ContinuousClock.now + .seconds(5)
+        while scanner.playbackRevision == priorPlaybackRevision && ContinuousClock.now < playbackDeadline { try await settle() }
+        XCTAssertGreaterThan(scanner.playbackRevision, priorPlaybackRevision)
+        for _ in 0..<20 { try await settle() }
+        let afterPlayback = try XCTUnwrap(resultScroll(in: shell))
+        XCTAssertTrue(afterPlayback === initial, "Playback-only refresh must also keep the result scroller mounted")
+        XCTAssertEqual(afterPlayback.contentView.bounds.minY, scrolledY, accuracy: 2)
+    }
+
+    @MainActor
     func testSingleCharacterSearchDoesNotExpandWindow() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let folder = root.appendingPathComponent("QA Media")

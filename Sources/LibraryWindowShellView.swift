@@ -310,6 +310,8 @@ private struct LibraryShellContent: View {
     @State private var refreshGeneration = UUID()
     @State private var playbackRequestTask: Task<Void, Never>?
     @State private var query = ""
+    @State private var searchSnapshot = UUID()
+    @State private var searchResult: SearchResult?
     @State private var titleFilter = LibraryTitleFilter()
     @State private var titleFilterFocused = false
     @State private var selectedGenre: String?
@@ -383,6 +385,40 @@ private struct LibraryShellContent: View {
         let scan: Int
         let playback: Int
         let detail: LibraryDetailDestination?
+    }
+
+    private struct SearchKey: Equatable {
+        let query: String
+        let revision: Int
+        let snapshot: UUID
+    }
+    private struct SearchResult {
+        let key: SearchKey
+        let ids: Set<Int64>
+    }
+    private var activeSearchKey: SearchKey? {
+        guard navigation.destination == .search, navigation.detail == nil, !searchQuery.isEmpty else { return nil }
+        return SearchKey(query: searchQuery, revision: scanner.revision, snapshot: searchSnapshot)
+    }
+    private var currentSearchIDs: Set<Int64>? {
+        // A same-query database refresh must not unmount the results scroller.
+        // The cached IDs still intersect the latest eligible browse projection;
+        // deleted/hidden rows cannot survive that intersection. A different
+        // query never reuses the preceding query's result.
+        guard let key = activeSearchKey, searchResult?.key.query == key.query else { return nil }
+        return searchResult?.ids
+    }
+    private func loadSearch(_ key: SearchKey?) async {
+        guard let key else { return }
+        do {
+            let ids = try await scanner.store.searchMediaIDs(matching: key.query)
+            guard !Task.isCancelled, activeSearchKey == key else { return }
+            searchResult = SearchResult(key: key, ids: ids)
+        } catch {
+            guard !Task.isCancelled, activeSearchKey == key else { return }
+            searchResult = SearchResult(key: key, ids: [])
+            errorMessage = error.localizedDescription
+        }
     }
 
     private enum Sort: String, CaseIterable { case recent = "Date Added", title = "Title", year = "Release Year" }
@@ -493,6 +529,7 @@ private struct LibraryShellContent: View {
         // The native split view extends into the title bar; clipping this stack
         // would cut off that region, including the first sidebar rows.
         .task(id: RefreshKey(scan: scanner.revision, playback: scanner.playbackRevision, detail: navigation.detail)) { await refresh() }
+        .task(id: activeSearchKey) { await loadSearch(activeSearchKey) }
         .onChange(of: homeRequest.generation) { _, _ in
             if let destination = homeRequest.destination {
                 selectDestination(destination)
@@ -657,6 +694,9 @@ private struct LibraryShellContent: View {
             if navigation.destination == .search {
                 if searchQuery.isEmpty {
                     Spacer(minLength: 0)
+                } else if currentSearchIDs == nil {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityLabel("Searching Library")
                 } else if visibleEntries.isEmpty {
                     LibraryV2BrowseEmptyState(title: LibraryV2BrowsePresentation.noResultsTitle(query: searchQuery),
                                                symbol: "magnifyingglass",
@@ -740,7 +780,7 @@ private struct LibraryShellContent: View {
                     .tracking(LibraryHeadingTypography.tabTracking)
                     .foregroundStyle(LibraryHeadingTypography.color)
                     .accessibilityAddTraits(.isHeader)
-                if !searchQuery.isEmpty {
+                if !searchQuery.isEmpty && currentSearchIDs != nil {
                     Text(LibraryV2BrowsePresentation.matchCount(matchCount))
                         .font(.system(size: 12))
                         .monospacedDigit()
@@ -1108,8 +1148,7 @@ private struct LibraryShellContent: View {
     }
 
     private var displayedVideos: [LibraryFolderStore.IndexedVideo] {
-        let search = searchQuery
-        let folderNamesByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.name) })
+        let searchIDs = currentSearchIDs ?? []
         let filtered = videos.filter { video in
             switch navigation.destination {
             case .home, .recentlyAdded: true
@@ -1121,8 +1160,7 @@ private struct LibraryShellContent: View {
             case .needsReview: video.needsReview
             case .folder(let id): video.folderID == id
             case .search:
-                LibraryV2BrowsePresentation.matches(query: search, title: video.title, showTitle: video.showTitle,
-                                                    relativePath: video.relativePath, folderName: folderNamesByID[video.folderID])
+                searchIDs.contains(video.id)
             }
         }
         switch sort {
@@ -1627,6 +1665,7 @@ private struct LibraryShellContent: View {
             folders = updatedFolders
             let projection = LibraryItemRows(rows)
             indexedRows = projection
+            searchSnapshot = UUID()
             if let panel = itemInfoWindow, let info = openItemInfo, info.isActive(in: panel) {
                 if info === requestedInfo || info.retainedVideoID == requestedInfo?.retainedVideoID {
                     infoProbeTask?.cancel()
