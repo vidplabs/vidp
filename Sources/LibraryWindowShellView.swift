@@ -401,7 +401,11 @@ private struct LibraryShellContent: View {
         return SearchKey(query: searchQuery, revision: scanner.revision, snapshot: searchSnapshot)
     }
     private var currentSearchIDs: Set<Int64>? {
-        guard let key = activeSearchKey, searchResult?.key == key else { return nil }
+        // A same-query database refresh must not unmount the results scroller.
+        // The cached IDs still intersect the latest eligible browse projection;
+        // deleted/hidden rows cannot survive that intersection. A different
+        // query never reuses the preceding query's result.
+        guard let key = activeSearchKey, searchResult?.key.query == key.query else { return nil }
         return searchResult?.ids
     }
     private func loadSearch(_ key: SearchKey?) async {
