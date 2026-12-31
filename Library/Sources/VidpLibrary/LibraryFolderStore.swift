@@ -426,6 +426,14 @@ public actor LibraryFolderStore {
     /// may retain its missing rows during scanner grace. The Library shell
     /// also requests complete show members in this same index snapshot for
     /// whole-show metadata and consent, never for additional browse cards.
+    /// Global search returns exact registered media IDs, never raw FTS row IDs.
+    /// The current browse projection independently decides which cards can render.
+    public func searchMediaIDs(matching query: String) async throws -> Set<Int64> {
+        try await pool().read { db in
+            try LibrarySearchStore.mediaIDs(matching: query, in: db)
+        }
+    }
+
     public func indexedVideos(includingMissingFor scope: DetailScope? = nil,
                               includingMissingShowMembers: Bool = false,
                               retainingInfoVideoID: Int64? = nil) async throws -> [IndexedVideo] {

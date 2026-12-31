@@ -317,6 +317,11 @@ final class LibraryDiskActionsTests: XCTestCase {
             XCTAssertEqual(try Int64.fetchAll(connection, sql: "SELECT rowid FROM search_fts WHERE search_fts MATCH 'SurvivorUnique'"), [itemID])
         }
 
+        let deletedSearch = try await f.store.searchMediaIDs(matching: "DeadUnique")
+        let survivingSearch = try await f.store.searchMediaIDs(matching: "SurvivorUnique")
+        XCTAssertTrue(deletedSearch.isEmpty)
+        XCTAssertEqual(survivingSearch, [linked.id])
+
         // Purging the last linked file removes the shared title and all
         // remaining filename terms as well, without touching the Trash file.
         let remaining = try await f.store.indexedVideos()
@@ -341,12 +346,16 @@ final class LibraryDiskActionsTests: XCTestCase {
             try LibrarySchema.rebuildSearchIndex(in: connection)
             XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM search_fts WHERE search_fts MATCH 'ExternalUnique'"), 1)
         }
+        let beforeSearch = try await f.store.searchMediaIDs(matching: "ExternalUnique")
+        XCTAssertEqual(beforeSearch.count, 1)
         try FileManager.default.removeItem(at: f.paths[0])
         _ = try await f.store.scan()
         try await db.read { connection in
             XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM media_file"), 0)
             XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT count(*) FROM search_fts WHERE search_fts MATCH 'ExternalUnique'"), 0)
         }
+        let afterSearch = try await f.store.searchMediaIDs(matching: "ExternalUnique")
+        XCTAssertTrue(afterSearch.isEmpty)
     }
 
     func testTrashUndoExpiryPurgesHistoryAndPendingButLeavesTrashFileAndLinkedCopy() async throws {
