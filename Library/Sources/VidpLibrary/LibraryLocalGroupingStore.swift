@@ -451,6 +451,29 @@ enum LibraryLocalGroupingStore {
             .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 
+    /// The pre-override writer kept its original parse and inference context.
+    /// Recover only a single numbered episode with the same saved parser
+    /// evidence, not a title guess from a currently classified Other file.
+    static func legacyEpisodeIdentity(parsed: String, context: String) -> (key: String, titlePrefix: String, year: Int?, season: Int, episode: Int)? {
+        guard let stored = try? JSONDecoder().decode(StoredEpisodeIdentity.self, from: Data(parsed.utf8)),
+              let season = stored.season, season > 0, stored.episodes.count == 1,
+              let episode = stored.episodes.first, episode > 0 else { return nil }
+        let fields = context.components(separatedBy: "\\u{0}")
+        guard fields.count == 5, let inferenceYear = Int(fields[1]),
+              let hint = LibraryLocalGrouping.Hint(rawValue: fields[2]), hint == .mixed || hint == .tv else { return nil }
+        let components = fields[4].split(separator: "/").map(String.init)
+        guard let filename = components.last else { return nil }
+        let inferred = LibraryInferenceYear.$snapshot.withValue(inferenceYear) {
+            LibraryLocalGrouping.classify(filename: filename, folders: [fields[3]] + components.dropLast(), hint: hint)
+        }
+        let title = normalizedTitle(stored.title)
+        guard !title.isEmpty, inferred.kind == .episode, normalizedTitle(inferred.name.title) == title,
+              inferred.name.year == stored.year, inferred.name.season == season,
+              inferred.name.episodes == [episode] else { return nil }
+        let prefix = title + "\\u{0}"
+        return (prefix + (stored.year.map(String.init) ?? ""), prefix, stored.year, season, episode)
+    }
+
     // A repaired show keeps its key for durable rule identity. A later
     // assignment through that key must not bypass cross-year overlap checks.
     // Same-year alternate encodes retain the existing grouping behavior.

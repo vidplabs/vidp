@@ -62,6 +62,43 @@ final class LibraryDiskActionsTests: XCTestCase {
         try XCTUnwrap(fixture.rows.first { $0.relativePath.hasSuffix(file.lastPathComponent) })
     }
 
+    func testLastEpisodeTrashExpiresRuleOnlyAfterUndoAndNeverDeletesFolder() async throws {
+        let f = try await fixture(["QA Show/QA Show S01E01.mkv"])
+        let video = f.rows[0]
+        try await f.store.setAutoDeleteMasterEnabled(true)
+        let candidate = try await f.store.autoDeleteCandidate(path: f.paths[0].path)
+        try await f.store.enableAutoDelete(XCTUnwrap(candidate))
+        let plan = try await f.store.prepareDiskRemoval(.video(video.id), expected: [video], folderPaths: f.folders)
+        let trashed = try await f.store.removeDiskFiles(plan, action: .trash)
+        let receipt = try XCTUnwrap(trashed.trashReceipts.first)
+        let before = try await f.store.autoDeleteEntries()
+        XCTAssertFalse(before.isEmpty)
+        _ = try await f.store.expireTrashUndo([receipt])
+        let after = try await f.store.autoDeleteEntries()
+        XCTAssertTrue(after.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.paths[0].deletingLastPathComponent().path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: receipt.trashedURL.path))
+    }
+
+    func testEmptyFolderCleanupRefusesRegisteredChildOrAncestorAndChangedIdentity() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let child = root.appendingPathComponent("Episode Folder")
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        let identity = try LibraryDiskPath.directoryIdentity(child)
+        let relative = "Episode Folder/Example S01E01.mp4"
+        for registered in [child.path, child.appendingPathComponent("Later Root").path] {
+            try LibraryDiskPath.removeEmptyAutoDeleteParent(base: root, relative: relative, expectedParent: identity, registeredRoots: [root.path, registered])
+            XCTAssertTrue(FileManager.default.fileExists(atPath: child.path))
+        }
+        let old = root.appendingPathComponent("Old Folder")
+        try FileManager.default.moveItem(at: child, to: old)
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        try LibraryDiskPath.removeEmptyAutoDeleteParent(base: root, relative: relative, expectedParent: identity, registeredRoots: [root.path])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: child.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.path))
+    }
+
     func testExactMovieTrashPreservesLinkedCopyAndHistoryThenUndoRestoresExactFile() async throws {
         let f = try await fixture(["QA Movie (2024).mkv", "Versions/QA Movie (2024).mp4"])
         let original = try row(f, file: f.paths[0]), linked = try row(f, file: f.paths[1])

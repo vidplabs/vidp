@@ -186,6 +186,41 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         let mediaID: Int64
         let season: Int?
         let episode: Int?
+        // Optional for decoding old records that did not prove an association.
+        var overrideGroup: String? = nil
+        var addedAt: Double? = nil
+        var fingerprint: Data? = nil
+        var resourceID: Data? = nil
+
+        private static func isRetiredPath(_ path: String) -> Bool {
+            path.split(separator: "/").contains(".vidp-retired")
+        }
+
+        func hasSurvivingEvidence(in db: Database, allowDisplacedHistory: Bool = false) throws -> Bool {
+            guard let overrideGroup, let addedAt,
+                  let row = try Row.fetchOne(db, sql: """
+                    SELECT m.added_at, m.fingerprint, m.file_resource_id, m.folder_id, m.rel_path,
+                           m.playback_detached, m.detached_displaced, i.user_other_override, i.user_other_override_group
+                    FROM media_file m JOIN item i ON i.id = m.item_id WHERE m.id = ?
+                    """, arguments: [mediaID]),
+                  !Self.isRetiredPath(row["rel_path"]),
+                  allowDisplacedHistory || !(row["detached_displaced"] as Bool),
+                  (row["added_at"] as Double) == addedAt,
+                  (row["fingerprint"] as Data?) == fingerprint,
+                  (row["file_resource_id"] as Data?) == resourceID else { return false }
+            // A reset performed outside a registered folder cannot re-infer
+            // the episode yet. Direct playback may have converted a detached
+            // record to standalone history, but its original classification
+            // association still has the same media ID, creation time, and
+            // file evidence. Retain that association until regrouping; the
+            // displacement guard above distinguishes confirmed loss from
+            // uncertainty, independently of the playback bookkeeping flag.
+            if row["user_other_override"] as Bool {
+                return (row["user_other_override_group"] as String?) == overrideGroup
+            }
+            return (row["folder_id"] as Int64?) == nil
+                && ((row["playback_detached"] as Bool) || fingerprint != nil)
+        }
     }
     struct Suppression: Codable, Equatable, Sendable {
         let ruleID: String
@@ -324,14 +359,18 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
     /// Local numeric row IDs can be recycled when an older build drops an
     /// orphaned show. Enrollment belongs to the exact stable grouping key or
     /// provider identity, never whichever show now occupies that row ID.
-    private static func stableSeriesRow(_ scope: LibraryAutoDeleteScope, in db: Database) throws -> Row? {
+    private static func stableSeriesRows(_ scope: LibraryAutoDeleteScope, in db: Database) throws -> [Row] {
         guard scope.isSeries,
               scope.localKey.map({ !$0.isEmpty }) == true
-                || (scope.provider.map({ !$0.isEmpty }) == true && scope.providerID.map({ !$0.isEmpty }) == true) else { return nil }
-        let matches = try Row.fetchAll(db, sql: """
+                || (scope.provider.map({ !$0.isEmpty }) == true && scope.providerID.map({ !$0.isEmpty }) == true) else { return [] }
+        return try Row.fetchAll(db, sql: """
             SELECT id, title, local_group_key, provider, provider_id FROM show
             WHERE local_group_key IS ? AND provider IS ? AND provider_id IS ?
             """, arguments: [scope.localKey, scope.provider, scope.providerID])
+    }
+
+    private static func stableSeriesRow(_ scope: LibraryAutoDeleteScope, in db: Database) throws -> Row? {
+        let matches = try stableSeriesRows(scope, in: db)
         return matches.count == 1 ? matches.first : nil
     }
 
@@ -394,6 +433,162 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         try !enrolledSeriesRuleIDs(forShowID: id, in: db).isEmpty
     }
 
+    /// The v18 migration runs before a new scan can attach old consent to a
+    /// download. An older explicit Other override retained its original
+    /// stored parser evidence, but not the rule association. Recover only
+    /// uniquely matching canonical local keys; never guess a provider ID,
+    /// a repurposed/suffixed grouping key or an ambiguous yearless identity.
+    static func recoverLegacyClassificationAssociations(in db: Database) throws {
+        guard var state = try? load(db), state.configuration.enabled else { return }
+        let previous = state
+        let rules = state.rules.filter { $0.scope.isSeries && $0.scope.provider == nil && $0.scope.providerID == nil }
+        guard !rules.isEmpty else { return }
+        let shows = try Row.fetchAll(db, sql: "SELECT local_group_key, year FROM show WHERE local_group_key IS NOT NULL")
+        let rows = try Row.fetchAll(db, sql: """
+            SELECT m.id, m.added_at, m.fingerprint, m.file_resource_id, m.parsed, m.local_grouping_context,
+                   i.user_other_override_group
+            FROM media_file m JOIN item i ON i.id = m.item_id
+            WHERE i.kind = 'other' AND i.user_other_override = 1 AND i.user_other_override_group IS NOT NULL
+              AND m.parsed IS NOT NULL AND m.local_grouping_context IS NOT NULL AND m.fingerprint IS NOT NULL
+              AND instr('/' || m.rel_path || '/', '/.vidp-retired/') = 0
+            """)
+        for row in rows {
+            let mediaID: Int64 = row["id"]
+            guard !(state.classificationBlocks ?? [:]).values.contains(where: { $0.contains(where: { $0.mediaID == mediaID }) }),
+                  let identity = LibraryLocalGroupingStore.legacyEpisodeIdentity(parsed: row["parsed"], context: row["local_grouping_context"]) else { continue }
+            let candidates = rules.filter { $0.scope.localKey == identity.key }
+            guard candidates.count == 1, let rule = candidates.first else { continue }
+            let competingShow = shows.contains { show in
+                let key: String = show["local_group_key"], year: Int? = show["year"]
+                guard key.hasPrefix(identity.titlePrefix) else { return false }
+                if key == identity.key { return year != identity.year }
+                return identity.year == nil || year == nil || year == identity.year || key.hasPrefix(identity.key + "\\u{0}")
+            }
+            let competingRule = rules.contains { other in
+                guard let key = other.scope.localKey, key != identity.key, key.hasPrefix(identity.titlePrefix) else { return false }
+                return identity.year == nil || key == identity.titlePrefix || key.hasPrefix(identity.titlePrefix + "\\u{0}") || key.hasPrefix(identity.key + "\\u{0}")
+            }
+            guard !competingShow, !competingRule else { continue }
+            if state.classificationBlocks == nil { state.classificationBlocks = [:] }
+            state.classificationBlocks?[rule.id, default: []].insert(.init(mediaID: mediaID,
+                season: identity.season, episode: identity.episode, overrideGroup: row["user_other_override_group"],
+                addedAt: row["added_at"], fingerprint: row["fingerprint"], resourceID: row["file_resource_id"]))
+        }
+        if state != previous { state.eligibilityInvalidation = UUID(); try state.save(db) }
+    }
+
+    // Capture the original association before verified move reconciliation
+    // can absorb aliases or temporarily retire an occupied source pathname.
+    static func classificationEvidenceForVerifiedMove(mediaIDs: Set<Int64>, in db: Database)
+        throws -> [String: Set<ClassificationBlock>] {
+        guard !mediaIDs.isEmpty, let state = try? load(db),
+              let blocks = state.classificationBlocks else { return [:] }
+        var evidence: [String: Set<ClassificationBlock>] = [:]
+        for (ruleID, entries) in blocks {
+            let verified = try entries.filter {
+                guard mediaIDs.contains($0.mediaID) else { return false }
+                return try $0.hasSurvivingEvidence(in: db, allowDisplacedHistory: true)
+            }
+            if !verified.isEmpty { evidence[ruleID] = verified }
+        }
+        return evidence
+    }
+
+    // Overlapping registrations and standalone imports can represent the
+    // same physical pathname with separate media IDs. Transfer an existing
+    // classification association only when the stored observations agree
+    // and there is no conflicting volume or resource identity.
+    static func classificationEvidenceForSamePathAlias(from source: Int64, into target: Int64, in db: Database)
+        throws -> [String: Set<ClassificationBlock>] {
+        guard source != target, try Bool.fetchOne(db, sql: """
+            WITH observations AS (
+                SELECT m.id, m.fingerprint, m.size, m.mtime, m.file_resource_id,
+                    coalesce(f.volume_uuid, m.detached_volume_uuid) AS volume,
+                    CASE WHEN m.folder_id IS NULL THEN m.rel_path
+                         ELSE rtrim(f.last_known_path, '/') || '/' || m.rel_path END AS path
+                FROM media_file m LEFT JOIN library_folder f ON f.id = m.folder_id
+                WHERE m.id IN (?, ?)
+            )
+            SELECT EXISTS(SELECT 1 FROM observations a JOIN observations b ON a.id != b.id
+                WHERE a.path=b.path AND a.fingerprint=b.fingerprint AND a.size=b.size AND a.mtime=b.mtime
+                  AND (a.volume IS NULL OR b.volume IS NULL OR a.volume=b.volume)
+                  AND (a.file_resource_id IS NULL OR b.file_resource_id IS NULL OR a.file_resource_id=b.file_resource_id))
+            """, arguments: [source, target]) == true else { return [:] }
+        return try classificationEvidenceForVerifiedMove(mediaIDs: [source], in: db)
+    }
+
+    // Only preserve an already-proven association after reconciliation; the
+    // destination must retain that exact override group and file fingerprint.
+    static func refreshClassificationAfterVerifiedMove(_ evidence: [String: Set<ClassificationBlock>],
+                                                        mediaID: Int64, in db: Database) throws {
+        guard !evidence.isEmpty, var state = try? load(db),
+              let row = try Row.fetchOne(db, sql: """
+                SELECT m.added_at, m.fingerprint, m.file_resource_id, i.user_other_override_group
+                FROM media_file m JOIN item i ON i.id = m.item_id
+                WHERE m.id = ? AND i.user_other_override = 1
+                """, arguments: [mediaID]) else { return }
+        let previous = state
+        for (ruleID, verified) in evidence {
+            guard var entries = state.classificationBlocks?[ruleID] else { continue }
+            for block in verified where entries.contains(block) {
+                guard let fingerprint = block.fingerprint, (row["fingerprint"] as Data?) == fingerprint,
+                      let group = block.overrideGroup, (row["user_other_override_group"] as String?) == group else { continue }
+                let moved = ClassificationBlock(mediaID: mediaID, season: block.season, episode: block.episode,
+                    overrideGroup: group, addedAt: row["added_at"], fingerprint: fingerprint, resourceID: row["file_resource_id"])
+                guard try moved.hasSurvivingEvidence(in: db) else { continue }
+                entries.remove(block)
+                entries.insert(moved)
+            }
+            state.classificationBlocks?[ruleID] = entries
+        }
+        if state != previous {
+            state.eligibilityInvalidation = UUID()
+            try state.save(db)
+        }
+    }
+
+    /// Called after confirmed file purges (and once during upgrade for legacy
+    /// empty enrollments). Retain rules while any indexed version survives,
+    /// including offline, hidden, ignored and detached rows. A grouping repair
+    /// or partial scan alone is not a confirmed deletion.
+    static func expireEmptySeriesRules(in db: Database, affectedShowIDs: Set<Int64>? = nil,
+                                       affectedRuleIDs: Set<String> = []) throws {
+        if affectedShowIDs?.isEmpty == true, affectedRuleIDs.isEmpty { return }
+        try repairSeriesBindings(in: db)
+        guard var state = try? load(db), state.configuration.enabled else { return }
+        let previous = state
+        for rule in previous.rules where rule.scope.isSeries {
+            let matches = try stableSeriesRows(rule.scope, in: db)
+            let ids = matches.map { $0["id"] as Int64 }
+            guard affectedShowIDs == nil || affectedRuleIDs.contains(rule.id)
+                    || ids.contains(where: { affectedShowIDs?.contains($0) == true }) else { continue }
+            // A missing stable show is not an ambiguous match. In particular
+            // old orphan purges can leave no show at all; never let such an
+            // authorization attach to a newly downloaded episode. If more
+            // than one row matches, preserve existing physical evidence
+            // without reattaching to any one of the ambiguous identities.
+            var retainedEpisode = false
+            for id in ids {
+                if try Bool.fetchOne(db, sql: """
+                    SELECT EXISTS(SELECT 1 FROM item i JOIN media_file m ON m.item_id = i.id
+                                  WHERE i.show_id = ? AND m.detached_displaced = 0
+                                    AND instr('/' || m.rel_path || '/', '/.vidp-retired/') = 0)
+                    """, arguments: [id]) == true {
+                    retainedEpisode = true
+                    break
+                }
+            }
+            guard !retainedEpisode else { continue }
+            let blocks = previous.classificationBlocks?[rule.id] ?? []
+            guard try !blocks.contains(where: { try $0.hasSurvivingEvidence(in: db) }) else { continue }
+            state.disable(rule.id)
+        }
+        if state != previous {
+            state.eligibilityInvalidation = UUID()
+            try state.save(db)
+        }
+    }
+
     static func purgeUnenrolledOrphanLocalShows(in db: Database) throws {
         try repairSeriesBindings(in: db)
         guard let state = try? load(db) else { return }
@@ -407,12 +602,24 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         }
     }
 
-    mutating func forgetDeleted(mediaIDs: Set<Int64>, removedRuleIDs: Set<String>) {
+    @discardableResult
+    mutating func forgetDeleted(mediaIDs: Set<Int64>, removedRuleIDs: Set<String>) -> Set<String> {
         for rule in rules.filter({ rule in
             rule.movieProof.map { mediaIDs.contains($0.mediaID) } == true || removedRuleIDs.contains(rule.id)
         }) { disable(rule.id) }
         suppressions.removeAll { mediaIDs.contains($0.proof.mediaID) }
         pending.removeAll { mediaIDs.contains($0.eligibility.proof.mediaID) }
+        var affected: Set<String> = []
+        if let blocks = classificationBlocks {
+            var remaining: [String: Set<ClassificationBlock>] = [:]
+            for (ruleID, entries) in blocks {
+                let retained = entries.filter { !mediaIDs.contains($0.mediaID) }
+                if retained.count != entries.count { affected.insert(ruleID) }
+                if !retained.isEmpty { remaining[ruleID] = retained }
+            }
+            classificationBlocks = remaining.isEmpty ? nil : remaining
+        }
+        return affected
     }
 
     func entries() -> [LibraryAutoDeleteEntry] {

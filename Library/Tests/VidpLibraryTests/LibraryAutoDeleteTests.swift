@@ -400,17 +400,923 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertEqual(try state(db).pending.first { $0.eligibility.episode == 3 }?.due, third.due)
         try await mark(reopened, [additions[1]], at: completion.addingTimeInterval(40))
         XCTAssertEqual(try state(db).pending.compactMap { $0.eligibility.episode }, [1, 2, 3, 4, 5])
-        for _ in 1...5 {
+        for remaining in (0...4).reversed() {
             let result = try await reopened.processAutoDeleteDue(now: completion.addingTimeInterval(4000))
             XCTAssertEqual(result.deletedPaths.count, 1)
+            XCTAssertEqual(try state(db).rules.count, remaining > 0 ? 1 : 0)
         }
-        XCTAssertEqual(try state(db).rules.count, 1)
+        XCTAssertTrue(try state(db).pending.isEmpty)
+        XCTAssertNil(try state(db).deletedEpisodes)
+        let seasonFolder = files[0].deletingLastPathComponent()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: seasonFolder.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: seasonFolder.deletingLastPathComponent().path), "Do not prune ancestor folders")
+        let entries = try await reopened.autoDeleteEntries()
+        XCTAssertTrue(entries.isEmpty)
+        let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        try await database.pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM show"), 0)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM item"), 0)
+        }
         _ = try await reopened.scan()
         let sixth = files[0].deletingLastPathComponent().appendingPathComponent("QA Show S01E06.mkv")
+        try FileManager.default.createDirectory(at: sixth.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(repeating: 0x73, count: 1_100_111).write(to: sixth)
         _ = try await reopened.scan()
         try await mark(reopened, [sixth], at: completion.addingTimeInterval(5000))
+        let fresh = try await candidate(reopened, sixth)
+        XCTAssertFalse(fresh.enabled, "A newly downloaded episode after the last deletion requires fresh consent")
+        XCTAssertTrue(try state(db).pending.isEmpty)
+        try await reopened.enableAutoDelete(fresh, now: completion.addingTimeInterval(5000))
         XCTAssertEqual(try state(db).pending.compactMap { $0.eligibility.episode }, [6])
+    }
+
+    func testFolderCleanupWaitsForDurablePurgeAndRetriesWithoutTouchingOtherContent() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show/QA Show S01E01.mkv"])
+        let folder = files[0].deletingLastPathComponent()
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        try await mark(store, files, at: completion)
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            try db.execute(sql: "CREATE TRIGGER fixture_block_media_purge BEFORE DELETE ON media_file BEGIN SELECT RAISE(ABORT, 'fixture purge failure'); END")
+        }
+        let deleted = try await store.processAutoDeleteDue(now: completion.addingTimeInterval(3601))
+        XCTAssertEqual(deleted.deletedPaths.count, 1)
+        XCTAssertFalse(deleted.warnings.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files[0].path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path), "Do not remove the folder before database cleanup commits")
+        XCTAssertEqual(try state(db).rules.count, 1)
+        try await pool.write { db in try db.execute(sql: "DROP TRIGGER fixture_block_media_purge") }
+        _ = try await store.scan()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        XCTAssertTrue(try state(db).rules.isEmpty)
+    }
+
+    func testAutomaticCleanupProtectsRootAndFoldersContainingAnyOtherContent() async throws {
+        let (_, db, store, files) = try await fixture([
+            "Root Show S01E01.mkv", "Hidden Show/Hidden Show S01E01.mkv",
+            "Other Show/Other Show S01E01.mkv", "Empty Show/Empty Show S01E01.mkv"
+        ])
+        let hidden = files[1].deletingLastPathComponent().appendingPathComponent(".keep")
+        let nested = files[2].deletingLastPathComponent().appendingPathComponent("Empty Child")
+        try Data([9]).write(to: hidden)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        for file in files { try await store.enableAutoDelete(candidate(store, file), now: completion) }
+        try await mark(store, files, at: completion)
+        for _ in files {
+            let result = try await store.processAutoDeleteDue(now: completion.addingTimeInterval(3601))
+            XCTAssertEqual(result.deletedPaths.count, 1)
+            XCTAssertTrue(result.warnings.isEmpty)
+        }
+        XCTAssertTrue(try state(db).rules.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].deletingLastPathComponent().path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: hidden.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nested.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files[3].deletingLastPathComponent().path))
+    }
+
+    func testConfirmedExternalLastEpisodeAbsenceExpiresRuleButOfflineDoesNot() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show S01E01.mkv", "QA Show S01E02.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try XCTUnwrap(state(db).rules.first)
+        try FileManager.default.removeItem(at: files[0]); _ = try await store.scan()
+        XCTAssertEqual(try state(db).rules.map(\.id), [original.id])
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            let folder = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT id,last_known_path,bookmark,volume_uuid FROM library_folder"))
+            let root = LibraryScanRoot(id: folder["id"], url: files[1].deletingLastPathComponent(), volume: folder["volume_uuid"])
+            let offline = LibraryScanWalk.Result(root: root, reachable: false, complete: false, files: [])
+            _ = try LibraryScanIndex.apply([.init(result: offline, registeredPath: folder["last_known_path"], bookmark: folder["bookmark"])], in: db)
+            XCTAssertEqual(try LibraryAutoDeleteState.load(db).rules.map(\.id), [original.id])
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file"), 1)
+        }
+        _ = try await store.scan()
+        try FileManager.default.removeItem(at: files[1]); _ = try await store.scan()
+        XCTAssertTrue(try state(db).rules.isEmpty)
+        try await pool.read { db in XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM show"), 0) }
+    }
+
+    func testEmptyLegacyEnrollmentMigrationPreservesOfflineSeries() async throws {
+        let (_, db, store, files) = try await fixture(["Old Show S01E01.mkv", "Offline Show S01E01.mkv"])
+        for file in files { try await store.enableAutoDelete(candidate(store, file), now: completion) }
+        let old = try await candidate(store, files[0]), offline = try await candidate(store, files[1])
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            // Emulate the prior version after a confirmed last-episode deletion.
+            let oldShow = try XCTUnwrap(old.scope.showID)
+            try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [old.proof.mediaID])
+            try db.execute(sql: "DELETE FROM item WHERE show_id = ?", arguments: [oldShow])
+            try db.execute(sql: "DELETE FROM season WHERE show_id = ?", arguments: [oldShow])
+            try db.execute(sql: "UPDATE media_file SET state = 'offline' WHERE id = ?", arguments: [offline.proof.mediaID])
+            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'library-v18-expire-empty-series-rules'")
+        }
+        let upgraded = try state(db)
+        XCTAssertEqual(upgraded.rules.map(\.id), [try XCTUnwrap(offline.ruleID)])
+        let reopened = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        try await reopened.pool.read { db in
+            XCTAssertEqual(try String.fetchAll(db, sql: "SELECT title FROM show ORDER BY title"), ["Offline Show"])
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file WHERE state = 'offline'"), 1)
+        }
+    }
+
+    func testLegacyRuleWithoutShowCannotReattachToNewDownloadAfterUpgrade() async throws {
+        let (_, db, store, files) = try await fixture(["Gone Show S01E01.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try FileManager.default.removeItem(at: files[0])
+        try await pool.write { db in
+            // Old orphan cleanup removed the original show but left the rule.
+            try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [original.proof.mediaID])
+            try db.execute(sql: "DELETE FROM item WHERE show_id = ?", arguments: [original.scope.showID])
+            try db.execute(sql: "DELETE FROM season WHERE show_id = ?", arguments: [original.scope.showID])
+            try db.execute(sql: "DELETE FROM show WHERE id = ?", arguments: [original.scope.showID])
+            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'library-v18-expire-empty-series-rules'")
+        }
+        XCTAssertTrue(try state(db).rules.isEmpty)
+        let new = files[0].deletingLastPathComponent().appendingPathComponent("Gone Show S01E02.mkv")
+        try Data(repeating: 99, count: 1_100_111).write(to: new)
+        let upgraded = LibraryFolderStore(databaseURL: db)
+        _ = try await upgraded.scan()
+        let candidate = try await candidate(upgraded, new)
+        XCTAssertFalse(candidate.enabled)
+        try await mark(upgraded, [new], at: completion.addingTimeInterval(100))
+        XCTAssertTrue(try state(db).pending.isEmpty)
+    }
+
+    func testClassifiedEpisodePreservesRuleWhenOtherEpisodeIsPurged() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show S01E01.mkv", "QA Show S01E02.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let override = try await store.markNotMovieOrShow(.video(original.proof.mediaID))
+        XCTAssertNotNil(override)
+        try FileManager.default.removeItem(at: files[1]); _ = try await store.scan()
+        XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].path))
+        _ = try await store.resetOtherClassification(XCTUnwrap(override).id)
+        let restored = try await candidate(store, files[0])
+        XCTAssertEqual(restored.ruleID, original.ruleID)
+        XCTAssertTrue(restored.enabled)
+        XCTAssertTrue(try state(db).pending.isEmpty)
+    }
+
+    func testVerifiedCrossVolumeMovePreservesClassifiedEpisodeEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true)
+    }
+
+    func testCrossVolumeCopyDoesNotInheritClassificationAssociation() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: false)
+    }
+
+    func testVerifiedCrossVolumeMoveWithSourceReplacementPreservesClassificationAssociation() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, replacesSource: true)
+    }
+
+    func testVerifiedCrossVolumeMoveWithoutDestinationResourceIDPreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, missingDestinationID: true)
+    }
+
+    func testVerifiedCrossVolumeMoveWithoutSourceResourceIDPreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, missingSourceID: true)
+    }
+
+    func testVerifiedCrossVolumeMoveWithoutEitherResourceIDPreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, missingSourceID: true, missingDestinationID: true)
+    }
+
+    func testCrossVolumeCopyWithoutDestinationResourceIDDoesNotInheritAssociation() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: false, missingDestinationID: true)
+    }
+
+    func testVerifiedSameVolumeMoveWithoutSourceResourceIDPreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, missingSourceID: true, sameVolume: true)
+    }
+
+    func testVerifiedSameVolumeMoveWithoutDestinationResourceIDPreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, missingDestinationID: true, sameVolume: true)
+    }
+
+    func testVerifiedMoveWithoutDestinationVolumeOrResourceIDPreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, missingDestinationID: true, missingDestinationVolume: true)
+    }
+
+    func testVerifiedMoveWithoutSourceVolumeOrResourceIDPreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, missingSourceID: true, missingSourceVolume: true)
+    }
+
+    func testVerifiedDetachedCrossVolumeMovePreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, replacesSource: true, detachesSource: true)
+    }
+
+    func testVerifiedDetachedCrossVolumeMoveWithoutDestinationIDPreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, replacesSource: true,
+            missingDestinationID: true, detachesSource: true)
+    }
+
+    func testVerifiedDetachedMoveIntoPreviouslyIndexedDestinationPreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, replacesSource: true,
+            detachesSource: true, preindexesDestination: true)
+    }
+
+    func testVerifiedDetachedMoveWithDifferentModificationTimePreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, replacesSource: true,
+            detachesSource: true, changesDestinationTime: true)
+    }
+
+    func testDetachedCopyWithoutVacatedSourceDoesNotTransferAssociation() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: false, detachesSource: true)
+    }
+
+    private func assertClassifiedCrossVolumeReconciliation(removesSource: Bool, replacesSource: Bool = false,
+                                                           missingSourceID: Bool = false, missingDestinationID: Bool = false,
+                                                           sameVolume: Bool = false, missingSourceVolume: Bool = false,
+                                                           missingDestinationVolume: Bool = false, detachesSource: Bool = false,
+                                                           preindexesDestination: Bool = false, changesDestinationTime: Bool = false) async throws {
+        let (root, db, store, files) = try await fixture(["QA Show S01E01.mkv"])
+        let destination = root.appendingPathComponent("OtherVolume")
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        try await store.add(destination)
+        // Use a fixed whole-second mtime so the original and the copied
+        // file have identical timestamps even on filesystem rounding.
+        let modification = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: modification], ofItemAtPath: files[0].path)
+        _ = try await store.scan()
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        if missingSourceID || missingSourceVolume {
+            try await pool.write { db in
+                if missingSourceID {
+                    try db.execute(sql: "UPDATE media_file SET file_resource_id=NULL WHERE id=?", arguments: [original.proof.mediaID])
+                }
+                if missingSourceVolume {
+                    try db.execute(sql: "UPDATE library_folder SET volume_uuid=NULL WHERE id=(SELECT folder_id FROM media_file WHERE id=?)", arguments: [original.proof.mediaID])
+                }
+            }
+        }
+        let originalResource = missingSourceID ? nil : original.proof.resourceID
+        let classification = try await store.markNotMovieOrShow(.video(original.proof.mediaID))
+        let override = try XCTUnwrap(classification)
+        if detachesSource {
+            try await store.remove(original.proof.folderID)
+            XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+        }
+        let moved = destination.appendingPathComponent(files[0].lastPathComponent)
+        try FileManager.default.copyItem(at: files[0], to: moved)
+        try FileManager.default.setAttributes([.modificationDate: changesDestinationTime ? modification.addingTimeInterval(100) : modification], ofItemAtPath: moved.path)
+        if removesSource { try FileManager.default.removeItem(at: files[0]) }
+        if replacesSource { try Data(repeating: 90, count: 1_100_111).write(to: files[0]) }
+        let destinationPreindexedID: Int64?
+        if preindexesDestination {
+            _ = try await store.scan()
+            let rows = try await store.indexedVideos()
+            destinationPreindexedID = try XCTUnwrap(rows.first { $0.relativePath == moved.lastPathComponent }).id
+            XCTAssertNotEqual(destinationPreindexedID, original.proof.mediaID)
+        } else { destinationPreindexedID = nil }
+        let survivingID = destinationPreindexedID ?? original.proof.mediaID
+        if detachesSource {
+            let source = files[0].deletingLastPathComponent()
+            try await store.add(source)
+            // The unrelated replacement must not make the old series appear
+            // to survive independently of its actual classified episode.
+            let folders = try await store.folders()
+            if replacesSource {
+                try await store.setHint(.other, for: XCTUnwrap(folders.first { $0.path == source.path }).id)
+            }
+        }
+        try await pool.write { db in
+            let folders = try Row.fetchAll(db, sql: "SELECT id,last_known_path,bookmark,volume_uuid FROM library_folder")
+            let inputs = try folders.map { row -> LibraryScanIndex.Input in
+                let id: Int64 = row["id"], path: String = row["last_known_path"]
+                let url = URL(fileURLWithPath: path)
+                let walk = try LibraryScanWalk.walk(.init(id: id, url: url, volume: nil), control: LibraryScanControl())
+                let isDestination = path == destination.path
+                let volume: String? = isDestination && missingDestinationVolume ? nil :
+                    (isDestination && !sameVolume ? "simulated-destination-volume" : row["volume_uuid"])
+                let files = isDestination && missingDestinationID ? walk.files.map {
+                    LibraryScanWalk.File(path: $0.path, size: $0.size, mtime: $0.mtime,
+                        resourceID: nil, fingerprint: $0.fingerprint, finderAddedAt: $0.finderAddedAt)
+                } : walk.files
+                let result = LibraryScanWalk.Result(root: .init(id: id, url: url, volume: volume),
+                    reachable: walk.reachable, complete: walk.complete, files: files)
+                return .init(result: result, registeredPath: path, bookmark: row["bookmark"])
+            }
+            _ = try LibraryScanIndex.apply(inputs, in: db)
+            let row = try XCTUnwrap(Row.fetchOne(db, sql: """
+                SELECT m.id,m.file_resource_id FROM media_file m JOIN library_folder f ON f.id=m.folder_id
+                WHERE f.last_known_path=?
+                """, arguments: [destination.path]))
+            let destinationID: Int64 = row["id"]
+            if missingDestinationID { XCTAssertNil(row["file_resource_id"] as Data?) }
+            else { XCTAssertNotEqual(row["file_resource_id"] as Data?, originalResource) }
+            let block = try XCTUnwrap(LibraryAutoDeleteState.load(db).classificationBlocks?.values.first?.first)
+            XCTAssertEqual(block.mediaID, survivingID)
+            XCTAssertTrue(try block.hasSurvivingEvidence(in: db))
+            if removesSource {
+                XCTAssertEqual(destinationID, survivingID)
+                XCTAssertEqual(block.resourceID, row["file_resource_id"] as Data?)
+            } else {
+                XCTAssertNotEqual(destinationID, original.proof.mediaID)
+                XCTAssertEqual(block.resourceID, originalResource)
+                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file"), 2)
+            }
+            // Use the same pruning step as the ordinary scan while the
+            // simulated observations are still present in the database.
+            try LibraryFolderStore.pruneRestoredClassificationBlocks(in: db)
+        }
+        XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+        _ = try await store.resetOtherClassification(override.id)
+        // Restore genuine filesystem observations after resetting the override.
+        _ = try await store.scan()
+        let restored = try await candidate(store, removesSource ? moved : files[0])
+        XCTAssertEqual(restored.ruleID, original.ruleID)
+        XCTAssertEqual(restored.proof.mediaID, survivingID)
+        XCTAssertTrue(restored.enabled)
+        XCTAssertTrue(try state(db).pending.isEmpty)
+    }
+
+    func testRemovingLastClassifiedPhysicalEpisodeExpiresRuleAndAssociation() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show S01E01.mkv", "QA Show S01E02.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        _ = try await store.markNotMovieOrShow(.video(original.proof.mediaID))
+        try FileManager.default.removeItem(at: files[1]); _ = try await store.scan()
+        XCTAssertEqual(try state(db).rules.count, 1)
+        XCTAssertNotNil(try state(db).classificationBlocks)
+        try FileManager.default.removeItem(at: files[0]); _ = try await store.scan()
+        XCTAssertTrue(try state(db).rules.isEmpty)
+        XCTAssertNil(try state(db).classificationBlocks)
+        let new = files[0].deletingLastPathComponent().appendingPathComponent("QA Show S01E03.mkv")
+        try Data(repeating: 90, count: 1_100_111).write(to: new); _ = try await store.scan()
+        let fresh = try await candidate(store, new)
+        XCTAssertFalse(fresh.enabled)
+    }
+
+    func testClassifiedSurvivingEpisodeKeepsEnrollmentAcrossUnregistrationAndReset() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show S01E01.mkv", "QA Show S01E02.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let override = try await store.markNotMovieOrShow(.video(original.proof.mediaID))
+        try FileManager.default.removeItem(at: files[1]); _ = try await store.scan()
+        let folders = try await store.folders()
+        try await store.remove(try XCTUnwrap(folders.first?.id))
+        XCTAssertEqual(try state(db).rules.count, 1)
+        try await store.add(files[0].deletingLastPathComponent()); _ = try await store.scan()
+        _ = try await store.resetOtherClassification(XCTUnwrap(override).id)
+        let restored = try await candidate(store, files[0])
+        XCTAssertEqual(restored.ruleID, original.ruleID)
+        XCTAssertEqual(restored.proof.mediaID, original.proof.mediaID)
+        XCTAssertNil(try state(db).classificationBlocks)
+    }
+
+    func testRemovingOverlappingRegistrationPreservesClassifiedAliasEnrollment() async throws {
+        let (_, db, store, files) = try await fixture(["Nested/QA Show S01E01.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let classification = try await store.markNotMovieOrShow(.video(original.proof.mediaID))
+        let override = try XCTUnwrap(classification)
+        let nested = files[0].deletingLastPathComponent()
+        try await store.add(nested)
+        _ = try await store.scan()
+        try await store.remove(original.proof.folderID)
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.read { db in
+            let survivor = try XCTUnwrap(Int64.fetchOne(db, sql: "SELECT id FROM media_file WHERE folder_id IS NOT NULL"))
+            XCTAssertNotEqual(survivor, original.proof.mediaID)
+            let association = try XCTUnwrap(LibraryAutoDeleteState.load(db).classificationBlocks?.values.first?.first)
+            XCTAssertEqual(association.mediaID, survivor)
+            XCTAssertTrue(try association.hasSurvivingEvidence(in: db))
+        }
+        _ = try await store.scan()
+        XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+        _ = try await store.resetOtherClassification(override.id)
+        let restored = try await candidate(store, files[0])
+        XCTAssertEqual(restored.ruleID, original.ruleID)
+        XCTAssertTrue(restored.enabled)
+    }
+
+    func testMissingShowMigrationRetainsOnlyVerifiedClassificationEvidence() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show S01E01.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let override = try await store.markNotMovieOrShow(.video(original.proof.mediaID))
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            try db.execute(sql: "DELETE FROM show WHERE id = ?", arguments: [original.scope.showID])
+            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'library-v18-expire-empty-series-rules'")
+        }
+        XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+        let reopened = LibraryFolderStore(databaseURL: db)
+        _ = try await reopened.resetOtherClassification(XCTUnwrap(override).id)
+        let restored = try await candidate(reopened, files[0])
+        XCTAssertEqual(restored.ruleID, original.ruleID)
+    }
+
+    func testDisplacedDetachedEpisodeDoesNotKeepRuleAfterReplacementPermanentDeletion() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show S01E01.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            try db.execute(sql: "INSERT INTO playback_state (media_file_id,position,duration,updated_at) VALUES (?,42,2000,1)", arguments: [original.proof.mediaID])
+        }
+        try await store.remove(original.proof.folderID)
+        try Data(repeating: 99, count: 1_100_111).write(to: files[0], options: .atomic)
+        try await store.add(files[0].deletingLastPathComponent())
+        _ = try await store.scan()
+        let replacement = try await candidate(store, files[0])
+        XCTAssertNotEqual(replacement.proof.mediaID, original.proof.mediaID)
+        XCTAssertEqual(replacement.ruleID, original.ruleID)
+        let rows = try await store.indexedVideos()
+        let video = try XCTUnwrap(rows.first { $0.id == replacement.proof.mediaID })
+        let folders = try await store.folders()
+        let plan = try await store.prepareDiskRemoval(.video(video.id), expected: [video],
+            folderPaths: Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.path) }))
+        let result = try await store.removeDiskFiles(plan, action: .permanent)
+        XCTAssertEqual(result.permanentlyDeletedPaths.count, 1)
+        XCTAssertTrue(try state(db).rules.isEmpty)
+        try await pool.read { db in
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id=?", arguments: [original.proof.mediaID]), 42)
+        }
+        // No empty scan between permanent deletion and a fresh download.
+        let new = files[0].deletingLastPathComponent().appendingPathComponent("QA Show S01E02.mkv")
+        try Data(repeating: 45, count: 1_100_020).write(to: new)
+        _ = try await store.scan()
+        let fresh = try await candidate(store, new)
+        XCTAssertFalse(fresh.enabled)
+        try await mark(store, [new], at: completion.addingTimeInterval(100))
+        XCTAssertTrue(try state(db).pending.isEmpty)
+        try await pool.read { db in
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id=?", arguments: [original.proof.mediaID]), 42)
+            XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), true)
+        }
+    }
+
+    func testAmbiguousDetachedCopiesDoNotKeepRuleAfterEveryVersionIsPermanentlyDeleted() async throws {
+        try await assertAmbiguousDetachedVersionsExpireAfterDeletion(linked: false, deleteSeparately: false)
+    }
+
+    func testPreviouslyIndexedDetachedCopiesExpireAfterLastVersionIsDeleted() async throws {
+        try await assertAmbiguousDetachedVersionsExpireAfterDeletion(linked: false, deleteSeparately: true, indexCopiesFirst: true)
+    }
+
+    func testAmbiguousDetachedHardLinksExpireOnlyAfterLastPhysicalPathIsDeleted() async throws {
+        try await assertAmbiguousDetachedVersionsExpireAfterDeletion(linked: true, deleteSeparately: true)
+    }
+
+    func testAmbiguousDetachedHardLinksWithVacatedSourceExpireAfterLastPathIsDeleted() async throws {
+        try await assertAmbiguousDetachedVersionsExpireAfterDeletion(linked: true, deleteSeparately: true, replaceSource: false)
+    }
+
+    private func assertAmbiguousDetachedVersionsExpireAfterDeletion(linked: Bool, deleteSeparately: Bool,
+                                                                      replaceSource: Bool = true, indexCopiesFirst: Bool = false) async throws {
+        let (root, db, store, files) = try await fixture(["QA Show S01E01.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            try db.execute(sql: "INSERT INTO playback_state (media_file_id,position,duration,updated_at) VALUES (?,42,2000,1)", arguments: [original.proof.mediaID])
+        }
+        try await store.remove(original.proof.folderID)
+        for name in ["Copy A", "Copy B"] {
+            let folder = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let destination = folder.appendingPathComponent(files[0].lastPathComponent)
+            if linked {
+                try FileManager.default.linkItem(at: files[0], to: destination)
+            } else {
+                try FileManager.default.copyItem(at: files[0], to: destination)
+            }
+            try await store.add(folder)
+        }
+        if indexCopiesFirst {
+            _ = try await store.scan()
+            XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+        }
+        if replaceSource {
+            try Data(repeating: 99, count: 1_100_111).write(to: files[0], options: .atomic)
+        } else {
+            try FileManager.default.removeItem(at: files[0])
+        }
+        try await store.add(files[0].deletingLastPathComponent())
+        _ = try await store.scan()
+        let rows = try await store.indexedVideos()
+        XCTAssertEqual(rows.count, replaceSource ? 3 : 2)
+        XCTAssertFalse(rows.contains { $0.id == original.proof.mediaID })
+        XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+        try await pool.read { db in
+            XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), true)
+        }
+        let folders = try await store.folders()
+        let paths = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.path) })
+        if deleteSeparately {
+            for (index, row) in rows.enumerated() {
+                let plan = try await store.prepareDiskRemoval(.video(row.id), expected: [row], folderPaths: paths)
+                let result = try await store.removeDiskFiles(plan, action: .permanent)
+                XCTAssertEqual(result.permanentlyDeletedPaths.count, 1)
+                if index < rows.count - 1 {
+                    XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+                }
+            }
+        } else {
+            let show = try XCTUnwrap(original.scope.showID)
+            let plan = try await store.prepareDiskRemoval(.show(show), expected: rows, folderPaths: paths)
+            let result = try await store.removeDiskFiles(plan, action: .permanent)
+            XCTAssertEqual(result.permanentlyDeletedPaths.count, rows.count)
+        }
+        XCTAssertTrue(try state(db).rules.isEmpty)
+        let new = files[0].deletingLastPathComponent().appendingPathComponent("QA Show S01E02.mkv")
+        try Data(repeating: 45, count: 1_100_020).write(to: new)
+        _ = try await store.scan()
+        let fresh = try await candidate(store, new)
+        XCTAssertFalse(fresh.enabled)
+        try await mark(store, [new], at: completion.addingTimeInterval(100))
+        XCTAssertTrue(try state(db).pending.isEmpty)
+        try await pool.read { db in
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id=?", arguments: [original.proof.mediaID]), 42)
+        }
+    }
+
+    func testDisplacedFormerlyDetachedStandaloneHistoryDoesNotKeepRule() async throws {
+        try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: true)
+    }
+
+    func testConfirmedAbsentStandaloneHistoryDoesNotKeepRule() async throws {
+        try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: false)
+    }
+
+    func testConfirmedAbsentClassifiedStandaloneHistoryDoesNotKeepRule() async throws {
+        try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: false, classified: true)
+    }
+
+    func testRestoredStandalonePlaybackPreservesSeriesEnrollment() async throws {
+        try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: false, restore: true)
+    }
+
+    func testRestoredClassifiedStandalonePlaybackPreservesSeriesEnrollment() async throws {
+        try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: false, classified: true, restore: true)
+    }
+
+    func testResetDisplacedStandaloneClassificationBeforeRestorationPreservesEnrollment() async throws {
+        try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: false, classified: true, restore: true, resetBeforeRestore: true)
+    }
+
+    func testRestorationAfterExpiryDoesNotRecreateSeriesEnrollment() async throws {
+        try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: false, restore: true, afterExpiry: true)
+    }
+
+    private func assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: Bool, classified: Bool = false,
+                                                                      restore: Bool = false, afterExpiry: Bool = false,
+                                                                      resetBeforeRestore: Bool = false) async throws {
+        let (root, db, store, files) = try await fixture(["QA Show S01E01.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let override = classified ? try await store.markNotMovieOrShow(.video(original.proof.mediaID)) : nil
+        if classified { XCTAssertNotNil(override) }
+        let folder = files[0].deletingLastPathComponent()
+        let outside = root.appendingPathComponent("Outside")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+        try await store.remove(original.proof.folderID)
+        let moved = outside.appendingPathComponent(files[0].lastPathComponent)
+        try FileManager.default.moveItem(at: files[0], to: moved)
+        try Data(repeating: 99, count: 1_100_111).write(to: files[0])
+        try await store.add(folder)
+        _ = try await store.scan()
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        let playback = LibraryPlaybackStore(pool: pool)
+        _ = try playback.bindPlayback(for: files[0].path)
+        let (binding, _) = try playback.bindPlayback(for: moved.path)
+        XCTAssertEqual(binding.id, original.proof.mediaID)
+        try playback.savePosition(for: moved.path, position: 42, duration: 2000, binding: binding)
+        try await pool.read { db in
+            XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT playback_detached FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), false)
+            XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), false)
+        }
+        // The recovered standalone identity is either displaced or deleted
+        // externally. Scanning an unrelated root alone is not proof of loss.
+        let trash = root.appendingPathComponent("Synthetic Trash")
+        if replace {
+            try Data(repeating: 77, count: 1_100_222).write(to: moved, options: .atomic)
+        } else if restore {
+            try FileManager.default.moveItem(at: moved, to: trash)
+        } else {
+            try FileManager.default.removeItem(at: moved)
+        }
+        _ = try await store.scan()
+        XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+        try await pool.read { db in
+            XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), false)
+        }
+        try await store.add(outside)
+        let registered = try await store.folders()
+        let outsideID = try XCTUnwrap(registered.first { $0.path == outside.path }?.id)
+        _ = try await store.scan(outsideID)
+        try await pool.read { db in
+            XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), false)
+        }
+        _ = try await store.scan()
+        try await pool.read { db in
+            XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), true)
+        }
+        if restore {
+            try await store.remove(outsideID)
+            // An old playback checkpoint cannot prove that a missing file
+            // has returned. Restore from an isolated synthetic Trash and
+            // open the exact original bytes at their same-volume pathname.
+            try playback.savePosition(for: moved.path, position: 42, duration: 2000, binding: binding)
+            try await pool.read { db in
+                XCTAssertTrue(try XCTUnwrap(Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID])))
+            }
+            if resetBeforeRestore, let override {
+                let changed = try await store.resetOtherClassification(override.id)
+                XCTAssertEqual(changed, 1)
+                try await pool.read { db in
+                    let block = try XCTUnwrap(LibraryAutoDeleteState.load(db).classificationBlocks?.values.first?.first)
+                    XCTAssertFalse(try block.hasSurvivingEvidence(in: db))
+                    XCTAssertTrue(try block.hasSurvivingEvidence(in: db, allowDisplacedHistory: true))
+                }
+            }
+            if !afterExpiry {
+                // A different encode at the exact path is not restoration.
+                try Data(repeating: 200, count: 1_100_500).write(to: moved)
+                let (unrelated, _) = try playback.bindPlayback(for: moved.path)
+                XCTAssertNotEqual(unrelated.id, original.proof.mediaID)
+                try await pool.read { db in
+                    XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), true)
+                }
+                try FileManager.default.removeItem(at: moved)
+                try FileManager.default.moveItem(at: trash, to: moved)
+                let (restored, history) = try playback.bindPlayback(for: moved.path)
+                XCTAssertEqual(restored.id, original.proof.mediaID)
+                XCTAssertEqual(history?.position, 42)
+                try await pool.read { db in
+                    XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), false)
+                }
+            }
+        }
+        if let override, !restore {
+            // Resetting a confirmed-absent unregistered file must keep its
+            // history distinct from physical survival, not create consent.
+            try await store.remove(outsideID)
+            let changed = try await store.resetOtherClassification(override.id)
+            XCTAssertEqual(changed, 1)
+            try await pool.read { db in
+                let block = try XCTUnwrap(LibraryAutoDeleteState.load(db).classificationBlocks?.values.first?.first)
+                XCTAssertEqual(block.mediaID, original.proof.mediaID)
+                XCTAssertFalse(try block.hasSurvivingEvidence(in: db))
+                XCTAssertTrue(try block.hasSurvivingEvidence(in: db, allowDisplacedHistory: true))
+            }
+        }
+        let rows = try await store.indexedVideos()
+        let folders = try await store.folders()
+        for row in rows {
+            let plan = try await store.prepareDiskRemoval(.video(row.id), expected: [row],
+                folderPaths: Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.path) }))
+            let result = try await store.removeDiskFiles(plan, action: .permanent)
+            XCTAssertEqual(result.permanentlyDeletedPaths.count, 1)
+        }
+        if restore && !afterExpiry {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: moved.path))
+            XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+            if let override, !resetBeforeRestore {
+                // Reset while the surviving original is still outside the
+                // Library. No parser/regrouping has run for it yet.
+                let changed = try await store.resetOtherClassification(override.id)
+                XCTAssertEqual(changed, 1)
+                XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+                try await pool.read { db in
+                    let block = try XCTUnwrap(LibraryAutoDeleteState.load(db).classificationBlocks?.values.first?.first)
+                    XCTAssertEqual(block.mediaID, original.proof.mediaID)
+                    XCTAssertTrue(try block.hasSurvivingEvidence(in: db))
+                }
+            }
+            try await store.add(outside)
+            _ = try await store.scan()
+            let restored = try await candidate(store, moved)
+            XCTAssertEqual(restored.ruleID, original.ruleID)
+            XCTAssertTrue(restored.enabled)
+            return
+        }
+        XCTAssertTrue(try state(db).rules.isEmpty)
+        if afterExpiry {
+            try FileManager.default.moveItem(at: trash, to: moved)
+            let (restored, history) = try playback.bindPlayback(for: moved.path)
+            XCTAssertEqual(restored.id, original.proof.mediaID)
+            XCTAssertEqual(history?.position, 42)
+            try await store.add(outside)
+            _ = try await store.scan()
+            let restoredCandidate = try await candidate(store, moved)
+            XCTAssertFalse(restoredCandidate.enabled)
+            XCTAssertTrue(try state(db).rules.isEmpty)
+            return
+        }
+        let new = folder.appendingPathComponent("QA Show S01E02.mkv")
+        try Data(repeating: 45, count: 1_100_020).write(to: new)
+        _ = try await store.scan()
+        let fresh = try await candidate(store, new)
+        XCTAssertFalse(fresh.enabled)
+        try await mark(store, [new], at: completion.addingTimeInterval(100))
+        XCTAssertTrue(try state(db).pending.isEmpty)
+        try await pool.read { db in
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id=?", arguments: [original.proof.mediaID]), 42)
+        }
+    }
+
+    func testPartialScanDoesNotRetireUnresolvedDetachedEpisode() async throws {
+        let (root, db, store, files) = try await fixture(["QA Show S01E01.mkv"])
+        let original = try await candidate(store, files[0])
+        try await store.enableAutoDelete(original, now: completion)
+        let other = root.appendingPathComponent("Other Registered Folder")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        try await store.add(other)
+        try await store.remove(original.proof.folderID)
+        try Data(repeating: 99, count: 1_100_111).write(to: files[0], options: .atomic)
+        let source = files[0].deletingLastPathComponent()
+        try await store.add(source)
+        let folders = try await store.folders()
+        let sourceID = try XCTUnwrap(folders.first { $0.path == source.path }).id
+        try await store.setHint(.other, for: sourceID)
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        _ = try await store.scan(sourceID)
+        XCTAssertEqual(try state(db).rules.count, 1)
+        try await pool.read { db in
+            XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), false)
+        }
+        _ = try await store.scan()
+        XCTAssertTrue(try state(db).rules.isEmpty)
+        try await pool.read { db in
+            XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), true)
+        }
+    }
+
+    func testDisplacedDetachedClassificationCanRecoverOnLaterVerifiedMove() async throws {
+        let (root, db, store, files) = try await fixture(["QA Show S01E01.mkv", "QA Show S01E02.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let classification = try await store.markNotMovieOrShow(.video(original.proof.mediaID))
+        let override = try XCTUnwrap(classification)
+        let source = files[0].deletingLastPathComponent()
+        let outside = root.appendingPathComponent("Previously Unregistered")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+        try await store.remove(original.proof.folderID)
+        let moved = outside.appendingPathComponent(files[0].lastPathComponent)
+        try FileManager.default.moveItem(at: files[0], to: moved)
+        try Data(repeating: 99, count: 1_100_111).write(to: files[0], options: .atomic)
+        try await store.add(source)
+        _ = try await store.scan()
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.read { db in
+            XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), true)
+            let association = try XCTUnwrap(LibraryAutoDeleteState.load(db).classificationBlocks?.values.first?.first)
+            XCTAssertFalse(try association.hasSurvivingEvidence(in: db))
+            XCTAssertTrue(try association.hasSurvivingEvidence(in: db, allowDisplacedHistory: true))
+        }
+        XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+        try await store.add(outside)
+        _ = try await store.scan()
+        try await pool.read { db in
+            XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), false)
+            let association = try XCTUnwrap(LibraryAutoDeleteState.load(db).classificationBlocks?.values.first?.first)
+            XCTAssertEqual(association.mediaID, original.proof.mediaID)
+            XCTAssertTrue(try association.hasSurvivingEvidence(in: db))
+        }
+        for file in files { try FileManager.default.removeItem(at: file) }
+        _ = try await store.scan()
+        XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+        _ = try await store.resetOtherClassification(override.id)
+        let restored = try await candidate(store, moved)
+        XCTAssertEqual(restored.ruleID, original.ruleID)
+        XCTAssertTrue(restored.enabled)
+    }
+
+    func testRetiredPlaybackHistoryDoesNotKeepSeriesRuleAfterLastRealFilePurged() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show S01E01.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            try db.execute(sql: "INSERT INTO playback_state (media_file_id, position, duration, updated_at) VALUES (?, 42, 2000, 1)", arguments: [original.proof.mediaID])
+        }
+        try Data(repeating: 91, count: 1_100_111).write(to: files[0], options: .atomic)
+        _ = try await store.scan()
+        try await pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file WHERE rel_path LIKE '.vidp-retired/%'"), 1)
+        }
+        try FileManager.default.removeItem(at: files[0]); _ = try await store.scan()
+        XCTAssertTrue(try state(db).rules.isEmpty)
+        try await pool.read { db in
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id = ?", arguments: [original.proof.mediaID]), 42)
+        }
+        let new = files[0].deletingLastPathComponent().appendingPathComponent("QA Show S01E02.mkv")
+        try Data(repeating: 45, count: 1_100_020).write(to: new); _ = try await store.scan()
+        let fresh = try await candidate(store, new)
+        XCTAssertFalse(fresh.enabled)
+        try await mark(store, [new], at: completion.addingTimeInterval(20))
+        XCTAssertTrue(try state(db).pending.isEmpty)
+    }
+
+    func testLegacyClassificationWriterWithoutAssociationRetainsExactStoredSeriesEvidence() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show (2021) S01E01.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let plan = try await store.prepareClassification(.video(original.proof.mediaID))
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        let legacyOverride = try await pool.write { db in
+            // The unchanged low-level classification writer matches the old
+            // record layout, without the new auto-delete association writer.
+            let legacy = try XCTUnwrap(LibraryManualClassificationStore.markOther(XCTUnwrap(plan), in: db))
+            XCTAssertNil(try LibraryAutoDeleteState.load(db).classificationBlocks)
+            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'library-v18-expire-empty-series-rules'")
+            return legacy
+        }
+        let migrated = try state(db)
+        XCTAssertEqual(migrated.rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+        XCTAssertNotNil(migrated.classificationBlocks)
+        let reopened = LibraryFolderStore(databaseURL: db)
+        _ = try await reopened.resetOtherClassification(legacyOverride.id)
+        let restored = try await candidate(reopened, files[0])
+        XCTAssertEqual(restored.ruleID, original.ruleID)
+        XCTAssertTrue(restored.enabled)
+    }
+
+    func testLegacyClassificationMigrationDoesNotGuessBetweenCompetingGroupingKeys() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show (2021) S01E01.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let plan = try await store.prepareClassification(.video(original.proof.mediaID))
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            _ = try LibraryManualClassificationStore.markOther(XCTUnwrap(plan), in: db)
+            let key = try XCTUnwrap(original.scope.localKey) + "\\u{0}1"
+            try db.execute(sql: "INSERT INTO show (title,year,local_group_key) VALUES (?,2021,?)", arguments: [original.scope.title, key])
+            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'library-v18-expire-empty-series-rules'")
+        }
+        let migrated = try state(db)
+        XCTAssertTrue(migrated.rules.isEmpty)
+        XCTAssertNil(migrated.classificationBlocks)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].path))
+    }
+
+    func testPermanentLastLiveEpisodeDeletionIgnoresRetiredHistoryEvenForSharedItem() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show S01E01.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            try db.execute(sql: "INSERT INTO playback_state (media_file_id, position, duration, updated_at) VALUES (?, 42, 2000, 1)", arguments: [original.proof.mediaID])
+        }
+        try Data(repeating: 95, count: 1_100_111).write(to: files[0], options: .atomic)
+        _ = try await store.scan()
+        let replacement = try await candidate(store, files[0])
+        try await pool.write { db in
+            let currentItem = try XCTUnwrap(Int64.fetchOne(db, sql: "SELECT item_id FROM media_file WHERE id = ?", arguments: [replacement.proof.mediaID]))
+            try db.execute(sql: "UPDATE media_file SET item_id = ? WHERE id = ?", arguments: [currentItem, original.proof.mediaID])
+        }
+        let rows = try await store.indexedVideos()
+        let video = try XCTUnwrap(rows.first { $0.id == replacement.proof.mediaID })
+        let folders = try await store.folders()
+        let plan = try await store.prepareDiskRemoval(.video(video.id), expected: [video], folderPaths: Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.path) }))
+        let result = try await store.removeDiskFiles(plan, action: .permanent)
+        XCTAssertEqual(result.permanentlyDeletedPaths.count, 1)
+        XCTAssertTrue(try state(db).rules.isEmpty)
+        try await pool.read { db in
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id = ?", arguments: [original.proof.mediaID]), 42)
+        }
+    }
+
+    func testCompleteScanExpiresHistoryOnlyShowWhenReplacementIsClassifiedElsewhere() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show S01E01.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            try db.execute(sql: "INSERT INTO playback_state (media_file_id, position, duration, updated_at) VALUES (?, 42, 2000, 1)", arguments: [original.proof.mediaID])
+        }
+        let folders = try await store.folders()
+        try await store.setHint(.other, for: XCTUnwrap(folders.first?.id))
+        try Data(repeating: 95, count: 1_100_111).write(to: files[0], options: .atomic)
+        _ = try await store.scan()
+        XCTAssertTrue(try state(db).rules.isEmpty)
+        try await pool.read { db in
+            XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id = ?", arguments: [original.proof.mediaID]), 42)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file m JOIN item i ON i.id = m.item_id WHERE i.kind = 'other' AND m.state = 'present'"), 1)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].path))
+    }
+
+    func testUnregisteredUnwatchedEnrolledEpisodeRetainsPhysicalIdentity() async throws {
+        let (_, db, store, files) = try await fixture(["Show S01E01.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let folders = try await store.folders()
+        try await store.remove(try XCTUnwrap(folders.first?.id))
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file WHERE folder_id IS NULL AND playback_detached = 1"), 1)
+        }
+        try await store.add(files[0].deletingLastPathComponent()); _ = try await store.scan()
+        let restored = try await candidate(store, files[0])
+        XCTAssertEqual(restored.ruleID, original.ruleID)
+        XCTAssertEqual(restored.proof.mediaID, original.proof.mediaID)
     }
 
     func testTerminalEpisodeIsIndependentOfEarlierUnwatchedSeasons() async throws {

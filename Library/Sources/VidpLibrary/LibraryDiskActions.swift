@@ -201,6 +201,77 @@ enum LibraryDiskPath {
         return (parent.appendingPathComponent(filename, isDirectory: false), try directoryIdentity(parent))
     }
 
+    /// The automatic file unlink succeeded. Only consider its immediate,
+    /// truly empty original child directory. Never remove a registered root,
+    /// an ancestor of another registered root, a mount, or any other content.
+    static func removeEmptyAutoDeleteParent(base: URL, relative: String,
+                                            expectedParent: LibraryDiskNodeIdentity,
+                                            registeredRoots: [String]) throws {
+        let (file, identity) = try parentAndFile(base: base, relative: relative)
+        let parent = file.deletingLastPathComponent()
+        let path = parent.path
+        guard path != base.path, identity == expectedParent,
+              identity.device == (try directoryIdentity(base)).device,
+              !registeredRoots.contains(where: { root in
+                  let registered = (root as NSString).standardizingPath
+                  return registered == path || registered.hasPrefix(path + "/")
+              }), try isAbsent(file),
+              try FileManager.default.contentsOfDirectory(atPath: path).isEmpty else { return }
+        let grandparent = parent.deletingLastPathComponent()
+        let expectedGrandparent = try directoryIdentity(grandparent)
+        try coordinatedRemoval(parent, action: .permanent) { coordinated in
+            let (current, currentParent) = try parentAndFile(base: base, relative: relative)
+            guard coordinated.standardizedFileURL.path == path, current == file,
+                  currentParent == expectedParent, try isAbsent(file),
+                  try FileManager.default.contentsOfDirectory(atPath: path).isEmpty else { return }
+            // Pin the containing directory and stage the exact name using an
+            // exclusive rename, just as for file deletion. An unexpected
+            // replacement is restored, never recursively removed.
+            let fd = grandparent.withUnsafeFileSystemRepresentation { ptr -> Int32 in
+                guard let ptr else { return -1 }
+                return Darwin.open(ptr, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            }
+            guard fd >= 0 else { return }
+            defer { Darwin.close(fd) }
+            var actualGrandparent = stat()
+            guard fstat(fd, &actualGrandparent) == 0,
+                  LibraryDiskNodeIdentity(actualGrandparent) == expectedGrandparent else { return }
+            let name = parent.lastPathComponent
+            func entryIdentity(_ name: String) -> LibraryDiskNodeIdentity? {
+                var info = stat()
+                guard name.withCString({ fstatat(fd, $0, &info, AT_SYMLINK_NOFOLLOW) }) == 0,
+                      info.st_mode & S_IFMT == S_IFDIR else { return nil }
+                return .init(info)
+            }
+            guard entryIdentity(name) == expectedParent,
+                  try directoryIdentity(grandparent) == expectedGrandparent else { return }
+            let staged = ".vidp-empty-\(UUID().uuidString)"
+            func exclusiveRename(_ from: String, _ to: String) -> Bool {
+                from.withCString { source in to.withCString { destination in
+                    renameatx_np(fd, source, fd, destination, UInt32(RENAME_EXCL)) == 0
+                } }
+            }
+            guard exclusiveRename(name, staged) else { return }
+            func restore() throws {
+                guard exclusiveRename(staged, name) else {
+                    throw LibraryDiskActionError.recoveryRequired(grandparent.appendingPathComponent(staged).path)
+                }
+            }
+            guard entryIdentity(staged) == expectedParent,
+                  (try? directoryIdentity(grandparent)) == expectedGrandparent else { try restore(); return }
+            // AT_REMOVEDIR atomically rejects nonempty directories, including
+            // hidden files and any content added since the earlier check.
+            let removed = staged.withCString { unlinkat(fd, $0, AT_REMOVEDIR) }
+            if removed != 0 {
+                let code = errno
+                try restore()
+                if code != ENOTEMPTY && code != EEXIST {
+                    throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+                }
+            }
+        }
+    }
+
     static func matchesIndex(_ file: URL, row: LibraryDiskIndexEntry) throws -> LibraryDiskFileIdentity {
         let identity = try fileIdentity(file)
         let values = try URL(fileURLWithPath: file.path).resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .fileResourceIdentifierKey])

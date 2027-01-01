@@ -381,13 +381,13 @@ public actor LibraryFolderStore {
 
     private static func applyOtherClassification(_ plan: ClassificationPlan, in db: Database) throws -> ClassificationOverride? {
         let result = try LibraryManualClassificationStore.markOther(plan, in: db)
-        if result != nil {
+        if let result {
             // The validated plan still contains the previous show memberships:
             // classification clears those relationships in the database.
             // A former episode may have been a retention prerequisite for
             // another pending file, even if it had no pending action itself.
             try invalidateAutoDeleteAfterStructuralLoss(ids: Set(plan.selection.map(\.mediaID)),
-                showIDs: Set(plan.selection.compactMap(\.showID)), classificationSelection: plan.selection, in: db)
+                showIDs: Set(plan.selection.compactMap(\.showID)), classificationSelection: plan.selection, classificationGroup: result.id, in: db)
         }
         return result
     }
@@ -706,15 +706,20 @@ public actor LibraryFolderStore {
                 if action == .permanent {
                     permanentPaths.append(file.url.path)
                     let removedAt = Date().timeIntervalSince1970
-                    do { try purgePermanentDiskFile(file, removedAt: removedAt, automatic: automatic) }
+                    var purged = false
+                    do { try purgePermanentDiskFile(file, removedAt: removedAt, automatic: automatic); purged = true }
                     catch {
                         // Retrying a transient SQLite failure is safe: version
                         // checks prevent purging any new path occupant.
-                        do { try purgePermanentDiskFile(file, removedAt: removedAt, automatic: automatic) }
+                        do { try purgePermanentDiskFile(file, removedAt: removedAt, automatic: automatic); purged = true }
                         catch {
                             pendingPermanentPurges.append((file, removedAt, automatic))
                             cleanupFailures.append("\(file.url.lastPathComponent): file deleted, but Library history cleanup failed (\(error.localizedDescription)). Rescan while Vidp is open to retry; do not assume history was removed.")
                         }
+                    }
+                    if purged, automatic != nil {
+                        do { try cleanupEmptyAutoDeleteFolder(file) }
+                        catch { cleanupFailures.append("\(file.url.lastPathComponent): video deleted; empty-folder cleanup failed (\(error.localizedDescription)).") }
                     }
                 } else {
                     if (try? updateDiskIndex(file, missing: true)) != true { needsRescan = true }
@@ -730,6 +735,38 @@ public actor LibraryFolderStore {
         return .init(requestedCount: plan.fileCount, succeededCount: succeeded, trashReceipts: receipts,
                      failures: failures, cleanupFailures: cleanupFailures, permanentlyDeletedPaths: permanentPaths,
                      needsRescan: needsRescan)
+    }
+
+    /// Optional physical cleanup follows the durable exact-file purge. It
+    /// resolves registered bookmarks read-only so a relocated root cannot be
+    /// accidentally removed or rewrite the paths used by the history purge.
+    private func cleanupEmptyAutoDeleteFolder(_ file: LibraryDiskPreparedFile) throws {
+        guard let row = file.rows.first else { return }
+        let parent = file.url.deletingLastPathComponent()
+        guard parent.path != row.folderPath,
+              (try? FileManager.default.contentsOfDirectory(atPath: parent.path).isEmpty) == true else { return }
+        try withDiskRoot(row) { root in
+            let registrations = try pool().read { db in
+                try Row.fetchAll(db, sql: "SELECT last_known_path, bookmark, is_security_scoped, volume_uuid FROM library_folder")
+            }
+            var protectedPaths: [String] = []
+            for registration in registrations {
+                protectedPaths.append(registration["last_known_path"])
+                let registeredVolume: String? = registration["volume_uuid"]
+                // A known different volume cannot be this immediate folder.
+                if let registeredVolume, let selectedVolume = row.volume, registeredVolume != selectedVolume { continue }
+                let grant = Grant(data: registration["bookmark"], scoped: registration["is_security_scoped"])
+                guard let (url, _) = try? grant.resolve() else { return }
+                let accessing = url.startAccessingSecurityScopedResource()
+                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+                guard (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true,
+                      let actual = try? Self.ResolvedVolume(uuid: volumeUUID(url)),
+                      registeredVolume == nil || actual.uuid == registeredVolume else { return }
+                protectedPaths.append(url.standardizedFileURL.resolvingSymlinksInPath().path)
+            }
+            try LibraryDiskPath.removeEmptyAutoDeleteParent(base: root, relative: row.relativePath,
+                expectedParent: file.parentIdentity, registeredRoots: protectedPaths)
+        }
     }
 
     /// Stage the directory entry by an exclusive same-directory rename before
@@ -1235,18 +1272,23 @@ public actor LibraryFolderStore {
     /// returns to its original enrolled series and slot, whether immediately
     /// on reset or after a later scan. A different or missing file must not
     /// silently become a deletion receipt.
-    private static func pruneRestoredClassificationBlocks(in db: Database) throws {
+    static func pruneRestoredClassificationBlocks(in db: Database) throws {
         guard var state = try? LibraryAutoDeleteState.load(db),
               let blocks = state.classificationBlocks else { return }
         var remaining: [String: Set<LibraryAutoDeleteState.ClassificationBlock>] = [:]
+        var affected: Set<String> = []
         for rule in state.rules where rule.scope.isSeries {
             guard let excluded = blocks[rule.id], !excluded.isEmpty else { continue }
             let rows = try autoDeleteIndexedState(rule.scope, in: db)
             let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
-            let unresolved = excluded.filter { block in
-                guard let row = byID[block.mediaID] else { return true }
-                return row.season != block.season || row.episode != block.episode
+            let unresolved = try excluded.filter { block in
+                if let row = byID[block.mediaID], row.season == block.season, row.episode == block.episode { return false }
+                // Keep exact historical association while a rule still
+                // exists, so a subsequently verified move can recover it.
+                // Displaced history is not physical survival for expiry.
+                return try block.hasSurvivingEvidence(in: db, allowDisplacedHistory: true)
             }
+            if unresolved.count != excluded.count { affected.insert(rule.id) }
             if !unresolved.isEmpty { remaining[rule.id] = unresolved }
         }
         let previous = state
@@ -1254,6 +1296,8 @@ public actor LibraryFolderStore {
         if state != previous {
             state.eligibilityInvalidation = UUID()
             try state.save(db)
+            try LibraryAutoDeleteState.expireEmptySeriesRules(in: db, affectedShowIDs: [], affectedRuleIDs: affected)
+            try LibraryAutoDeleteState.purgeUnenrolledOrphanLocalShows(in: db)
         }
     }
 
@@ -1301,13 +1345,25 @@ public actor LibraryFolderStore {
     /// as the change, retaining Cancel/replay suppressions and valid deadlines.
     private static func invalidateAutoDeleteAfterStructuralLoss(ids: Set<Int64> = [], showIDs: Set<Int64> = [],
                                                                classificationSelection: [LibraryManualClassificationStore.Selection] = [],
-                                                               in db: Database) throws {
+                                                               classificationGroup: String? = nil, in db: Database) throws {
         var state: LibraryAutoDeleteState
         do { state = try LibraryAutoDeleteState.load(db) }
         catch is DecodingError { return }
         guard state.configuration.enabled, !state.rules.isEmpty else { return }
         let affected = try autoDeleteAffectedRules(state, ids: ids, showIDs: showIDs, in: db)
         guard !affected.isEmpty else { return }
+        if let group = classificationGroup {
+            for selection in classificationSelection where selection.kind == "episode" {
+                guard let showID = selection.showID else { continue }
+                let enrolled = try state.enrolledSeriesRuleIDs(forShowID: showID, in: db)
+                for ruleID in enrolled {
+                    if state.classificationBlocks == nil { state.classificationBlocks = [:] }
+                    state.classificationBlocks?[ruleID, default: []].insert(.init(mediaID: selection.mediaID,
+                        season: selection.season, episode: selection.episode, overrideGroup: group,
+                        addedAt: selection.addedAt, fingerprint: selection.fingerprint, resourceID: selection.resourceID))
+                }
+            }
+        }
         try withdrawIneligibleAutoDeleteRequests(&state, affected: affected, in: db)
         state.eligibilityInvalidation = UUID()
         try state.save(db)
@@ -1919,9 +1975,9 @@ public actor LibraryFolderStore {
                 if let item = try Row.fetchOne(db, sql: "SELECT show_id, season_number FROM item WHERE id = ?", arguments: [itemID]) {
                     let showID: Int64? = item["show_id"]
                     let season: Int? = item["season_number"]
+                    if let showID { affectedShows.insert(showID) }
                     try db.execute(sql: "DELETE FROM item WHERE id = ? AND NOT EXISTS(SELECT 1 FROM media_file WHERE item_id = ?)", arguments: [itemID, itemID])
                     if db.changesCount > 0, let showID {
-                        affectedShows.insert(showID)
                         if let season {
                             try db.execute(sql: """
                                 DELETE FROM season WHERE show_id = ? AND number = ?
@@ -1936,16 +1992,10 @@ public actor LibraryFolderStore {
             if let automatic, ids.contains(automatic.proof.mediaID) {
                 autoDelete?.recordDeletedEpisode(automatic)
             }
-            var removedRuleIDs: Set<String> = []
-            for showID in affectedShows {
-                let enrolled = try autoDelete?.enrolledSeriesRuleIDs(forShowID: showID, in: db) ?? []
-                if automatic != nil, !enrolled.isEmpty { continue }
-                try db.execute(sql: "DELETE FROM show WHERE id = ? AND NOT EXISTS(SELECT 1 FROM item WHERE show_id = ?)", arguments: [showID, showID])
-                if db.changesCount > 0 { removedRuleIDs.formUnion(enrolled) }
-            }
+            var affectedRules: Set<String> = []
             if var autoDelete {
                 let previous = try LibraryAutoDeleteState.load(db)
-                autoDelete.forgetDeleted(mediaIDs: Set(ids), removedRuleIDs: removedRuleIDs)
+                affectedRules = autoDelete.forgetDeleted(mediaIDs: Set(ids), removedRuleIDs: [])
                 // This context is supplied only by the scheduler after the
                 // exact physical unlink succeeded. Persist the slot with
                 // history purge, including a successful in-process retry.
@@ -1958,6 +2008,12 @@ public actor LibraryFolderStore {
                 }
                 if autoDelete != previous { try autoDelete.save(db) }
             }
+            try LibraryAutoDeleteState.expireEmptySeriesRules(in: db, affectedShowIDs: affectedShows, affectedRuleIDs: affectedRules)
+            let remainingRules = try? LibraryAutoDeleteState.load(db)
+            for showID in affectedShows {
+                if try remainingRules?.preservesOrphanShow(showID, in: db) == true { continue }
+                try db.execute(sql: "DELETE FROM show WHERE id = ? AND NOT EXISTS(SELECT 1 FROM item WHERE show_id = ?)", arguments: [showID, showID])
+            }
             if !ids.isEmpty { try LibrarySchema.rebuildSearchIndex(in: db) }
         }
     }
@@ -1966,6 +2022,7 @@ public actor LibraryFolderStore {
         while let pending = pendingPermanentPurges.first {
             try purgePermanentDiskFile(pending.file, removedAt: pending.removedAt, automatic: pending.automatic)
             pendingPermanentPurges.removeFirst()
+            if pending.automatic != nil { try? cleanupEmptyAutoDeleteFolder(pending.file) }
         }
     }
 
@@ -2396,8 +2453,20 @@ public actor LibraryFolderStore {
             let detachedVolume = try String.fetchOne(db, sql: "SELECT volume_uuid FROM library_folder WHERE id=?", arguments: [id])
             try Self.pruneAutoDeleteEpisodeReceipts(in: db)
             var enrolledMovieIDs: Set<Int64> = []
+            var enrolledShowIDs: Set<Int64> = []
+            var enrolledClassifiedIDs: Set<Int64> = []
             if var state = try? LibraryAutoDeleteState.load(db) {
                 enrolledMovieIDs = Set(state.rules.compactMap { $0.movieProof?.mediaID })
+                for block in (state.classificationBlocks ?? [:]).values.flatMap({ $0 }) where try block.hasSurvivingEvidence(in: db, allowDisplacedHistory: true) {
+                    enrolledClassifiedIDs.insert(block.mediaID)
+                }
+                let localShows = try Int64.fetchAll(db, sql: """
+                    SELECT DISTINCT i.show_id FROM item i JOIN media_file m ON m.item_id = i.id
+                    WHERE m.folder_id = ? AND i.show_id IS NOT NULL
+                    """, arguments: [id])
+                for showID in localShows where try !state.enrolledSeriesRuleIDs(forShowID: showID, in: db).isEmpty {
+                    enrolledShowIDs.insert(showID)
+                }
                 let previous = state
                 let registeredMovieIDs = Set(try Int64.fetchAll(db, sql: "SELECT id FROM media_file WHERE folder_id=?", arguments: [id]))
                 for index in state.rules.indices {
@@ -2414,7 +2483,7 @@ public actor LibraryFolderStore {
                 if state != previous { state.eligibilityInvalidation = UUID(); try state.save(db) }
             }
             let files = try Row.fetchAll(db, sql: """
-                SELECT m.id, m.rel_path, m.fingerprint, m.item_id, p.media_file_id AS history_id,
+                SELECT m.id, m.rel_path, m.fingerprint, m.item_id, i.show_id, p.media_file_id AS history_id,
                     m.user_visibility_updated_at IS NOT NULL AS has_visibility_decision,
                     (i.user_visibility_updated_at IS NOT NULL OR s.user_visibility_updated_at IS NOT NULL) AS has_item_visibility_decision,
                     EXISTS(SELECT 1 FROM media_playback_binding b WHERE b.media_file_id = m.id) AS has_binding
@@ -2433,6 +2502,8 @@ public actor LibraryFolderStore {
                 let fileID: Int64 = file["id"]
                 let historyID: Int64? = file["history_id"]
                 let itemID: Int64? = file["item_id"]
+                let showID: Int64? = file["show_id"]
+                let hasSeriesRule = showID.map { enrolledShowIDs.contains($0) } == true
                 let hasBinding: Bool = file["has_binding"]
                 let hasVisibilityDecision: Bool = file["has_visibility_decision"]
                 let hasItemVisibilityDecision: Bool = file["has_item_visibility_decision"]
@@ -2450,11 +2521,11 @@ public actor LibraryFolderStore {
                     // This is still an indexed movie in another registered
                     // folder. Keep both its playback and any live session on
                     // the indexed row so subsequent renames can track them.
-                    try LibraryScanIndex.absorbPlayback(from: fileID, into: survivor, in: db)
+                    try LibraryScanIndex.absorbSamePathAlias(from: fileID, into: survivor, in: db)
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                     continue
                 }
-                guard historyID != nil || hasBinding || hasVisibilityDecision || hasItemVisibilityDecision || enrolledMovieIDs.contains(fileID) else {
+                guard historyID != nil || hasBinding || hasVisibilityDecision || hasItemVisibilityDecision || enrolledMovieIDs.contains(fileID) || hasSeriesRule || enrolledClassifiedIDs.contains(fileID) else {
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                     continue
                 }
@@ -2467,7 +2538,7 @@ public actor LibraryFolderStore {
                     // records of the same file version. Keep the established
                     // indexed row and its logical association, merging any
                     // independent playback/visibility decisions into it.
-                    try LibraryScanIndex.absorbPlayback(from: standalone, into: fileID, in: db)
+                    try LibraryScanIndex.absorbSamePathAlias(from: standalone, into: fileID, in: db)
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [standalone])
                 }
                 // Unregister the folder, not the identity of a retained
@@ -2477,7 +2548,7 @@ public actor LibraryFolderStore {
                 try db.execute(sql: """
                     UPDATE media_file SET folder_id = NULL,
                         rel_path = ?, state = 'present', missing_since = NULL, playback_detached = 1,
-                        detached_volume_uuid = ? WHERE id = ?
+                        detached_displaced = 0, detached_volume_uuid = ? WHERE id = ?
                     """, arguments: [absolute, detachedVolume, fileID])
             }
             for item in affected {

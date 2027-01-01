@@ -271,6 +271,19 @@ enum LibrarySchema {
             // A recovery scan can distinguish it from expired Finder Trash.
             try db.execute(sql: "ALTER TABLE media_file ADD COLUMN app_undo_pending INTEGER NOT NULL DEFAULT 0 CHECK(app_undo_pending IN (0,1))")
         }
+        migrator.registerMigration("library-v18-expire-empty-series-rules") { db in
+            // Preserve displaced detached history and its original pathname
+            // for later verified move recovery, but not as physical survival.
+            if try !db.columns(in: "media_file").contains(where: { $0.name == "detached_displaced" }) {
+                try db.execute(sql: "ALTER TABLE media_file ADD COLUMN detached_displaced INTEGER NOT NULL DEFAULT 0 CHECK(detached_displaced IN (0,1))")
+            }
+            // Old versions retained fully deleted series indefinitely. No
+            // surviving indexed episode means there is no current enrollment
+            // scope; requiring fresh consent is safer than inheriting it.
+            try LibraryAutoDeleteState.recoverLegacyClassificationAssociations(in: db)
+            try LibraryAutoDeleteState.expireEmptySeriesRules(in: db)
+            try LibraryAutoDeleteState.purgeUnenrolledOrphanLocalShows(in: db)
+        }
         return migrator
     }
 
