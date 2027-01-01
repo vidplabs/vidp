@@ -571,7 +571,42 @@ final class LibraryAutoDeleteTests: XCTestCase {
         try await assertClassifiedCrossVolumeReconciliation(removesSource: true, replacesSource: true)
     }
 
-    private func assertClassifiedCrossVolumeReconciliation(removesSource: Bool, replacesSource: Bool = false) async throws {
+    func testVerifiedCrossVolumeMoveWithoutDestinationResourceIDPreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, missingDestinationID: true)
+    }
+
+    func testVerifiedCrossVolumeMoveWithoutSourceResourceIDPreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, missingSourceID: true)
+    }
+
+    func testVerifiedCrossVolumeMoveWithoutEitherResourceIDPreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, missingSourceID: true, missingDestinationID: true)
+    }
+
+    func testCrossVolumeCopyWithoutDestinationResourceIDDoesNotInheritAssociation() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: false, missingDestinationID: true)
+    }
+
+    func testVerifiedSameVolumeMoveWithoutSourceResourceIDPreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, missingSourceID: true, sameVolume: true)
+    }
+
+    func testVerifiedSameVolumeMoveWithoutDestinationResourceIDPreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, missingDestinationID: true, sameVolume: true)
+    }
+
+    func testVerifiedMoveWithoutDestinationVolumeOrResourceIDPreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, missingDestinationID: true, missingDestinationVolume: true)
+    }
+
+    func testVerifiedMoveWithoutSourceVolumeOrResourceIDPreservesEnrollment() async throws {
+        try await assertClassifiedCrossVolumeReconciliation(removesSource: true, missingSourceID: true, missingSourceVolume: true)
+    }
+
+    private func assertClassifiedCrossVolumeReconciliation(removesSource: Bool, replacesSource: Bool = false,
+                                                           missingSourceID: Bool = false, missingDestinationID: Bool = false,
+                                                           sameVolume: Bool = false, missingSourceVolume: Bool = false,
+                                                           missingDestinationVolume: Bool = false) async throws {
         let (root, db, store, files) = try await fixture(["QA Show S01E01.mkv"])
         let destination = root.appendingPathComponent("OtherVolume")
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
@@ -583,6 +618,18 @@ final class LibraryAutoDeleteTests: XCTestCase {
         _ = try await store.scan()
         try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
         let original = try await candidate(store, files[0])
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        if missingSourceID || missingSourceVolume {
+            try await pool.write { db in
+                if missingSourceID {
+                    try db.execute(sql: "UPDATE media_file SET file_resource_id=NULL WHERE id=?", arguments: [original.proof.mediaID])
+                }
+                if missingSourceVolume {
+                    try db.execute(sql: "UPDATE library_folder SET volume_uuid=NULL WHERE id=(SELECT folder_id FROM media_file WHERE id=?)", arguments: [original.proof.mediaID])
+                }
+            }
+        }
+        let originalResource = missingSourceID ? nil : original.proof.resourceID
         let classification = try await store.markNotMovieOrShow(.video(original.proof.mediaID))
         let override = try XCTUnwrap(classification)
         let moved = destination.appendingPathComponent(files[0].lastPathComponent)
@@ -590,16 +637,21 @@ final class LibraryAutoDeleteTests: XCTestCase {
         try FileManager.default.setAttributes([.modificationDate: modification], ofItemAtPath: moved.path)
         if removesSource { try FileManager.default.removeItem(at: files[0]) }
         if replacesSource { try Data(repeating: 90, count: 1_100_111).write(to: files[0]) }
-        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
         try await pool.write { db in
             let folders = try Row.fetchAll(db, sql: "SELECT id,last_known_path,bookmark,volume_uuid FROM library_folder")
             let inputs = try folders.map { row -> LibraryScanIndex.Input in
                 let id: Int64 = row["id"], path: String = row["last_known_path"]
                 let url = URL(fileURLWithPath: path)
                 let walk = try LibraryScanWalk.walk(.init(id: id, url: url, volume: nil), control: LibraryScanControl())
-                let volume: String? = path == destination.path ? "simulated-destination-volume" : row["volume_uuid"]
+                let isDestination = path == destination.path
+                let volume: String? = isDestination && missingDestinationVolume ? nil :
+                    (isDestination && !sameVolume ? "simulated-destination-volume" : row["volume_uuid"])
+                let files = isDestination && missingDestinationID ? walk.files.map {
+                    LibraryScanWalk.File(path: $0.path, size: $0.size, mtime: $0.mtime,
+                        resourceID: nil, fingerprint: $0.fingerprint, finderAddedAt: $0.finderAddedAt)
+                } : walk.files
                 let result = LibraryScanWalk.Result(root: .init(id: id, url: url, volume: volume),
-                    reachable: walk.reachable, complete: walk.complete, files: walk.files)
+                    reachable: walk.reachable, complete: walk.complete, files: files)
                 return .init(result: result, registeredPath: path, bookmark: row["bookmark"])
             }
             _ = try LibraryScanIndex.apply(inputs, in: db)
@@ -608,7 +660,8 @@ final class LibraryAutoDeleteTests: XCTestCase {
                 WHERE f.last_known_path=?
                 """, arguments: [destination.path]))
             let destinationID: Int64 = row["id"]
-            XCTAssertNotEqual(row["file_resource_id"] as Data?, original.proof.resourceID)
+            if missingDestinationID { XCTAssertNil(row["file_resource_id"] as Data?) }
+            else { XCTAssertNotEqual(row["file_resource_id"] as Data?, originalResource) }
             let block = try XCTUnwrap(LibraryAutoDeleteState.load(db).classificationBlocks?.values.first?.first)
             XCTAssertEqual(block.mediaID, original.proof.mediaID)
             XCTAssertTrue(try block.hasSurvivingEvidence(in: db))
@@ -617,16 +670,17 @@ final class LibraryAutoDeleteTests: XCTestCase {
                 XCTAssertEqual(block.resourceID, row["file_resource_id"] as Data?)
             } else {
                 XCTAssertNotEqual(destinationID, original.proof.mediaID)
-                XCTAssertEqual(block.resourceID, original.proof.resourceID)
+                XCTAssertEqual(block.resourceID, originalResource)
                 XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file"), 2)
             }
+            // Use the same pruning step as the ordinary scan while the
+            // simulated observations are still present in the database.
+            try LibraryFolderStore.pruneRestoredClassificationBlocks(in: db)
         }
-        // The simulated scan uses genuine file observations and the ordinary
-        // reconciliation path; a subsequent real-volume scan runs the normal
-        // classification pruning and scheduling transaction.
-        _ = try await store.scan()
         XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
         _ = try await store.resetOtherClassification(override.id)
+        // Restore genuine filesystem observations after resetting the override.
+        _ = try await store.scan()
         let restored = try await candidate(store, removesSource ? moved : files[0])
         XCTAssertEqual(restored.ruleID, original.ruleID)
         XCTAssertEqual(restored.proof.mediaID, original.proof.mediaID)

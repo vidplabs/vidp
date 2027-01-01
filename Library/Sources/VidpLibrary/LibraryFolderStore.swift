@@ -1272,7 +1272,7 @@ public actor LibraryFolderStore {
     /// returns to its original enrolled series and slot, whether immediately
     /// on reset or after a later scan. A different or missing file must not
     /// silently become a deletion receipt.
-    private static func pruneRestoredClassificationBlocks(in db: Database) throws {
+    static func pruneRestoredClassificationBlocks(in db: Database) throws {
         guard var state = try? LibraryAutoDeleteState.load(db),
               let blocks = state.classificationBlocks else { return }
         var remaining: [String: Set<LibraryAutoDeleteState.ClassificationBlock>] = [:]

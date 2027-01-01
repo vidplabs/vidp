@@ -417,13 +417,16 @@ enum LibraryScanIndex {
             }
             if let move = verifiedMove, !reused.contains(move.id) {
                 assigned[entry.path] = move.id
-                // The scanner has selected a unique move. Capture only
-                // vacated cross-volume sources with exact fingerprint, size
-                // and timestamp evidence, before merging or retiring rows.
-                if let observed = entry.identity, let fingerprint = entry.fallback {
+                // The scanner has already selected a verified move, using
+                // inode identity or a unique fingerprint match. Preserve
+                // classification evidence from its vacated, exact-content
+                // sources even if either filesystem supplies no resource ID
+                // or volume UUID. Never treat an occupied source or an
+                // unverified same-path replacement as a move.
+                if let fingerprint = entry.fallback {
                     let verified = Set(sourceAliases.filter {
-                        !reused.contains($0.id) && $0.identity.map { $0.volume != observed.volume } == true
-                            && $0.fallback == fingerprint && hasVacated($0)
+                        !reused.contains($0.id) && $0.fallback == fingerprint && hasVacated($0)
+                            && ($0.id != move.id || $0.resource != entry.file.resourceID)
                     }.map(\.id))
                     let evidence = try LibraryAutoDeleteState.classificationEvidenceForVerifiedMove(mediaIDs: verified, in: db)
                     if !evidence.isEmpty { classificationMoveEvidence[entry.path] = evidence }
