@@ -677,6 +677,16 @@ enum LibraryScanIndex {
             DELETE FROM season WHERE show_id IN (SELECT id FROM show WHERE local_group_key IS NOT NULL AND provider IS NULL)
               AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = season.show_id AND season_number = season.number);
             """)
+        if fullyObserved && !scanned.isEmpty {
+            // A replacement can leave only synthetic history without a
+            // normal missing-file purge. After a complete reconciliation,
+            // that history cannot by itself sustain a deletion enrollment.
+            let retiredShows = try Int64.fetchAll(db, sql: """
+                SELECT DISTINCT i.show_id FROM item i JOIN media_file m ON m.item_id = i.id
+                WHERE i.show_id IS NOT NULL AND instr('/' || m.rel_path || '/', '/.vidp-retired/') != 0
+                """)
+            confirmedPurged.shows.formUnion(retiredShows)
+        }
         try LibraryAutoDeleteState.expireEmptySeriesRules(in: db, affectedShowIDs: confirmedPurged.shows, affectedRuleIDs: confirmedPurged.rules)
         try LibraryAutoDeleteState.purgeUnenrolledOrphanLocalShows(in: db)
         let hasVisibilityDecision = try Bool.fetchOne(db, sql: """
@@ -728,13 +738,13 @@ enum LibraryScanIndex {
         for item in items {
             let row = try Row.fetchOne(db, sql: "SELECT show_id FROM item WHERE id = ?", arguments: [item])
             let showID: Int64? = row?["show_id"]
+            if let showID { affectedShows.insert(showID) }
             // Linked file versions share logical metadata. Delete only
             // an item whose last physical file entry was purged.
             try db.execute(sql: """
                 DELETE FROM item WHERE id = ? AND NOT EXISTS (SELECT 1 FROM media_file WHERE item_id = ?)
                 """, arguments: [item, item])
             if db.changesCount > 0 {
-                if let showID { affectedShows.insert(showID) }
                 try db.execute(sql: "DELETE FROM credit WHERE owner_type = 'item' AND owner_id = ?", arguments: [item])
             }
         }

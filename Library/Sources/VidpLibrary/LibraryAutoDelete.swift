@@ -192,6 +192,10 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         var fingerprint: Data? = nil
         var resourceID: Data? = nil
 
+        private static func isRetiredPath(_ path: String) -> Bool {
+            path.split(separator: "/").contains(".vidp-retired")
+        }
+
         func hasSurvivingEvidence(in db: Database) throws -> Bool {
             guard let overrideGroup, let addedAt,
                   let row = try Row.fetchOne(db, sql: """
@@ -199,7 +203,7 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
                            m.playback_detached, i.user_other_override, i.user_other_override_group
                     FROM media_file m JOIN item i ON i.id = m.item_id WHERE m.id = ?
                     """, arguments: [mediaID]),
-                  !(row["rel_path"] as String).hasPrefix(".vidp-retired/"),
+                  !Self.isRetiredPath(row["rel_path"]),
                   (row["added_at"] as Double) == addedAt,
                   (row["fingerprint"] as Data?) == fingerprint,
                   (row["file_resource_id"] as Data?) == resourceID else { return false }
@@ -420,6 +424,50 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         try !enrolledSeriesRuleIDs(forShowID: id, in: db).isEmpty
     }
 
+    /// The v18 migration runs before a new scan can attach old consent to a
+    /// download. An older explicit Other override retained its original
+    /// stored parser evidence, but not the rule association. Recover only
+    /// uniquely matching canonical local keys; never guess a provider ID,
+    /// a repurposed/suffixed grouping key or an ambiguous yearless identity.
+    static func recoverLegacyClassificationAssociations(in db: Database) throws {
+        guard var state = try? load(db), state.configuration.enabled else { return }
+        let previous = state
+        let rules = state.rules.filter { $0.scope.isSeries && $0.scope.provider == nil && $0.scope.providerID == nil }
+        guard !rules.isEmpty else { return }
+        let shows = try Row.fetchAll(db, sql: "SELECT local_group_key, year FROM show WHERE local_group_key IS NOT NULL")
+        let rows = try Row.fetchAll(db, sql: """
+            SELECT m.id, m.added_at, m.fingerprint, m.file_resource_id, m.parsed, m.local_grouping_context,
+                   i.user_other_override_group
+            FROM media_file m JOIN item i ON i.id = m.item_id
+            WHERE i.kind = 'other' AND i.user_other_override = 1 AND i.user_other_override_group IS NOT NULL
+              AND m.parsed IS NOT NULL AND m.local_grouping_context IS NOT NULL AND m.fingerprint IS NOT NULL
+              AND instr('/' || m.rel_path || '/', '/.vidp-retired/') = 0
+            """)
+        for row in rows {
+            let mediaID: Int64 = row["id"]
+            guard !(state.classificationBlocks ?? [:]).values.contains(where: { $0.contains(where: { $0.mediaID == mediaID }) }),
+                  let identity = LibraryLocalGroupingStore.legacyEpisodeIdentity(parsed: row["parsed"], context: row["local_grouping_context"]) else { continue }
+            let candidates = rules.filter { $0.scope.localKey == identity.key }
+            guard candidates.count == 1, let rule = candidates.first else { continue }
+            let competingShow = shows.contains { show in
+                let key: String = show["local_group_key"], year: Int? = show["year"]
+                guard key.hasPrefix(identity.titlePrefix) else { return false }
+                if key == identity.key { return year != identity.year }
+                return identity.year == nil || year == nil || year == identity.year || key.hasPrefix(identity.key + "\\u{0}")
+            }
+            let competingRule = rules.contains { other in
+                guard let key = other.scope.localKey, key != identity.key, key.hasPrefix(identity.titlePrefix) else { return false }
+                return identity.year == nil || key == identity.titlePrefix || key.hasPrefix(identity.titlePrefix + "\\u{0}") || key.hasPrefix(identity.key + "\\u{0}")
+            }
+            guard !competingShow, !competingRule else { continue }
+            if state.classificationBlocks == nil { state.classificationBlocks = [:] }
+            state.classificationBlocks?[rule.id, default: []].insert(.init(mediaID: mediaID,
+                season: identity.season, episode: identity.episode, overrideGroup: row["user_other_override_group"],
+                addedAt: row["added_at"], fingerprint: row["fingerprint"], resourceID: row["file_resource_id"]))
+        }
+        if state != previous { state.eligibilityInvalidation = UUID(); try state.save(db) }
+    }
+
     /// Called after confirmed file purges (and once during upgrade for legacy
     /// empty enrollments). Retain rules while any indexed version survives,
     /// including offline, hidden, ignored and detached rows. A grouping repair
@@ -443,7 +491,8 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
             var retainedEpisode = false
             for id in ids {
                 if try Bool.fetchOne(db, sql: """
-                    SELECT EXISTS(SELECT 1 FROM item i JOIN media_file m ON m.item_id = i.id WHERE i.show_id = ?)
+                    SELECT EXISTS(SELECT 1 FROM item i JOIN media_file m ON m.item_id = i.id
+                                  WHERE i.show_id = ? AND instr('/' || m.rel_path || '/', '/.vidp-retired/') = 0)
                     """, arguments: [id]) == true {
                     retainedEpisode = true
                     break

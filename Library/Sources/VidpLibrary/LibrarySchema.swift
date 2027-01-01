@@ -275,6 +275,7 @@ enum LibrarySchema {
             // Old versions retained fully deleted series indefinitely. No
             // surviving indexed episode means there is no current enrollment
             // scope; requiring fresh consent is safer than inheriting it.
+            try LibraryAutoDeleteState.recoverLegacyClassificationAssociations(in: db)
             try LibraryAutoDeleteState.expireEmptySeriesRules(in: db)
             try LibraryAutoDeleteState.purgeUnenrolledOrphanLocalShows(in: db)
         }

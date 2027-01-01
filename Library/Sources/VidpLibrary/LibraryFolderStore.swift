@@ -1972,9 +1972,9 @@ public actor LibraryFolderStore {
                 if let item = try Row.fetchOne(db, sql: "SELECT show_id, season_number FROM item WHERE id = ?", arguments: [itemID]) {
                     let showID: Int64? = item["show_id"]
                     let season: Int? = item["season_number"]
+                    if let showID { affectedShows.insert(showID) }
                     try db.execute(sql: "DELETE FROM item WHERE id = ? AND NOT EXISTS(SELECT 1 FROM media_file WHERE item_id = ?)", arguments: [itemID, itemID])
                     if db.changesCount > 0, let showID {
-                        affectedShows.insert(showID)
                         if let season {
                             try db.execute(sql: """
                                 DELETE FROM season WHERE show_id = ? AND number = ?
