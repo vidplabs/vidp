@@ -394,6 +394,40 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         try !enrolledSeriesRuleIDs(forShowID: id, in: db).isEmpty
     }
 
+    /// Called after confirmed file purges (and once during upgrade for legacy
+    /// empty enrollments). Retain rules while any indexed version survives,
+    /// including offline, hidden, ignored and detached rows. A grouping repair
+    /// or partial scan alone is not a confirmed deletion.
+    static func expireEmptySeriesRules(in db: Database, affectedShowIDs: Set<Int64>? = nil) throws {
+        if affectedShowIDs?.isEmpty == true { return }
+        try repairSeriesBindings(in: db)
+        guard var state = try? load(db), state.configuration.enabled else { return }
+        let previous = state
+        for rule in previous.rules where rule.scope.isSeries {
+            guard let row = try stableSeriesRow(rule.scope, in: db) else { continue }
+            let id: Int64 = row["id"]
+            guard affectedShowIDs?.contains(id) != false,
+                  try Bool.fetchOne(db, sql: """
+                    SELECT EXISTS(SELECT 1 FROM item i JOIN media_file m ON m.item_id = i.id WHERE i.show_id = ?)
+                    """, arguments: [id]) != true else { continue }
+            // A classified-as-other file is not evidence of a physical removal.
+            let blocks = previous.classificationBlocks?[rule.id] ?? []
+            var retainedClassification = false
+            for block in blocks {
+                if try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM media_file WHERE id = ?)", arguments: [block.mediaID]) == true {
+                    retainedClassification = true
+                    break
+                }
+            }
+            guard !retainedClassification else { continue }
+            state.disable(rule.id)
+        }
+        if state != previous {
+            state.eligibilityInvalidation = UUID()
+            try state.save(db)
+        }
+    }
+
     static func purgeUnenrolledOrphanLocalShows(in db: Database) throws {
         try repairSeriesBindings(in: db)
         guard let state = try? load(db) else { return }

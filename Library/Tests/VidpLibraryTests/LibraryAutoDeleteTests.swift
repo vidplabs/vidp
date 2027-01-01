@@ -400,17 +400,138 @@ final class LibraryAutoDeleteTests: XCTestCase {
         XCTAssertEqual(try state(db).pending.first { $0.eligibility.episode == 3 }?.due, third.due)
         try await mark(reopened, [additions[1]], at: completion.addingTimeInterval(40))
         XCTAssertEqual(try state(db).pending.compactMap { $0.eligibility.episode }, [1, 2, 3, 4, 5])
-        for _ in 1...5 {
+        for remaining in (0...4).reversed() {
             let result = try await reopened.processAutoDeleteDue(now: completion.addingTimeInterval(4000))
             XCTAssertEqual(result.deletedPaths.count, 1)
+            XCTAssertEqual(try state(db).rules.count, remaining > 0 ? 1 : 0)
         }
-        XCTAssertEqual(try state(db).rules.count, 1)
+        XCTAssertTrue(try state(db).pending.isEmpty)
+        XCTAssertNil(try state(db).deletedEpisodes)
+        let seasonFolder = files[0].deletingLastPathComponent()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: seasonFolder.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: seasonFolder.deletingLastPathComponent().path), "Do not prune ancestor folders")
+        let entries = try await reopened.autoDeleteEntries()
+        XCTAssertTrue(entries.isEmpty)
+        let database = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        try await database.pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM show"), 0)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM item"), 0)
+        }
         _ = try await reopened.scan()
         let sixth = files[0].deletingLastPathComponent().appendingPathComponent("QA Show S01E06.mkv")
+        try FileManager.default.createDirectory(at: sixth.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(repeating: 0x73, count: 1_100_111).write(to: sixth)
         _ = try await reopened.scan()
         try await mark(reopened, [sixth], at: completion.addingTimeInterval(5000))
+        let fresh = try await candidate(reopened, sixth)
+        XCTAssertFalse(fresh.enabled, "A newly downloaded episode after the last deletion requires fresh consent")
+        XCTAssertTrue(try state(db).pending.isEmpty)
+        try await reopened.enableAutoDelete(fresh, now: completion.addingTimeInterval(5000))
         XCTAssertEqual(try state(db).pending.compactMap { $0.eligibility.episode }, [6])
+    }
+
+    func testFolderCleanupWaitsForDurablePurgeAndRetriesWithoutTouchingOtherContent() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show/QA Show S01E01.mkv"])
+        let folder = files[0].deletingLastPathComponent()
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        try await mark(store, files, at: completion)
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            try db.execute(sql: "CREATE TRIGGER fixture_block_media_purge BEFORE DELETE ON media_file BEGIN SELECT RAISE(ABORT, 'fixture purge failure'); END")
+        }
+        let deleted = try await store.processAutoDeleteDue(now: completion.addingTimeInterval(3601))
+        XCTAssertEqual(deleted.deletedPaths.count, 1)
+        XCTAssertFalse(deleted.warnings.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files[0].path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path), "Do not remove the folder before database cleanup commits")
+        XCTAssertEqual(try state(db).rules.count, 1)
+        try await pool.write { db in try db.execute(sql: "DROP TRIGGER fixture_block_media_purge") }
+        _ = try await store.scan()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        XCTAssertTrue(try state(db).rules.isEmpty)
+    }
+
+    func testAutomaticCleanupProtectsRootAndFoldersContainingAnyOtherContent() async throws {
+        let (_, db, store, files) = try await fixture([
+            "Root Show S01E01.mkv", "Hidden Show/Hidden Show S01E01.mkv",
+            "Other Show/Other Show S01E01.mkv", "Empty Show/Empty Show S01E01.mkv"
+        ])
+        let hidden = files[1].deletingLastPathComponent().appendingPathComponent(".keep")
+        let nested = files[2].deletingLastPathComponent().appendingPathComponent("Empty Child")
+        try Data([9]).write(to: hidden)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        for file in files { try await store.enableAutoDelete(candidate(store, file), now: completion) }
+        try await mark(store, files, at: completion)
+        for _ in files {
+            let result = try await store.processAutoDeleteDue(now: completion.addingTimeInterval(3601))
+            XCTAssertEqual(result.deletedPaths.count, 1)
+            XCTAssertTrue(result.warnings.isEmpty)
+        }
+        XCTAssertTrue(try state(db).rules.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].deletingLastPathComponent().path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: hidden.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nested.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files[3].deletingLastPathComponent().path))
+    }
+
+    func testConfirmedExternalLastEpisodeAbsenceExpiresRuleButOfflineDoesNot() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show S01E01.mkv", "QA Show S01E02.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try XCTUnwrap(state(db).rules.first)
+        try FileManager.default.removeItem(at: files[0]); _ = try await store.scan()
+        XCTAssertEqual(try state(db).rules.map(\.id), [original.id])
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            let folder = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT id,last_known_path,bookmark,volume_uuid FROM library_folder"))
+            let root = LibraryScanRoot(id: folder["id"], url: files[1].deletingLastPathComponent(), volume: folder["volume_uuid"])
+            let offline = LibraryScanWalk.Result(root: root, reachable: false, complete: false, files: [])
+            _ = try LibraryScanIndex.apply([.init(result: offline, registeredPath: folder["last_known_path"], bookmark: folder["bookmark"])], in: db)
+            XCTAssertEqual(try LibraryAutoDeleteState.load(db).rules.map(\.id), [original.id])
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file"), 1)
+        }
+        _ = try await store.scan()
+        try FileManager.default.removeItem(at: files[1]); _ = try await store.scan()
+        XCTAssertTrue(try state(db).rules.isEmpty)
+        try await pool.read { db in XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM show"), 0) }
+    }
+
+    func testEmptyLegacyEnrollmentMigrationPreservesOfflineSeries() async throws {
+        let (_, db, store, files) = try await fixture(["Old Show S01E01.mkv", "Offline Show S01E01.mkv"])
+        for file in files { try await store.enableAutoDelete(candidate(store, file), now: completion) }
+        let old = try await candidate(store, files[0]), offline = try await candidate(store, files[1])
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            // Emulate the prior version after a confirmed last-episode deletion.
+            let oldShow = try XCTUnwrap(old.scope.showID)
+            try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [old.proof.mediaID])
+            try db.execute(sql: "DELETE FROM item WHERE show_id = ?", arguments: [oldShow])
+            try db.execute(sql: "DELETE FROM season WHERE show_id = ?", arguments: [oldShow])
+            try db.execute(sql: "UPDATE media_file SET state = 'offline' WHERE id = ?", arguments: [offline.proof.mediaID])
+            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'library-v18-expire-empty-series-rules'")
+        }
+        let upgraded = try state(db)
+        XCTAssertEqual(upgraded.rules.map(\.id), [try XCTUnwrap(offline.ruleID)])
+        let reopened = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator)
+        try await reopened.pool.read { db in
+            XCTAssertEqual(try String.fetchAll(db, sql: "SELECT title FROM show ORDER BY title"), ["Offline Show"])
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file WHERE state = 'offline'"), 1)
+        }
+    }
+
+    func testUnregisteredUnwatchedEnrolledEpisodeRetainsPhysicalIdentity() async throws {
+        let (_, db, store, files) = try await fixture(["Show S01E01.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let folders = try await store.folders()
+        try await store.remove(try XCTUnwrap(folders.first?.id))
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_file WHERE folder_id IS NULL AND playback_detached = 1"), 1)
+        }
+        try await store.add(files[0].deletingLastPathComponent()); _ = try await store.scan()
+        let restored = try await candidate(store, files[0])
+        XCTAssertEqual(restored.ruleID, original.ruleID)
+        XCTAssertEqual(restored.proof.mediaID, original.proof.mediaID)
     }
 
     func testTerminalEpisodeIsIndependentOfEarlierUnwatchedSeasons() async throws {

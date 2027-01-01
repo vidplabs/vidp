@@ -1102,7 +1102,7 @@ enum LibraryAutoDeleteMasterConsent {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Enable automatic permanent deletion?"
-        alert.informativeText = "This allows you to opt in to auto-delete for individual movies or TV shows. Opted-in files qualify when marked watched, automatically or manually, subject to the configured delay and series buffer. Vidp permanently deletes the file and its watch history. Files are not moved to Trash and there is no Undo. Enabling this setting alone does not create any deletion rules."
+        alert.informativeText = "This allows you to opt in to auto-delete for individual movies or TV shows. Opted-in files qualify when marked watched, automatically or manually, subject to the configured delay and series buffer. Vidp permanently deletes the file and its watch history, and removes its immediate folder if completely empty and not a registered Library folder. A series rule expires when all its episodes are deleted. Files are not moved to Trash and there is no Undo. Enabling this setting alone does not create any deletion rules."
         let cancel = alert.addButton(withTitle: "Cancel")
         cancel.keyEquivalent = "\r"
         let enable = alert.addButton(withTitle: "Enable")
@@ -1168,7 +1168,7 @@ struct LibraryAutoDeleteMasterControls: View {
             .disabled(controlsDisabled)
             .accessibilityLabel("Enable Auto-delete after watching")
 
-            Text("Permanently deletes opted-in watched files. No Trash or Undo. Turning off cancels all rules and pending deletions.").librarySettingsText(.information)
+            Text("Permanently deletes opted-in watched files and their immediate folder if empty (never a Library root). No Trash or Undo. Turning off cancels rules and pending deletions.").librarySettingsText(.information)
                 .fixedSize(horizontal: false, vertical: true)
 
             if loadFailed {

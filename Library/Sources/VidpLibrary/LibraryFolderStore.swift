@@ -706,15 +706,20 @@ public actor LibraryFolderStore {
                 if action == .permanent {
                     permanentPaths.append(file.url.path)
                     let removedAt = Date().timeIntervalSince1970
-                    do { try purgePermanentDiskFile(file, removedAt: removedAt, automatic: automatic) }
+                    var purged = false
+                    do { try purgePermanentDiskFile(file, removedAt: removedAt, automatic: automatic); purged = true }
                     catch {
                         // Retrying a transient SQLite failure is safe: version
                         // checks prevent purging any new path occupant.
-                        do { try purgePermanentDiskFile(file, removedAt: removedAt, automatic: automatic) }
+                        do { try purgePermanentDiskFile(file, removedAt: removedAt, automatic: automatic); purged = true }
                         catch {
                             pendingPermanentPurges.append((file, removedAt, automatic))
                             cleanupFailures.append("\(file.url.lastPathComponent): file deleted, but Library history cleanup failed (\(error.localizedDescription)). Rescan while Vidp is open to retry; do not assume history was removed.")
                         }
+                    }
+                    if purged, automatic != nil {
+                        do { try cleanupEmptyAutoDeleteFolder(file) }
+                        catch { cleanupFailures.append("\(file.url.lastPathComponent): video deleted; empty-folder cleanup failed (\(error.localizedDescription)).") }
                     }
                 } else {
                     if (try? updateDiskIndex(file, missing: true)) != true { needsRescan = true }
@@ -730,6 +735,38 @@ public actor LibraryFolderStore {
         return .init(requestedCount: plan.fileCount, succeededCount: succeeded, trashReceipts: receipts,
                      failures: failures, cleanupFailures: cleanupFailures, permanentlyDeletedPaths: permanentPaths,
                      needsRescan: needsRescan)
+    }
+
+    /// Optional physical cleanup follows the durable exact-file purge. It
+    /// resolves registered bookmarks read-only so a relocated root cannot be
+    /// accidentally removed or rewrite the paths used by the history purge.
+    private func cleanupEmptyAutoDeleteFolder(_ file: LibraryDiskPreparedFile) throws {
+        guard let row = file.rows.first else { return }
+        let parent = file.url.deletingLastPathComponent()
+        guard parent.path != row.folderPath,
+              (try? FileManager.default.contentsOfDirectory(atPath: parent.path).isEmpty) == true else { return }
+        try withDiskRoot(row) { root in
+            let registrations = try pool().read { db in
+                try Row.fetchAll(db, sql: "SELECT last_known_path, bookmark, is_security_scoped, volume_uuid FROM library_folder")
+            }
+            var protectedPaths: [String] = []
+            for registration in registrations {
+                protectedPaths.append(registration["last_known_path"])
+                let registeredVolume: String? = registration["volume_uuid"]
+                // A known different volume cannot be this immediate folder.
+                if let registeredVolume, let selectedVolume = row.volume, registeredVolume != selectedVolume { continue }
+                let grant = Grant(data: registration["bookmark"], scoped: registration["is_security_scoped"])
+                guard let (url, _) = try? grant.resolve() else { return }
+                let accessing = url.startAccessingSecurityScopedResource()
+                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+                guard (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true,
+                      let actual = try? Self.ResolvedVolume(uuid: volumeUUID(url)),
+                      registeredVolume == nil || actual.uuid == registeredVolume else { return }
+                protectedPaths.append(url.standardizedFileURL.resolvingSymlinksInPath().path)
+            }
+            try LibraryDiskPath.removeEmptyAutoDeleteParent(base: root, relative: row.relativePath,
+                expectedParent: file.parentIdentity, registeredRoots: protectedPaths)
+        }
     }
 
     /// Stage the directory entry by an exclusive same-directory rename before
@@ -1936,16 +1973,9 @@ public actor LibraryFolderStore {
             if let automatic, ids.contains(automatic.proof.mediaID) {
                 autoDelete?.recordDeletedEpisode(automatic)
             }
-            var removedRuleIDs: Set<String> = []
-            for showID in affectedShows {
-                let enrolled = try autoDelete?.enrolledSeriesRuleIDs(forShowID: showID, in: db) ?? []
-                if automatic != nil, !enrolled.isEmpty { continue }
-                try db.execute(sql: "DELETE FROM show WHERE id = ? AND NOT EXISTS(SELECT 1 FROM item WHERE show_id = ?)", arguments: [showID, showID])
-                if db.changesCount > 0 { removedRuleIDs.formUnion(enrolled) }
-            }
             if var autoDelete {
                 let previous = try LibraryAutoDeleteState.load(db)
-                autoDelete.forgetDeleted(mediaIDs: Set(ids), removedRuleIDs: removedRuleIDs)
+                autoDelete.forgetDeleted(mediaIDs: Set(ids), removedRuleIDs: [])
                 // This context is supplied only by the scheduler after the
                 // exact physical unlink succeeded. Persist the slot with
                 // history purge, including a successful in-process retry.
@@ -1958,6 +1988,12 @@ public actor LibraryFolderStore {
                 }
                 if autoDelete != previous { try autoDelete.save(db) }
             }
+            try LibraryAutoDeleteState.expireEmptySeriesRules(in: db, affectedShowIDs: affectedShows)
+            let remainingRules = try? LibraryAutoDeleteState.load(db)
+            for showID in affectedShows {
+                if try remainingRules?.preservesOrphanShow(showID, in: db) == true { continue }
+                try db.execute(sql: "DELETE FROM show WHERE id = ? AND NOT EXISTS(SELECT 1 FROM item WHERE show_id = ?)", arguments: [showID, showID])
+            }
             if !ids.isEmpty { try LibrarySchema.rebuildSearchIndex(in: db) }
         }
     }
@@ -1966,6 +2002,7 @@ public actor LibraryFolderStore {
         while let pending = pendingPermanentPurges.first {
             try purgePermanentDiskFile(pending.file, removedAt: pending.removedAt, automatic: pending.automatic)
             pendingPermanentPurges.removeFirst()
+            if pending.automatic != nil { try? cleanupEmptyAutoDeleteFolder(pending.file) }
         }
     }
 
@@ -2396,8 +2433,16 @@ public actor LibraryFolderStore {
             let detachedVolume = try String.fetchOne(db, sql: "SELECT volume_uuid FROM library_folder WHERE id=?", arguments: [id])
             try Self.pruneAutoDeleteEpisodeReceipts(in: db)
             var enrolledMovieIDs: Set<Int64> = []
+            var enrolledShowIDs: Set<Int64> = []
             if var state = try? LibraryAutoDeleteState.load(db) {
                 enrolledMovieIDs = Set(state.rules.compactMap { $0.movieProof?.mediaID })
+                let localShows = try Int64.fetchAll(db, sql: """
+                    SELECT DISTINCT i.show_id FROM item i JOIN media_file m ON m.item_id = i.id
+                    WHERE m.folder_id = ? AND i.show_id IS NOT NULL
+                    """, arguments: [id])
+                for showID in localShows where try !state.enrolledSeriesRuleIDs(forShowID: showID, in: db).isEmpty {
+                    enrolledShowIDs.insert(showID)
+                }
                 let previous = state
                 let registeredMovieIDs = Set(try Int64.fetchAll(db, sql: "SELECT id FROM media_file WHERE folder_id=?", arguments: [id]))
                 for index in state.rules.indices {
@@ -2414,7 +2459,7 @@ public actor LibraryFolderStore {
                 if state != previous { state.eligibilityInvalidation = UUID(); try state.save(db) }
             }
             let files = try Row.fetchAll(db, sql: """
-                SELECT m.id, m.rel_path, m.fingerprint, m.item_id, p.media_file_id AS history_id,
+                SELECT m.id, m.rel_path, m.fingerprint, m.item_id, i.show_id, p.media_file_id AS history_id,
                     m.user_visibility_updated_at IS NOT NULL AS has_visibility_decision,
                     (i.user_visibility_updated_at IS NOT NULL OR s.user_visibility_updated_at IS NOT NULL) AS has_item_visibility_decision,
                     EXISTS(SELECT 1 FROM media_playback_binding b WHERE b.media_file_id = m.id) AS has_binding
@@ -2433,6 +2478,8 @@ public actor LibraryFolderStore {
                 let fileID: Int64 = file["id"]
                 let historyID: Int64? = file["history_id"]
                 let itemID: Int64? = file["item_id"]
+                let showID: Int64? = file["show_id"]
+                let hasSeriesRule = showID.map { enrolledShowIDs.contains($0) } == true
                 let hasBinding: Bool = file["has_binding"]
                 let hasVisibilityDecision: Bool = file["has_visibility_decision"]
                 let hasItemVisibilityDecision: Bool = file["has_item_visibility_decision"]
@@ -2454,7 +2501,7 @@ public actor LibraryFolderStore {
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                     continue
                 }
-                guard historyID != nil || hasBinding || hasVisibilityDecision || hasItemVisibilityDecision || enrolledMovieIDs.contains(fileID) else {
+                guard historyID != nil || hasBinding || hasVisibilityDecision || hasItemVisibilityDecision || enrolledMovieIDs.contains(fileID) || hasSeriesRule else {
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                     continue
                 }
