@@ -213,6 +213,7 @@ final class HUDOverlayView: NSView {
         didSet { needsLayout = true }
     }
     var onQueueSelection: ((String) -> Void)?
+    var onQueueDismiss: (() -> Void)?
     private var muteGlass: HUDControlSurface!
     // These SF Symbol names are counterintuitive: the first draws outward arrows.
     private static let fullscreenEnterSymbol = "arrow.down.left.and.arrow.up.right"
@@ -1027,9 +1028,9 @@ final class HUDOverlayView: NSView {
 
     func toggleQueueSidebar() {
         if isQueueOpen { dismissQueueSidebar(); return }
-        guard isFileLoaded, playlistAvailable, !isPlaybackMenuOpen, let snapshot = queueSnapshot?() else { return }
+        guard isFileLoaded, playlistAvailable, !isPlaybackMenuOpen else { return }
         layoutSubtreeIfNeeded()
-        guard !queueGlass.view.isHidden, let frame = queueSidebarFrame else { return }
+        guard !queueGlass.view.isHidden, let frame = queueSidebarFrame, let snapshot = queueSnapshot?() else { return }
         dismissSettingsPopover()
         queuePreviousFocus = window?.firstResponder as? NSView
         revealControls()
@@ -1062,6 +1063,7 @@ final class HUDOverlayView: NSView {
         queuePreviousFocus = nil
         queueSidebar = nil
         sidebar.removeFromSuperview()
+        onQueueDismiss?()
         queueGlass.button.setAccessibilityValue("Closed")
         if restoreFocus, let window {
             if let previousFocus, previousFocus.window === window,

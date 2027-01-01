@@ -103,6 +103,40 @@ final class LibraryPlayerMetadataTests: XCTestCase {
         XCTAssertNil(try playback.queueMetadata(for: [files[0].path])[files[0].path])
     }
 
+    func testQueueSkipsFingerprintingUnindexedPaths() async throws {
+        let (root, _, _, pool, files) = try await fixture(["Indexed Show S02E01.mp4"])
+        let unindexed = (1...1000).map { root.appendingPathComponent("Unregistered/Video \($0).mp4").path }
+        var observed: [String] = []
+        let playback = LibraryPlaybackStore(pool: pool)
+        let queue = try playback.queueMetadata(for: unindexed + files.map(\.path), observe: { path in
+            observed.append(path)
+            return LibraryScanWalk.stablePlaybackObservation(at: path)
+        })
+        XCTAssertEqual(observed, files.map(\.path))
+        XCTAssertEqual(queue.count, 1)
+    }
+
+    func testCancelledQueueStopsAfterCurrentObservationAndDiscardsPartialResults() async throws {
+        let (_, _, _, pool, files) = try await fixture([
+            "Example Show S02E01.mp4", "Example Show S02E02.mp4", "Example Show S02E03.mp4"
+        ])
+        let playback = LibraryPlaybackStore(pool: pool)
+        let request = LibraryPlaybackSession.MetadataRequest()
+        var observed: [String] = []
+        let queue = try playback.queueMetadata(for: files.map(\.path), observe: { path in
+            observed.append(path)
+            let observation = LibraryScanWalk.stablePlaybackObservation(at: path)
+            request.cancel()
+            return observation
+        }, isCancelled: { request.isCancelled })
+        XCTAssertEqual(observed, [files[0].path])
+        XCTAssertTrue(queue.isEmpty)
+        XCTAssertTrue(try playback.queueMetadata(for: files.map(\.path), observe: { _ in
+            XCTFail("Already cancelled requests must not read files")
+            return nil
+        }, isCancelled: { request.isCancelled }).isEmpty)
+    }
+
     func testUnmatchedExcludedAndReplacedFileKeepsFilenameFallback() async throws {
         let (root, _, store, pool, files) = try await fixture(["Original Film (2024).mkv"])
         let indexed = try await store.indexedVideos()

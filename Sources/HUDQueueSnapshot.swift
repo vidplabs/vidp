@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Foundation
+import VidpLibrary
 
 struct HUDQueueSnapshot: Equatable {
     enum Status: String {
@@ -54,4 +55,39 @@ struct HUDQueueSnapshot: Equatable {
     static func pathIdentity(_ path: String) -> String { (path as NSString).standardizingPath }
 
     var upcomingCount: Int { items.filter { $0.status == .upcoming }.count }
+}
+
+/// Verified labels belong to one presentation of the sidebar, not to a
+/// persistent path. A closed/reopened queue starts with filename fallback.
+final class HUDQueueMetadataPresentation {
+    private(set) var values: [String: ParsedMedia] = [:]
+    private var generation = UUID()
+    private var request: LibraryPlaybackSession.MetadataRequest?
+
+    @discardableResult
+    func begin() -> UUID {
+        invalidate()
+        return generation
+    }
+
+    func invalidate() {
+        request?.cancel()
+        request = nil
+        generation = UUID()
+        values.removeAll()
+    }
+
+    func track(_ request: LibraryPlaybackSession.MetadataRequest, generation: UUID) {
+        guard self.generation == generation else { request.cancel(); return }
+        self.request = request
+    }
+
+    @discardableResult
+    func resolve(_ metadata: [String: ParsedMedia], generation: UUID) -> Bool {
+        guard self.generation == generation else { return false }
+        request = nil
+        values.removeAll()
+        for (path, media) in metadata { values[HUDQueueSnapshot.pathIdentity(path)] = media }
+        return true
+    }
 }

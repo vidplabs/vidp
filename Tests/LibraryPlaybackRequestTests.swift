@@ -91,9 +91,13 @@ final class LibraryPlaybackRequestTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let playback = LibraryPlaybackSession(defaults: defaults, databaseURL: database)
+        var cancelledCallback = false
+        let cancelled = playback.loadQueueMetadata(paths: paths) { _ in cancelledCallback = true }
+        cancelled.cancel()
         let metadata: [String: ParsedMedia] = await withCheckedContinuation { continuation in
             playback.loadQueueMetadata(paths: paths) { continuation.resume(returning: $0) }
         }
+        XCTAssertFalse(cancelledCallback, "Superseded verification must not publish stale labels")
         XCTAssertEqual(metadata.count, 2)
         let snapshot = HUDQueueSnapshot(paths: paths, currentPath: paths[0], indexedMetadata: metadata)
         XCTAssertEqual(snapshot.items.map(\.metadata), ["2022 · S02E01", "2022 · S02E02"])

@@ -409,17 +409,47 @@ struct LibraryPlaybackStore {
 
     /// Queue presentation uses the same verified indexed metadata as a loaded
     /// player, without creating playback bindings or modifying playback state.
-    func queueMetadata(for paths: [String]) throws -> [String: ParsedMedia] {
+    func queueMetadata(for paths: [String],
+                       observe: (String) -> LibraryScanWalk.PlaybackObservation? = LibraryScanWalk.stablePlaybackObservation(at:),
+                       isCancelled: () -> Bool = { false }) throws -> [String: ParsedMedia] {
         var result: [String: ParsedMedia] = [:]
-        for path in Set(paths) {
-            let initialVolume = volumeUUID(URL(fileURLWithPath: path))
-            guard let observation = LibraryScanWalk.stablePlaybackObservation(at: path),
-                  initialVolume == volumeUUID(URL(fileURLWithPath: path)) else { continue }
-            if let media = try playerMetadata(at: path, observation: observation, token: nil, volume: initialVolume) {
-                result[path] = media
+        let paths = Array(Set(paths)).sorted()
+        // The exact registered-path index is cheap to query. Do not even
+        // stat or sample unrelated files, and keep all file reads outside
+        // SQLite transactions. Chunk the lookup to bound bind parameters.
+        for start in stride(from: 0, to: paths.count, by: 200) {
+            guard !isCancelled() else { return [:] }
+            let batch = Array(paths[start..<min(start + 200, paths.count)])
+            let placeholders = batch.indices.map { "(\($0), ?)" }.joined(separator: ", ")
+            let indices = try pool.read { db in
+                try Int.fetchAll(db, sql: """
+                    WITH requested(idx, path) AS (VALUES \(placeholders))
+                    SELECT DISTINCT r.idx FROM requested r
+                    CROSS JOIN library_folder f
+                    CROSS JOIN media_file m
+                    JOIN item i ON i.id = m.item_id
+                    LEFT JOIN show s ON s.id = i.show_id
+                    WHERE f.enabled = 1
+                      AND substr(r.path, 1, length(rtrim(f.last_known_path, '/')) + 1) = rtrim(f.last_known_path, '/') || '/'
+                      AND m.folder_id = f.id
+                      AND m.rel_path = substr(r.path, length(rtrim(f.last_known_path, '/')) + 2)
+                      AND m.state = 'present' AND m.fingerprint IS NOT NULL AND m.user_ignored = 0
+                      AND i.user_hidden = 0 AND coalesce(s.user_hidden, 0) = 0
+                    ORDER BY r.idx
+                    """, arguments: StatementArguments(batch))
+            }
+            for index in indices {
+                guard !isCancelled() else { return [:] }
+                let path = batch[index]
+                let initialVolume = volumeUUID(URL(fileURLWithPath: path))
+                guard !isCancelled(), let observation = observe(path),
+                      !isCancelled(), initialVolume == volumeUUID(URL(fileURLWithPath: path)) else { continue }
+                if let media = try playerMetadata(at: path, observation: observation, token: nil, volume: initialVolume) {
+                    result[path] = media
+                }
             }
         }
-        return result
+        return isCancelled() ? [:] : result
     }
 
     private func playerMetadata(at path: String, observation: LibraryScanWalk.PlaybackObservation,
