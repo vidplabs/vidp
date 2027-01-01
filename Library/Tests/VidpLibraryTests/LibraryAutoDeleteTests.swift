@@ -956,12 +956,17 @@ final class LibraryAutoDeleteTests: XCTestCase {
         try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: false, classified: true, restore: true)
     }
 
+    func testResetDisplacedStandaloneClassificationBeforeRestorationPreservesEnrollment() async throws {
+        try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: false, classified: true, restore: true, resetBeforeRestore: true)
+    }
+
     func testRestorationAfterExpiryDoesNotRecreateSeriesEnrollment() async throws {
         try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: false, restore: true, afterExpiry: true)
     }
 
     private func assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: Bool, classified: Bool = false,
-                                                                      restore: Bool = false, afterExpiry: Bool = false) async throws {
+                                                                      restore: Bool = false, afterExpiry: Bool = false,
+                                                                      resetBeforeRestore: Bool = false) async throws {
         let (root, db, store, files) = try await fixture(["QA Show S01E01.mkv"])
         try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
         let original = try await candidate(store, files[0])
@@ -1021,6 +1026,15 @@ final class LibraryAutoDeleteTests: XCTestCase {
             try await pool.read { db in
                 XCTAssertTrue(try XCTUnwrap(Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID])))
             }
+            if resetBeforeRestore, let override {
+                let changed = try await store.resetOtherClassification(override.id)
+                XCTAssertEqual(changed, 1)
+                try await pool.read { db in
+                    let block = try XCTUnwrap(LibraryAutoDeleteState.load(db).classificationBlocks?.values.first?.first)
+                    XCTAssertFalse(try block.hasSurvivingEvidence(in: db))
+                    XCTAssertTrue(try block.hasSurvivingEvidence(in: db, allowDisplacedHistory: true))
+                }
+            }
             if !afterExpiry {
                 // A different encode at the exact path is not restoration.
                 try Data(repeating: 200, count: 1_100_500).write(to: moved)
@@ -1039,6 +1053,19 @@ final class LibraryAutoDeleteTests: XCTestCase {
                 }
             }
         }
+        if let override, !restore {
+            // Resetting a confirmed-absent unregistered file must keep its
+            // history distinct from physical survival, not create consent.
+            try await store.remove(outsideID)
+            let changed = try await store.resetOtherClassification(override.id)
+            XCTAssertEqual(changed, 1)
+            try await pool.read { db in
+                let block = try XCTUnwrap(LibraryAutoDeleteState.load(db).classificationBlocks?.values.first?.first)
+                XCTAssertEqual(block.mediaID, original.proof.mediaID)
+                XCTAssertFalse(try block.hasSurvivingEvidence(in: db))
+                XCTAssertTrue(try block.hasSurvivingEvidence(in: db, allowDisplacedHistory: true))
+            }
+        }
         let rows = try await store.indexedVideos()
         let folders = try await store.folders()
         for row in rows {
@@ -1050,9 +1077,20 @@ final class LibraryAutoDeleteTests: XCTestCase {
         if restore && !afterExpiry {
             XCTAssertTrue(FileManager.default.fileExists(atPath: moved.path))
             XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+            if let override, !resetBeforeRestore {
+                // Reset while the surviving original is still outside the
+                // Library. No parser/regrouping has run for it yet.
+                let changed = try await store.resetOtherClassification(override.id)
+                XCTAssertEqual(changed, 1)
+                XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+                try await pool.read { db in
+                    let block = try XCTUnwrap(LibraryAutoDeleteState.load(db).classificationBlocks?.values.first?.first)
+                    XCTAssertEqual(block.mediaID, original.proof.mediaID)
+                    XCTAssertTrue(try block.hasSurvivingEvidence(in: db))
+                }
+            }
             try await store.add(outside)
             _ = try await store.scan()
-            if let override { _ = try await store.resetOtherClassification(override.id) }
             let restored = try await candidate(store, moved)
             XCTAssertEqual(restored.ruleID, original.ruleID)
             XCTAssertTrue(restored.enabled)

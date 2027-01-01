@@ -208,10 +208,18 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
                   (row["added_at"] as Double) == addedAt,
                   (row["fingerprint"] as Data?) == fingerprint,
                   (row["file_resource_id"] as Data?) == resourceID else { return false }
-            // A reset performed while unregistered cannot re-infer the
-            // classified item yet. Retain its proven detached identity only.
-            return ((row["user_other_override"] as Bool) && (row["user_other_override_group"] as String?) == overrideGroup)
-                || ((row["folder_id"] as Int64?) == nil && (row["playback_detached"] as Bool))
+            // A reset performed outside a registered folder cannot re-infer
+            // the episode yet. Direct playback may have converted a detached
+            // record to standalone history, but its original classification
+            // association still has the same media ID, creation time, and
+            // file evidence. Retain that association until regrouping; the
+            // displacement guard above distinguishes confirmed loss from
+            // uncertainty, independently of the playback bookkeeping flag.
+            if row["user_other_override"] as Bool {
+                return (row["user_other_override_group"] as String?) == overrideGroup
+            }
+            return (row["folder_id"] as Int64?) == nil
+                && ((row["playback_detached"] as Bool) || fingerprint != nil)
         }
     }
     struct Suppression: Codable, Equatable, Sendable {
