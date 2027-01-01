@@ -671,7 +671,7 @@ enum LibraryScanIndex {
                   AND (app_trashed = 0 OR app_undo_pending = 1)
                 """)
             var displacedIDs: Set<Int64> = []
-            let observedDigests = Set(reconcilable.compactMap { $0.file.fingerprint })
+            let reconciledPaths = Set(reconcilable.map(\.absolutePath))
             for row in detached {
                 let id: Int64 = row["id"]
                 guard !protectedTrashIDs.contains(id) else { continue }
@@ -688,33 +688,43 @@ enum LibraryScanIndex {
                               && path.hasPrefix(root == "/" ? "/" : root + "/")
                       }), newerByPath[path] == nil, !deferredPaths.contains(path),
                       !removalGuards.contains(LibraryPlaybackStore.permanentRemovalPathKey(path)) else { continue }
-                if let resource: Data = row["file_resource_id"] {
-                    let digest: Data? = row["fingerprint"]
-                    // Legacy detached rows may not have saved a volume.
-                    // Matching resource/content is evidence to hold, not
-                    // enough by itself to transfer deletion consent.
-                    if listedByResource[resource]?.contains(where: { entry in
+                let digest: Data? = row["fingerprint"]
+                let possibleSameResource = (row["file_resource_id"] as Data?).map { resource in
+                    listedByResource[resource, default: []].filter { entry in
                         entry.root.volume == oldVolume
                             && (entry.file.fingerprint == nil || entry.file.fingerprint == digest)
-                    }) == true { continue }
-                }
-                // The complete same-volume scan positively observed a new
-                // encode at the original path, after all move reconciliation.
-                // Keep the detached history/path for later proven recovery,
-                // but do not let it sustain deletion enrollment. If another
-                // possible old version was observed, retain the uncertainty.
-                if let digest: Data = row["fingerprint"], !observedDigests.contains(digest),
-                   currentByAbsolute[path]?.contains(where: {
-                       $0.root.volume == oldVolume && scanned.contains($0.root.id)
-                           && $0.file.fingerprint != nil && $0.file.fingerprint != digest
-                   }) == true,
-                   (try? URL(fileURLWithPath: covering.registeredPath).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString) == oldVolume {
+                    }
+                } ?? []
+                // A conclusively vacated pathname is no longer a
+                // surviving episode, regardless of ambiguous equal bytes
+                // elsewhere. Verified, reconciled destinations already have
+                // their own media rows and count independently. Preserve
+                // detached history for later proven recovery rather than
+                // counting it as another physical file. If a matching
+                // resource could not be verified/indexed, retain uncertainty.
+                let replaced = digest.map { oldDigest in
+                    currentByAbsolute[path]?.contains(where: {
+                        $0.root.volume == oldVolume && scanned.contains($0.root.id)
+                            && $0.file.fingerprint != nil && $0.file.fingerprint != oldDigest
+                    }) == true
+                    && (try? URL(fileURLWithPath: covering.registeredPath).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString) == oldVolume
+                } == true
+                let absentWithIndexedAliases = !possibleSameResource.isEmpty
+                    && !listedAbsolutePaths.contains(path)
+                    && confirmedAbsent(path, root: covering.registeredPath, expectedVolume: oldVolume)
+                if (replaced || absentWithIndexedAliases),
+                   !possibleSameResource.contains(where: {
+                       $0.file.fingerprint == nil || !reconciledPaths.contains($0.absolutePath)
+                   }) {
                     if !(row["detached_displaced"] as Bool) {
                         try db.execute(sql: "UPDATE media_file SET detached_displaced=1 WHERE id=?", arguments: [id])
                         displacedIDs.insert(id)
                     }
                     continue
                 }
+                // If there was no positive replacement, a matching resource
+                // remains evidence against purging a possibly moved file.
+                guard possibleSameResource.isEmpty else { continue }
                 // History already displaced by a confirmed replacement is
                 // not a real missing pathname to purge after that encode goes.
                 // Nor should scanning purge standalone playback history.
