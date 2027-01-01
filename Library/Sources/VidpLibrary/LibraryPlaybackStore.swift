@@ -354,13 +354,14 @@ struct LibraryPlaybackStore {
 
     func bindPlayback(for path: String, captureMetadataIdentity: Bool = false) throws -> (Binding, State?) {
         let revision = try pool.write { try Self.nextObservationRevision(in: $0) }
-        // Reuse the existing bounded file observation when the player needs
-        // indexed metadata. If identity cannot be proven, preserve the normal
-        // playback binding behavior and let the HUD keep its filename title.
+        // Sample the file once with stable identity evidence for physical
+        // survival and, when requested, indexed HUD metadata. Preserve the
+        // existing playback fallback if stable identity cannot be proven.
         let url = URL(fileURLWithPath: path)
         let initialVolume = volumeUUID(url)
-        let observation = captureMetadataIdentity ? LibraryScanWalk.stablePlaybackObservation(at: path) : nil
-        let fingerprint = observation?.fingerprint ?? LibraryScanWalk.playbackFingerprint(at: path)
+        let verifiedObservation = LibraryScanWalk.stablePlaybackObservation(at: path)
+        let observation = captureMetadataIdentity ? verifiedObservation : nil
+        let fingerprint = verifiedObservation?.fingerprint ?? LibraryScanWalk.playbackFingerprint(at: path)
         let finalVolume = volumeUUID(URL(fileURLWithPath: path))
         guard initialVolume == finalVolume else { throw CocoaError(.fileReadUnknown) }
         let volume = finalVolume
@@ -374,6 +375,18 @@ struct LibraryPlaybackStore {
             }
             let id = try Self.boundMediaFile(path: path, fingerprint: fingerprint, volume: volume,
                                             timestamp: Date().timeIntervalSince1970, in: db)
+            // Only an actual, verified open may restore physical survival
+            // to retained displaced history. A checkpoint can reuse a row
+            // for watch history, but cannot prove that a file returned.
+            if let verifiedObservation, let volume,
+               try Bool.fetchOne(db, sql: """
+                    SELECT EXISTS(SELECT 1 FROM media_file WHERE id=? AND folder_id IS NULL
+                      AND rel_path=? AND fingerprint=? AND detached_volume_uuid=?
+                      AND detached_displaced=1 AND app_trashed=0 AND app_undo_pending=0)
+                    """, arguments: [id, path, verifiedObservation.fingerprint, volume]) == true,
+               verifiedObservation.stillCurrent(at: path) {
+                try db.execute(sql: "UPDATE media_file SET detached_displaced=0 WHERE id=?", arguments: [id])
+            }
             if let fingerprint {
                 // Only opening or scanning can establish what is on disk at
                 // this path. A checkpoint from an already-open stream cannot.
@@ -599,7 +612,7 @@ struct LibraryPlaybackStore {
             }
 
             if let id = try detachedHistoryID(at: path, fingerprint: fingerprint, volumeScoped: true, volume: volume, in: db) {
-                try db.execute(sql: "UPDATE media_file SET rel_path = ?, playback_detached = 0, detached_displaced = 0 WHERE id = ?",
+                try db.execute(sql: "UPDATE media_file SET rel_path = ?, playback_detached = 0 WHERE id = ?",
                                arguments: [path, id])
                 try claimStandaloneVolume(id, volume: volume, in: db)
                 return id

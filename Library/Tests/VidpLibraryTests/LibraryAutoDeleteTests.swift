@@ -948,14 +948,25 @@ final class LibraryAutoDeleteTests: XCTestCase {
         try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: false, classified: true)
     }
 
-    private func assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: Bool, classified: Bool = false) async throws {
+    func testRestoredStandalonePlaybackPreservesSeriesEnrollment() async throws {
+        try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: false, restore: true)
+    }
+
+    func testRestoredClassifiedStandalonePlaybackPreservesSeriesEnrollment() async throws {
+        try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: false, classified: true, restore: true)
+    }
+
+    func testRestorationAfterExpiryDoesNotRecreateSeriesEnrollment() async throws {
+        try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: false, restore: true, afterExpiry: true)
+    }
+
+    private func assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: Bool, classified: Bool = false,
+                                                                      restore: Bool = false, afterExpiry: Bool = false) async throws {
         let (root, db, store, files) = try await fixture(["QA Show S01E01.mkv"])
         try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
         let original = try await candidate(store, files[0])
-        if classified {
-            let override = try await store.markNotMovieOrShow(.video(original.proof.mediaID))
-            XCTAssertNotNil(override)
-        }
+        let override = classified ? try await store.markNotMovieOrShow(.video(original.proof.mediaID)) : nil
+        if classified { XCTAssertNotNil(override) }
         let folder = files[0].deletingLastPathComponent()
         let outside = root.appendingPathComponent("Outside")
         try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
@@ -977,8 +988,11 @@ final class LibraryAutoDeleteTests: XCTestCase {
         }
         // The recovered standalone identity is either displaced or deleted
         // externally. Scanning an unrelated root alone is not proof of loss.
+        let trash = root.appendingPathComponent("Synthetic Trash")
         if replace {
             try Data(repeating: 77, count: 1_100_222).write(to: moved, options: .atomic)
+        } else if restore {
+            try FileManager.default.moveItem(at: moved, to: trash)
         } else {
             try FileManager.default.removeItem(at: moved)
         }
@@ -998,6 +1012,33 @@ final class LibraryAutoDeleteTests: XCTestCase {
         try await pool.read { db in
             XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), true)
         }
+        if restore {
+            try await store.remove(outsideID)
+            // An old playback checkpoint cannot prove that a missing file
+            // has returned. Restore from an isolated synthetic Trash and
+            // open the exact original bytes at their same-volume pathname.
+            try playback.savePosition(for: moved.path, position: 42, duration: 2000, binding: binding)
+            try await pool.read { db in
+                XCTAssertTrue(try XCTUnwrap(Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID])))
+            }
+            if !afterExpiry {
+                // A different encode at the exact path is not restoration.
+                try Data(repeating: 200, count: 1_100_500).write(to: moved)
+                let (unrelated, _) = try playback.bindPlayback(for: moved.path)
+                XCTAssertNotEqual(unrelated.id, original.proof.mediaID)
+                try await pool.read { db in
+                    XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), true)
+                }
+                try FileManager.default.removeItem(at: moved)
+                try FileManager.default.moveItem(at: trash, to: moved)
+                let (restored, history) = try playback.bindPlayback(for: moved.path)
+                XCTAssertEqual(restored.id, original.proof.mediaID)
+                XCTAssertEqual(history?.position, 42)
+                try await pool.read { db in
+                    XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), false)
+                }
+            }
+        }
         let rows = try await store.indexedVideos()
         let folders = try await store.folders()
         for row in rows {
@@ -1006,7 +1047,30 @@ final class LibraryAutoDeleteTests: XCTestCase {
             let result = try await store.removeDiskFiles(plan, action: .permanent)
             XCTAssertEqual(result.permanentlyDeletedPaths.count, 1)
         }
+        if restore && !afterExpiry {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: moved.path))
+            XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+            try await store.add(outside)
+            _ = try await store.scan()
+            if let override { _ = try await store.resetOtherClassification(override.id) }
+            let restored = try await candidate(store, moved)
+            XCTAssertEqual(restored.ruleID, original.ruleID)
+            XCTAssertTrue(restored.enabled)
+            return
+        }
         XCTAssertTrue(try state(db).rules.isEmpty)
+        if afterExpiry {
+            try FileManager.default.moveItem(at: trash, to: moved)
+            let (restored, history) = try playback.bindPlayback(for: moved.path)
+            XCTAssertEqual(restored.id, original.proof.mediaID)
+            XCTAssertEqual(history?.position, 42)
+            try await store.add(outside)
+            _ = try await store.scan()
+            let restoredCandidate = try await candidate(store, moved)
+            XCTAssertFalse(restoredCandidate.enabled)
+            XCTAssertTrue(try state(db).rules.isEmpty)
+            return
+        }
         let new = folder.appendingPathComponent("QA Show S01E02.mkv")
         try Data(repeating: 45, count: 1_100_020).write(to: new)
         _ = try await store.scan()
