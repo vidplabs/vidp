@@ -337,6 +337,7 @@ enum LibraryScanIndex {
         }
 
         var assigned: [Path: Int64] = [:]
+        var classificationMoveEvidence: [Path: [String: Set<LibraryAutoDeleteState.ClassificationBlock>]] = [:]
         var reused: Set<Int64> = []
 
         for entry in reconcilable {
@@ -416,6 +417,17 @@ enum LibraryScanIndex {
             }
             if let move = verifiedMove, !reused.contains(move.id) {
                 assigned[entry.path] = move.id
+                // The scanner has selected a unique move. Capture only
+                // vacated cross-volume sources with exact fingerprint, size
+                // and timestamp evidence, before merging or retiring rows.
+                if let observed = entry.identity, let fingerprint = entry.fallback {
+                    let verified = Set(sourceAliases.filter {
+                        !reused.contains($0.id) && $0.identity.map { $0.volume != observed.volume } == true
+                            && $0.fallback == fingerprint && hasVacated($0)
+                    }.map(\.id))
+                    let evidence = try LibraryAutoDeleteState.classificationEvidenceForVerifiedMove(mediaIDs: verified, in: db)
+                    if !evidence.isEmpty { classificationMoveEvidence[entry.path] = evidence }
+                }
                 reused.insert(move.id)
                 for alias in sourceAliases where alias.id != move.id && !reused.contains(alias.id) {
                     try absorbPlayback(from: alias.id, into: move.id, in: db)
@@ -553,6 +565,9 @@ enum LibraryScanIndex {
             try LibraryLocalGroupingStore.assign(mediaID: mediaID, path: file.path,
                 folderName: entry.root.url.lastPathComponent, hint: hints[entry.root.id] ?? .mixed,
                 inferenceYear: inferenceYear, in: db)
+            if let evidence = classificationMoveEvidence[entry.path], assigned[entry.path] == mediaID {
+                try LibraryAutoDeleteState.refreshClassificationAfterVerifiedMove(evidence, mediaID: mediaID, in: db)
+            }
         }
         // Keep walking ignored identities so renames and replacements still
         // reconcile normally, but don't report ignored files as indexed

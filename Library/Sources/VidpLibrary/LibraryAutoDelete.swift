@@ -468,6 +468,53 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         if state != previous { state.eligibilityInvalidation = UUID(); try state.save(db) }
     }
 
+    // Capture the original association before verified move reconciliation
+    // can absorb aliases or temporarily retire an occupied source pathname.
+    static func classificationEvidenceForVerifiedMove(mediaIDs: Set<Int64>, in db: Database)
+        throws -> [String: Set<ClassificationBlock>] {
+        guard !mediaIDs.isEmpty, let state = try? load(db),
+              let blocks = state.classificationBlocks else { return [:] }
+        var evidence: [String: Set<ClassificationBlock>] = [:]
+        for (ruleID, entries) in blocks {
+            let verified = try entries.filter {
+                guard mediaIDs.contains($0.mediaID) else { return false }
+                return try $0.hasSurvivingEvidence(in: db)
+            }
+            if !verified.isEmpty { evidence[ruleID] = verified }
+        }
+        return evidence
+    }
+
+    // Only preserve an already-proven association after reconciliation; the
+    // destination must retain that exact override group and file fingerprint.
+    static func refreshClassificationAfterVerifiedMove(_ evidence: [String: Set<ClassificationBlock>],
+                                                        mediaID: Int64, in db: Database) throws {
+        guard !evidence.isEmpty, var state = try? load(db),
+              let row = try Row.fetchOne(db, sql: """
+                SELECT m.added_at, m.fingerprint, m.file_resource_id, i.user_other_override_group
+                FROM media_file m JOIN item i ON i.id = m.item_id
+                WHERE m.id = ? AND i.user_other_override = 1
+                """, arguments: [mediaID]) else { return }
+        let previous = state
+        for (ruleID, verified) in evidence {
+            guard var entries = state.classificationBlocks?[ruleID] else { continue }
+            for block in verified where entries.contains(block) {
+                guard let fingerprint = block.fingerprint, (row["fingerprint"] as Data?) == fingerprint,
+                      let group = block.overrideGroup, (row["user_other_override_group"] as String?) == group else { continue }
+                let moved = ClassificationBlock(mediaID: mediaID, season: block.season, episode: block.episode,
+                    overrideGroup: group, addedAt: row["added_at"], fingerprint: fingerprint, resourceID: row["file_resource_id"])
+                guard try moved.hasSurvivingEvidence(in: db) else { continue }
+                entries.remove(block)
+                entries.insert(moved)
+            }
+            state.classificationBlocks?[ruleID] = entries
+        }
+        if state != previous {
+            state.eligibilityInvalidation = UUID()
+            try state.save(db)
+        }
+    }
+
     /// Called after confirmed file purges (and once during upgrade for legacy
     /// empty enrollments). Retain rules while any indexed version survives,
     /// including offline, hidden, ignored and detached rows. A grouping repair
