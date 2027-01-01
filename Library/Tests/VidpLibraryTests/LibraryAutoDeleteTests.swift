@@ -937,9 +937,25 @@ final class LibraryAutoDeleteTests: XCTestCase {
     }
 
     func testDisplacedFormerlyDetachedStandaloneHistoryDoesNotKeepRule() async throws {
+        try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: true)
+    }
+
+    func testConfirmedAbsentStandaloneHistoryDoesNotKeepRule() async throws {
+        try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: false)
+    }
+
+    func testConfirmedAbsentClassifiedStandaloneHistoryDoesNotKeepRule() async throws {
+        try await assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: false, classified: true)
+    }
+
+    private func assertFormerlyDetachedStandaloneHistoryDoesNotKeepRule(replace: Bool, classified: Bool = false) async throws {
         let (root, db, store, files) = try await fixture(["QA Show S01E01.mkv"])
         try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
         let original = try await candidate(store, files[0])
+        if classified {
+            let override = try await store.markNotMovieOrShow(.video(original.proof.mediaID))
+            XCTAssertNotNil(override)
+        }
         let folder = files[0].deletingLastPathComponent()
         let outside = root.appendingPathComponent("Outside")
         try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
@@ -959,9 +975,25 @@ final class LibraryAutoDeleteTests: XCTestCase {
             XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT playback_detached FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), false)
             XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), false)
         }
-        // The recovered standalone identity is later displaced too.
-        try Data(repeating: 77, count: 1_100_222).write(to: moved, options: .atomic)
+        // The recovered standalone identity is either displaced or deleted
+        // externally. Scanning an unrelated root alone is not proof of loss.
+        if replace {
+            try Data(repeating: 77, count: 1_100_222).write(to: moved, options: .atomic)
+        } else {
+            try FileManager.default.removeItem(at: moved)
+        }
+        _ = try await store.scan()
+        XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+        try await pool.read { db in
+            XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), false)
+        }
         try await store.add(outside)
+        let registered = try await store.folders()
+        let outsideID = try XCTUnwrap(registered.first { $0.path == outside.path }?.id)
+        _ = try await store.scan(outsideID)
+        try await pool.read { db in
+            XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), false)
+        }
         _ = try await store.scan()
         try await pool.read { db in
             XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT detached_displaced FROM media_file WHERE id=?", arguments: [original.proof.mediaID]), true)
@@ -975,6 +1007,13 @@ final class LibraryAutoDeleteTests: XCTestCase {
             XCTAssertEqual(result.permanentlyDeletedPaths.count, 1)
         }
         XCTAssertTrue(try state(db).rules.isEmpty)
+        let new = folder.appendingPathComponent("QA Show S01E02.mkv")
+        try Data(repeating: 45, count: 1_100_020).write(to: new)
+        _ = try await store.scan()
+        let fresh = try await candidate(store, new)
+        XCTAssertFalse(fresh.enabled)
+        try await mark(store, [new], at: completion.addingTimeInterval(100))
+        XCTAssertTrue(try state(db).pending.isEmpty)
         try await pool.read { db in
             XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT position FROM playback_state WHERE media_file_id=?", arguments: [original.proof.mediaID]), 42)
         }

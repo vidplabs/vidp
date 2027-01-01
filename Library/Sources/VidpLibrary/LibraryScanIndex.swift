@@ -709,10 +709,16 @@ enum LibraryScanIndex {
                     }) == true
                     && (try? URL(fileURLWithPath: covering.registeredPath).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString) == oldVolume
                 } == true
-                let absentWithIndexedAliases = !possibleSameResource.isEmpty
-                    && !listedAbsolutePaths.contains(path)
+                let absent = !listedAbsolutePaths.contains(path)
                     && confirmedAbsent(path, root: covering.registeredPath, expectedVolume: oldVolume)
-                if (replaced || absentWithIndexedAliases),
+                let detachedByUnregistration: Bool = row["playback_detached"]
+                // Direct playback can turn a detached Library item into
+                // standalone history. Its logical item still counts toward
+                // enrollment, even though it is no longer flagged detached.
+                // Preserve that history but exclude it once the complete
+                // same-volume scan confirms that its physical path is gone.
+                let absentHistory = absent && (!detachedByUnregistration || !possibleSameResource.isEmpty)
+                if (replaced || absentHistory),
                    !possibleSameResource.contains(where: {
                        $0.file.fingerprint == nil || !reconciledPaths.contains($0.absolutePath)
                    }) {
@@ -725,11 +731,10 @@ enum LibraryScanIndex {
                 // If there was no positive replacement, a matching resource
                 // remains evidence against purging a possibly moved file.
                 guard possibleSameResource.isEmpty else { continue }
-                // History already displaced by a confirmed replacement is
-                // not a real missing pathname to purge after that encode goes.
-                // Nor should scanning purge standalone playback history.
-                guard (row["playback_detached"] as Bool), !(row["detached_displaced"] as Bool), !listedAbsolutePaths.contains(path),
-                      confirmedAbsent(path, root: covering.registeredPath, expectedVolume: oldVolume) else { continue }
+                // Only a genuine, conclusively absent unregistered Library
+                // file is purged. Displaced and standalone playback history
+                // remain available without representing surviving episodes.
+                guard detachedByUnregistration, !(row["detached_displaced"] as Bool), absent else { continue }
                 purge.append((row["id"], path, row["fingerprint"], row["item_id"]))
             }
             confirmedPurged = try purgeMediaRows(purge, in: db, deferSeriesExpiry: true)
