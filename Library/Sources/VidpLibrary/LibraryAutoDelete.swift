@@ -485,6 +485,29 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         return evidence
     }
 
+    // Overlapping registrations and standalone imports can represent the
+    // same physical pathname with separate media IDs. Transfer an existing
+    // classification association only when the stored observations agree
+    // and there is no conflicting volume or resource identity.
+    static func classificationEvidenceForSamePathAlias(from source: Int64, into target: Int64, in db: Database)
+        throws -> [String: Set<ClassificationBlock>] {
+        guard source != target, try Bool.fetchOne(db, sql: """
+            WITH observations AS (
+                SELECT m.id, m.fingerprint, m.size, m.mtime, m.file_resource_id,
+                    coalesce(f.volume_uuid, m.detached_volume_uuid) AS volume,
+                    CASE WHEN m.folder_id IS NULL THEN m.rel_path
+                         ELSE rtrim(f.last_known_path, '/') || '/' || m.rel_path END AS path
+                FROM media_file m LEFT JOIN library_folder f ON f.id = m.folder_id
+                WHERE m.id IN (?, ?)
+            )
+            SELECT EXISTS(SELECT 1 FROM observations a JOIN observations b ON a.id != b.id
+                WHERE a.path=b.path AND a.fingerprint=b.fingerprint AND a.size=b.size AND a.mtime=b.mtime
+                  AND (a.volume IS NULL OR b.volume IS NULL OR a.volume=b.volume)
+                  AND (a.file_resource_id IS NULL OR b.file_resource_id IS NULL OR a.file_resource_id=b.file_resource_id))
+            """, arguments: [source, target]) == true else { return [:] }
+        return try classificationEvidenceForVerifiedMove(mediaIDs: [source], in: db)
+    }
+
     // Only preserve an already-proven association after reconciliation; the
     // destination must retain that exact override group and file fingerprint.
     static func refreshClassificationAfterVerifiedMove(_ evidence: [String: Set<ClassificationBlock>],

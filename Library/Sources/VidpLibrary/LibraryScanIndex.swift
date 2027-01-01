@@ -441,6 +441,13 @@ enum LibraryScanIndex {
                     // A destination-only scan may have indexed this file before
                     // absence at the source could be verified. If the viewer
                     // played it there in the meantime, retain the fresher state.
+                    if let identity = entry.identity, occupant.identity == identity,
+                       let fingerprint = entry.fallback, occupant.fallback == fingerprint {
+                        let evidence = try LibraryAutoDeleteState.classificationEvidenceForVerifiedMove(mediaIDs: [occupant.id], in: db)
+                        for (ruleID, blocks) in evidence {
+                            classificationMoveEvidence[entry.path, default: [:]][ruleID, default: []].formUnion(blocks)
+                        }
+                    }
                     try absorbPlayback(from: occupant.id, into: move.id, in: db)
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [occupant.id])
                 }
@@ -464,6 +471,13 @@ enum LibraryScanIndex {
         for entry in reconcilable {
             try Task.checkCancellation()
             let file = entry.file
+            var moveEvidence = classificationMoveEvidence[entry.path] ?? [:]
+            // Preserve a proven association across every verified alias
+            // reconciliation, including when the survivor row changes.
+            func captureClassificationEvidence(_ ids: Set<Int64>) throws {
+                let captured = try LibraryAutoDeleteState.classificationEvidenceForVerifiedMove(mediaIDs: ids, in: db)
+                for (ruleID, blocks) in captured { moveEvidence[ruleID, default: []].formUnion(blocks) }
+            }
             var matchID = assigned[entry.path]
             let old = exact[entry.path]
             let isVerifiedMove = matchID != nil && matchID != old?.id
@@ -509,6 +523,9 @@ enum LibraryScanIndex {
                       AND (detached_volume_uuid IS NULL OR detached_volume_uuid IS ?))
                     """, arguments: [target, entry.absolutePath, entry.file.fingerprint, entry.root.volume]) == true
                 if sameIndexed || sameStandalone {
+                    // The destination alias is positively identified as this
+                    // file, independently of the detached source's history.
+                    try captureClassificationEvidence([target])
                     try absorbPlayback(from: target, into: strongDetached, in: db)
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [target])
                     reused.insert(target)
@@ -527,6 +544,16 @@ enum LibraryScanIndex {
             }
             let detached = strongConflict ? nil : (strongDetached ?? detachedByPath[entry.absolutePath]).flatMap { reused.contains($0) ? nil : $0 }
             if let detached {
+                // Both detached recovery maps establish a unique moved file,
+                // rather than merely finding matching bytes at the old path.
+                // Capture the original proof before its row is merged or its
+                // resource ID is replaced by the destination observation.
+                if try Bool.fetchOne(db, sql: """
+                    SELECT EXISTS(SELECT 1 FROM media_file WHERE id=? AND folder_id IS NULL AND playback_detached=1
+                      AND rel_path != ? AND fingerprint=? AND size=?)
+                    """, arguments: [detached, entry.absolutePath, file.fingerprint, file.size]) == true {
+                    try captureClassificationEvidence([detached])
+                }
                 if let target = matchID, target != detached {
                     try absorbPlayback(from: detached, into: target, in: db)
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [detached])
@@ -568,8 +595,8 @@ enum LibraryScanIndex {
             try LibraryLocalGroupingStore.assign(mediaID: mediaID, path: file.path,
                 folderName: entry.root.url.lastPathComponent, hint: hints[entry.root.id] ?? .mixed,
                 inferenceYear: inferenceYear, in: db)
-            if let evidence = classificationMoveEvidence[entry.path], assigned[entry.path] == mediaID {
-                try LibraryAutoDeleteState.refreshClassificationAfterVerifiedMove(evidence, mediaID: mediaID, in: db)
+            if !moveEvidence.isEmpty {
+                try LibraryAutoDeleteState.refreshClassificationAfterVerifiedMove(moveEvidence, mediaID: mediaID, in: db)
             }
         }
         // Keep walking ignored identities so renames and replacements still
@@ -823,6 +850,12 @@ enum LibraryScanIndex {
             return a == b || (old.fingerprint != nil && old.fingerprint == current.file.fingerprint)
         }
         return true
+    }
+
+    static func absorbSamePathAlias(from source: Int64, into target: Int64, in db: Database) throws {
+        let evidence = try LibraryAutoDeleteState.classificationEvidenceForSamePathAlias(from: source, into: target, in: db)
+        try absorbPlayback(from: source, into: target, in: db)
+        try LibraryAutoDeleteState.refreshClassificationAfterVerifiedMove(evidence, mediaID: target, in: db)
     }
 
     static func absorbPlayback(from provisional: Int64, into original: Int64, in db: Database) throws {

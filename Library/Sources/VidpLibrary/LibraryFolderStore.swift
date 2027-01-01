@@ -2518,7 +2518,7 @@ public actor LibraryFolderStore {
                     // This is still an indexed movie in another registered
                     // folder. Keep both its playback and any live session on
                     // the indexed row so subsequent renames can track them.
-                    try LibraryScanIndex.absorbPlayback(from: fileID, into: survivor, in: db)
+                    try LibraryScanIndex.absorbSamePathAlias(from: fileID, into: survivor, in: db)
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [fileID])
                     continue
                 }
@@ -2535,7 +2535,7 @@ public actor LibraryFolderStore {
                     // records of the same file version. Keep the established
                     // indexed row and its logical association, merging any
                     // independent playback/visibility decisions into it.
-                    try LibraryScanIndex.absorbPlayback(from: standalone, into: fileID, in: db)
+                    try LibraryScanIndex.absorbSamePathAlias(from: standalone, into: fileID, in: db)
                     try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [standalone])
                 }
                 // Unregister the folder, not the identity of a retained
