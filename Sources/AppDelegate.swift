@@ -51,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private var savedQueuePositions: [String: Double] = [:]
     private var playbackLoad = UUID()
     private var currentLibraryMetadata: ParsedMedia?
+    private let queueMetadata = HUDQueueMetadataPresentation()
     private var resumeGate = PlaybackResumeGate()
     private var applyingSavedSeek = false
     private var chosenTracks: Set<LibraryPlaybackSession.Track> = []
@@ -241,10 +242,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             self?.saveTrack(property: property, id: id)
         }
         hudOverlay.queueSnapshot = { [weak self] in
-            guard let self, let snapshot = self.currentQueueSnapshot() else { return nil }
+            guard let self else { return nil }
+            // Never show a previous presentation's verified labels while
+            // the fresh on-disk identity check is still in flight.
+            let generation = self.queueMetadata.begin()
+            guard let snapshot = self.currentQueueSnapshot() else { return nil }
             self.loadQueuePositions(paths: snapshot.items.map(\.path))
+            self.loadQueueMetadata(paths: snapshot.items.filter { !$0.isPlaying }.map(\.path), generation: generation)
             return snapshot
         }
+        hudOverlay.onQueueDismiss = { [weak self] in self?.queueMetadata.invalidate() }
         hudOverlay.onQueueSelection = { [weak self] path in
             guard let self, let item = self.currentQueueSnapshot()?.items.first(where: { $0.path == path && !$0.isPlaying })
             else { return }
@@ -1240,7 +1247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         }
         homepageView.setPlaybackActive(true)
         if advancingPlaylist { playerView.unpause() }
-        playerView.load(path: path)
+        playerView.load(path: path, continuingQueue: advancingPlaylist)
         startPositionTimer()
         return true
     }
@@ -1428,6 +1435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
         playbackLoad = UUID()
         openingPresentation.cancel()
         currentLibraryMetadata = nil
+        queueMetadata.invalidate()
         autoDeleteCandidateRefresh = UUID()
         autoDeleteCandidate = nil
         autoDeleteWitness = nil
@@ -1480,6 +1488,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
             let filename = (path as NSString).lastPathComponent
             self.hudOverlay.setMediaMetadata(media, fallbackTitle: (filename as NSString).deletingPathExtension)
             self.updateNowPlayingInfo()
+            if self.hudOverlay.isQueueOpen, let snapshot = self.currentQueueSnapshot() {
+                self.hudOverlay.updateQueueSnapshot(snapshot)
+            }
         }) { [weak self] states in
             guard let self, self.playbackLoad == load, self.loadedQueuePath == path,
                   self.playerView.actualPlaybackPath == path else { return }
@@ -1507,6 +1518,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
                 self.playerView.seekAbsolute(position)
             }
         }
+    }
+
+    private func loadQueueMetadata(paths: [String], generation: UUID) {
+        let load = playbackLoad
+        let request = playbackLibrary.loadQueueMetadata(paths: paths) { [weak self] metadata in
+            guard let self, self.playbackLoad == load, self.hudOverlay.isQueueOpen,
+                  self.queueMetadata.resolve(metadata, generation: generation) else { return }
+            if let snapshot = self.currentQueueSnapshot() { self.hudOverlay.updateQueueSnapshot(snapshot) }
+        }
+        queueMetadata.track(request, generation: generation)
     }
 
     private func loadQueuePositions(paths: [String]) {
@@ -1871,8 +1892,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Play
     private func currentQueueSnapshot() -> HUDQueueSnapshot? {
         guard libraryPlaybackMode != .single, let currentFilePath else { return nil }
         let paths = adjacentFiles()?.0 ?? [currentFilePath]
+        var metadata = queueMetadata.values
+        // The playing row uses the exact same resolution as the player title.
+        metadata[HUDQueueSnapshot.pathIdentity(currentFilePath)] = currentLibraryMetadata
         return HUDQueueSnapshot(paths: paths, currentPath: currentFilePath,
-                                progress: queueProgress.fractions, savedPositions: savedQueuePositions)
+                                progress: queueProgress.fractions, savedPositions: savedQueuePositions,
+                                indexedMetadata: metadata)
     }
 
     func playerDidFileLoad() {

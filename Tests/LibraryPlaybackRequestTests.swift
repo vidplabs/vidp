@@ -76,6 +76,45 @@ final class LibraryPlaybackRequestTests: XCTestCase {
     }
 
     @MainActor
+    func testQueueSidebarShowsSameVerifiedLibraryMetadataAsPlayer() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("Videos")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let paths = ["Example Show 2022 S02 E01 1080p.mp4", "Example Show 2022 S02 E02 1080p.mp4"].map { folder.appendingPathComponent($0).path }
+        for (i, path) in paths.enumerated() { try Data(repeating: UInt8(i + 1), count: 1_100_000 + i).write(to: URL(fileURLWithPath: path)) }
+        let database = root.appendingPathComponent("Library.sqlite")
+        let store = LibraryFolderStore(databaseURL: database)
+        try await store.add(folder)
+        _ = try await store.scan()
+        let suite = "vidp-queue-metadata-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let playback = LibraryPlaybackSession(defaults: defaults, databaseURL: database)
+        var cancelledCallback = false
+        let cancelled = playback.loadQueueMetadata(paths: paths) { _ in cancelledCallback = true }
+        cancelled.cancel()
+        let metadata: [String: ParsedMedia] = await withCheckedContinuation { continuation in
+            playback.loadQueueMetadata(paths: paths) { continuation.resume(returning: $0) }
+        }
+        XCTAssertFalse(cancelledCallback, "Superseded verification must not publish stale labels")
+        XCTAssertEqual(metadata.count, 2)
+        let snapshot = HUDQueueSnapshot(paths: paths, currentPath: paths[0], indexedMetadata: metadata)
+        XCTAssertEqual(snapshot.items.map(\.metadata), ["2022 · S02E01", "2022 · S02E02"])
+        let playing: ParsedMedia? = await withCheckedContinuation { continuation in
+            playback.beginPlayback(path: paths[0], metadata: { continuation.resume(returning: $0) }) { _ in }
+        }
+        XCTAssertEqual(playing, metadata[paths[0]])
+        _ = NSApplication.shared
+        let sidebar = HUDQueueSidebar()
+        sidebar.update(snapshot, currentDuration: nil)
+        func descendants(_ view: NSView) -> [NSView] { view.subviews.flatMap { [$0] + descendants($0) } }
+        let labels = descendants(sidebar).compactMap { ($0 as? NSTextField)?.stringValue }
+        XCTAssertTrue(labels.contains { $0.contains("S02E01") })
+        XCTAssertTrue(labels.contains { $0.contains("S02E02") })
+    }
+
+    @MainActor
     func testPlaybackRequestGenerationRejectsNewPlaybackAndCompletedDiskActions() throws {
         let gate = LibraryDiskActionGate()
         let first = try XCTUnwrap(gate.beginPlaybackRequest())

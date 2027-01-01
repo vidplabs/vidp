@@ -63,6 +63,49 @@ final class HUDQueueSidebarTests: XCTestCase {
     }
 
     @MainActor
+    func testReopenedQueueStartsWithFreshFallbackAndRejectsSupersededLabels() throws {
+        _ = NSApplication.shared
+        let hud = HUDOverlayView(frame: NSRect(x: 0, y: 0, width: 800, height: 560))
+        let current = "/fake/Current.mp4", upcoming = "/fake/Replacement.mp4"
+        let presentation = HUDQueueMetadataPresentation()
+        var generation = UUID()
+        let old = MediaNameParser.parse(filename: "Old Library Title (2021).mp4")
+        let new = MediaNameParser.parse(filename: "New Library Title (2026).mp4")
+        func snapshot() -> HUDQueueSnapshot {
+            HUDQueueSnapshot(paths: [current, upcoming], currentPath: current, indexedMetadata: presentation.values)
+        }
+        hud.queueSnapshot = {
+            generation = presentation.begin()
+            return snapshot()
+        }
+        hud.onQueueDismiss = { presentation.invalidate() }
+        hud.setFileLoaded(true)
+        defer { hud.setFileLoaded(false) }
+        hud.revealControls()
+        hud.layoutSubtreeIfNeeded()
+        func labels(_ view: NSView) -> [String] {
+            view.subviews.flatMap { child in [child.accessibilityLabel()].compactMap { $0 } + labels(child) }
+        }
+        func sidebarLabels() throws -> [String] {
+            labels(try XCTUnwrap(hud.subviews.compactMap { $0 as? HUDQueueSidebar }.first))
+        }
+        hud.toggleQueueSidebar()
+        let first = generation
+        XCTAssertTrue(presentation.resolve([upcoming: old], generation: first))
+        hud.updateQueueSnapshot(snapshot())
+        XCTAssertTrue(try sidebarLabels().contains("Old Library Title"))
+        hud.dismissQueueSidebar()
+        XCTAssertTrue(presentation.values.isEmpty)
+        hud.toggleQueueSidebar()
+        XCTAssertTrue(try sidebarLabels().contains("Replacement"))
+        XCTAssertFalse(try sidebarLabels().contains("Old Library Title"))
+        XCTAssertFalse(presentation.resolve([upcoming: old], generation: first))
+        XCTAssertTrue(presentation.resolve([upcoming: new], generation: generation))
+        hud.updateQueueSnapshot(snapshot())
+        XCTAssertTrue(try sidebarLabels().contains("New Library Title"))
+    }
+
+    @MainActor
     func testKeyboardPanelsRevealHUDAndEscapeClosesTheOpenPanel() throws {
         _ = NSApplication.shared
         try XCTSkipIf(NSWorkspace.shared.isVoiceOverEnabled)

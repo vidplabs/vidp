@@ -64,6 +64,79 @@ final class LibraryPlayerMetadataTests: XCTestCase {
         XCTAssertNil(try read(files[1]).episodeTitle, "Do not invent an episode name or repeat the series title")
     }
 
+    func testQueueUsesExactlyTheIndexedPlayerMetadataWithoutBindingOrPlaybackWrites() async throws {
+        let (root, _, store, pool, files) = try await fixture([
+            "Example Show 2022 S02 E01 1080p.mp4", "Example Show 2022 S02 E02 1080p.mp4"
+        ])
+        let rows = try await store.indexedVideos()
+        let first = try XCTUnwrap(rows.first { $0.relativePath == files[0].lastPathComponent })
+        let second = try XCTUnwrap(rows.first { $0.relativePath == files[1].lastPathComponent })
+        XCTAssertEqual(first.episodeNumber, 1)
+        XCTAssertEqual(second.episodeNumber, 2)
+        try await pool.write { db in
+            try db.execute(sql: "UPDATE show SET title = 'Saved Show' WHERE id = ?", arguments: [first.showID])
+            try db.execute(sql: "UPDATE item SET title = 'Saved Show' WHERE id = ?", arguments: [first.itemID])
+            try db.execute(sql: "UPDATE item SET title = 'Second Episode' WHERE id = ?", arguments: [second.itemID])
+        }
+        let playback = LibraryPlaybackStore(pool: pool)
+        let outside = root.appendingPathComponent("Standalone S02E03.mp4")
+        try Data(repeating: 8, count: 1_100_003).write(to: outside)
+        let queue = try playback.queueMetadata(for: files.map(\.path) + [outside.path])
+        XCTAssertEqual(queue.count, 2)
+        XCTAssertEqual(queue[files[0].path]?.title, "Saved Show")
+        XCTAssertEqual(queue[files[0].path]?.metaLine, "2022 · S02E01")
+        XCTAssertEqual(queue[files[1].path]?.episodeTitle, "Second Episode")
+        XCTAssertNil(queue[outside.path])
+        try await pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM media_playback_binding"), 0)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM playback_state"), 0)
+        }
+        for file in files {
+            let (binding, _) = try playback.bindPlayback(for: file.path, captureMetadataIdentity: true)
+            XCTAssertEqual(queue[file.path], try playback.playerMetadata(for: binding))
+        }
+        _ = try await store.setUserIgnored(mediaID: second.id, ignored: true)
+        XCTAssertNil(try playback.queueMetadata(for: [files[1].path])[files[1].path])
+        let bytes = try Data(contentsOf: files[0])
+        try bytes.write(to: files[0], options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(600)], ofItemAtPath: files[0].path)
+        XCTAssertNil(try playback.queueMetadata(for: [files[0].path])[files[0].path])
+    }
+
+    func testQueueSkipsFingerprintingUnindexedPaths() async throws {
+        let (root, _, _, pool, files) = try await fixture(["Indexed Show S02E01.mp4"])
+        let unindexed = (1...1000).map { root.appendingPathComponent("Unregistered/Video \($0).mp4").path }
+        var observed: [String] = []
+        let playback = LibraryPlaybackStore(pool: pool)
+        let queue = try playback.queueMetadata(for: unindexed + files.map(\.path), observe: { path in
+            observed.append(path)
+            return LibraryScanWalk.stablePlaybackObservation(at: path)
+        })
+        XCTAssertEqual(observed, files.map(\.path))
+        XCTAssertEqual(queue.count, 1)
+    }
+
+    func testCancelledQueueStopsAfterCurrentObservationAndDiscardsPartialResults() async throws {
+        let (_, _, _, pool, files) = try await fixture([
+            "Example Show S02E01.mp4", "Example Show S02E02.mp4", "Example Show S02E03.mp4"
+        ])
+        let playback = LibraryPlaybackStore(pool: pool)
+        let request = LibraryPlaybackSession.MetadataRequest()
+        var observed: [String] = []
+        let queue = try playback.queueMetadata(for: files.map(\.path), observe: { path in
+            observed.append(path)
+            let observation = LibraryScanWalk.stablePlaybackObservation(at: path)
+            request.cancel()
+            return observation
+        }, isCancelled: { request.isCancelled })
+        XCTAssertEqual(observed, [files[0].path])
+        XCTAssertTrue(queue.isEmpty)
+        XCTAssertTrue(try playback.queueMetadata(for: files.map(\.path), observe: { _ in
+            XCTFail("Already cancelled requests must not read files")
+            return nil
+        }, isCancelled: { request.isCancelled }).isEmpty)
+    }
+
     func testUnmatchedExcludedAndReplacedFileKeepsFilenameFallback() async throws {
         let (root, _, store, pool, files) = try await fixture(["Original Film (2024).mkv"])
         let indexed = try await store.indexedVideos()

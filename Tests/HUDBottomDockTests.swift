@@ -140,7 +140,7 @@ final class HUDBottomDockTests: XCTestCase {
         XCTAssertFalse(intent.takeResume())
     }
 
-    func testVolumeBoostDoesNotCarryExtraGainIntoNextVideo() {
+    func testVolumeBoostCarriesOnlyWithinCurrentQueue() {
         var policy = PlayerVolumePolicy()
         XCTAssertEqual(policy.clamped(150), 100)
         policy.boostEnabled = true
@@ -149,7 +149,13 @@ final class HUDBottomDockTests: XCTestCase {
         XCTAssertEqual(policy.clamped(50), 50)
         XCTAssertEqual(PlayerVolumePolicy.globalLevel(175), 100)
         XCTAssertEqual(PlayerVolumePolicy.globalLevel(50), 50)
-        policy.boostEnabled = false
+        XCTAssertFalse(policy.beginPlayback(continuingQueue: true))
+        XCTAssertTrue(policy.boostEnabled)
+        XCTAssertEqual(policy.clamped(175), 175)
+        XCTAssertFalse(policy.beginPlayback(continuingQueue: true))
+        XCTAssertEqual(policy.maximum, 200)
+        XCTAssertTrue(policy.beginPlayback(continuingQueue: false))
+        XCTAssertFalse(policy.boostEnabled)
         XCTAssertEqual(policy.clamped(175), 100)
     }
 

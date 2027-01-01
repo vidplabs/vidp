@@ -8,6 +8,16 @@ public final class LibraryPlaybackSession: @unchecked Sendable {
     public enum Track: Hashable, Sendable { case audio, subtitle }
 
     private let queue = DispatchQueue(label: "vidp.library.playback", qos: .utility)
+    // A superseded verification may finish its current bounded read, but a
+    // second verification never competes for the same disk concurrently.
+    private let metadataQueue = DispatchQueue(label: "vidp.library.queue-metadata", qos: .utility)
+
+    public final class MetadataRequest: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        public func cancel() { lock.withLock { cancelled = true } }
+        var isCancelled: Bool { lock.withLock { cancelled } }
+    }
     private let databaseURL: URL?
     private let defaults: UserDefaults
     // Accessed only on queue.
@@ -35,6 +45,25 @@ public final class LibraryPlaybackSession: @unchecked Sendable {
             }
             DispatchQueue.main.async { completion(states) }
         }
+    }
+
+    @discardableResult
+    public func loadQueueMetadata(paths: [String], completion: @escaping ([String: ParsedMedia]) -> Void) -> MetadataRequest {
+        let request = MetadataRequest()
+        queue.async {
+            guard !request.isCancelled else { return }
+            guard let opened = try? self.open() else {
+                DispatchQueue.main.async { if !request.isCancelled { completion([:]) } }
+                return
+            }
+            // Do not delay resume or checkpoint writes with file identity checks.
+            self.metadataQueue.async {
+                guard !request.isCancelled else { return }
+                let result = (try? opened.queueMetadata(for: paths, isCancelled: { request.isCancelled })) ?? [:]
+                DispatchQueue.main.async { if !request.isCancelled { completion(result) } }
+            }
+        }
+        return request
     }
 
     public func beginPlayback(path: String, metadata: ((ParsedMedia?) -> Void)? = nil,
