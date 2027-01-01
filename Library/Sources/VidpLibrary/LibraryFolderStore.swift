@@ -1283,7 +1283,10 @@ public actor LibraryFolderStore {
             let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
             let unresolved = try excluded.filter { block in
                 if let row = byID[block.mediaID], row.season == block.season, row.episode == block.episode { return false }
-                return try block.hasSurvivingEvidence(in: db)
+                // Keep exact historical association while a rule still
+                // exists, so a subsequently verified move can recover it.
+                // Displaced history is not physical survival for expiry.
+                return try block.hasSurvivingEvidence(in: db, allowDisplacedHistory: true)
             }
             if unresolved.count != excluded.count { affected.insert(rule.id) }
             if !unresolved.isEmpty { remaining[rule.id] = unresolved }
@@ -2454,7 +2457,7 @@ public actor LibraryFolderStore {
             var enrolledClassifiedIDs: Set<Int64> = []
             if var state = try? LibraryAutoDeleteState.load(db) {
                 enrolledMovieIDs = Set(state.rules.compactMap { $0.movieProof?.mediaID })
-                for block in (state.classificationBlocks ?? [:]).values.flatMap({ $0 }) where try block.hasSurvivingEvidence(in: db) {
+                for block in (state.classificationBlocks ?? [:]).values.flatMap({ $0 }) where try block.hasSurvivingEvidence(in: db, allowDisplacedHistory: true) {
                     enrolledClassifiedIDs.insert(block.mediaID)
                 }
                 let localShows = try Int64.fetchAll(db, sql: """
@@ -2545,7 +2548,7 @@ public actor LibraryFolderStore {
                 try db.execute(sql: """
                     UPDATE media_file SET folder_id = NULL,
                         rel_path = ?, state = 'present', missing_since = NULL, playback_detached = 1,
-                        detached_volume_uuid = ? WHERE id = ?
+                        detached_displaced = 0, detached_volume_uuid = ? WHERE id = ?
                     """, arguments: [absolute, detachedVolume, fileID])
             }
             for item in affected {

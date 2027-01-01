@@ -577,7 +577,7 @@ enum LibraryScanIndex {
                 try db.execute(sql: """
                     UPDATE media_file SET folder_id = ?, rel_path = ?, size = ?, mtime = ?,
                       file_resource_id = ?, fingerprint = ?, state = 'present', missing_since = NULL, app_trashed = 0, app_undo_pending = 0,
-                      scan_provisional = ?, playback_detached = 0, detached_volume_uuid = NULL,
+                      scan_provisional = ?, playback_detached = 0, detached_displaced = 0, detached_volume_uuid = NULL,
                       finder_added_at = coalesce(?, finder_added_at)
                     WHERE id = ?
                     """, arguments: [entry.root.id, file.path, file.size, file.mtime,
@@ -666,9 +666,12 @@ enum LibraryScanIndex {
             // stale detached row can be cleaned too. Standalone playback
             // outside the registered roots is not in scope.
             let detached = try Row.fetchAll(db, sql: """
-                SELECT id, rel_path, fingerprint, item_id, file_resource_id, detached_volume_uuid FROM media_file
-                WHERE folder_id IS NULL AND playback_detached = 1 AND (app_trashed = 0 OR app_undo_pending = 1)
+                SELECT id, rel_path, fingerprint, item_id, file_resource_id, detached_volume_uuid, detached_displaced, playback_detached
+                FROM media_file WHERE folder_id IS NULL AND (playback_detached = 1 OR item_id IS NOT NULL)
+                  AND (app_trashed = 0 OR app_undo_pending = 1)
                 """)
+            var displacedIDs: Set<Int64> = []
+            let observedDigests = Set(reconcilable.compactMap { $0.file.fingerprint })
             for row in detached {
                 let id: Int64 = row["id"]
                 guard !protectedTrashIDs.contains(id) else { continue }
@@ -683,8 +686,7 @@ enum LibraryScanIndex {
                           return input.result.root.volume == oldVolume
                               && scanned.contains(input.result.root.id)
                               && path.hasPrefix(root == "/" ? "/" : root + "/")
-                      }), confirmedAbsent(path, root: covering.registeredPath, expectedVolume: oldVolume),
-                      !listedAbsolutePaths.contains(path), newerByPath[path] == nil,
+                      }), newerByPath[path] == nil, !deferredPaths.contains(path),
                       !removalGuards.contains(LibraryPlaybackStore.permanentRemovalPathKey(path)) else { continue }
                 if let resource: Data = row["file_resource_id"] {
                     let digest: Data? = row["fingerprint"]
@@ -696,9 +698,37 @@ enum LibraryScanIndex {
                             && (entry.file.fingerprint == nil || entry.file.fingerprint == digest)
                     }) == true { continue }
                 }
+                // The complete same-volume scan positively observed a new
+                // encode at the original path, after all move reconciliation.
+                // Keep the detached history/path for later proven recovery,
+                // but do not let it sustain deletion enrollment. If another
+                // possible old version was observed, retain the uncertainty.
+                if let digest: Data = row["fingerprint"], !observedDigests.contains(digest),
+                   currentByAbsolute[path]?.contains(where: {
+                       $0.root.volume == oldVolume && scanned.contains($0.root.id)
+                           && $0.file.fingerprint != nil && $0.file.fingerprint != digest
+                   }) == true,
+                   (try? URL(fileURLWithPath: covering.registeredPath).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString) == oldVolume {
+                    if !(row["detached_displaced"] as Bool) {
+                        try db.execute(sql: "UPDATE media_file SET detached_displaced=1 WHERE id=?", arguments: [id])
+                        displacedIDs.insert(id)
+                    }
+                    continue
+                }
+                // History already displaced by a confirmed replacement is
+                // not a real missing pathname to purge after that encode goes.
+                // Nor should scanning purge standalone playback history.
+                guard (row["playback_detached"] as Bool), !(row["detached_displaced"] as Bool), !listedAbsolutePaths.contains(path),
+                      confirmedAbsent(path, root: covering.registeredPath, expectedVolume: oldVolume) else { continue }
                 purge.append((row["id"], path, row["fingerprint"], row["item_id"]))
             }
             confirmedPurged = try purgeMediaRows(purge, in: db, deferSeriesExpiry: true)
+            if !displacedIDs.isEmpty, let state = try? LibraryAutoDeleteState.load(db) {
+                for (ruleID, blocks) in state.classificationBlocks ?? [:]
+                    where blocks.contains(where: { displacedIDs.contains($0.mediaID) }) {
+                    confirmedPurged.rules.insert(ruleID)
+                }
+            }
         }
         var regroupedSiblings = false
         if fullyObserved && !scanned.isEmpty {
@@ -728,7 +758,8 @@ enum LibraryScanIndex {
             // that history cannot by itself sustain a deletion enrollment.
             let retiredShows = try Int64.fetchAll(db, sql: """
                 SELECT DISTINCT i.show_id FROM item i JOIN media_file m ON m.item_id = i.id
-                WHERE i.show_id IS NOT NULL AND instr('/' || m.rel_path || '/', '/.vidp-retired/') != 0
+                WHERE i.show_id IS NOT NULL AND
+                  (m.detached_displaced = 1 OR instr('/' || m.rel_path || '/', '/.vidp-retired/') != 0)
                 """)
             confirmedPurged.shows.formUnion(retiredShows)
         }

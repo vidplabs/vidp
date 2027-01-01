@@ -196,14 +196,15 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
             path.split(separator: "/").contains(".vidp-retired")
         }
 
-        func hasSurvivingEvidence(in db: Database) throws -> Bool {
+        func hasSurvivingEvidence(in db: Database, allowDisplacedHistory: Bool = false) throws -> Bool {
             guard let overrideGroup, let addedAt,
                   let row = try Row.fetchOne(db, sql: """
                     SELECT m.added_at, m.fingerprint, m.file_resource_id, m.folder_id, m.rel_path,
-                           m.playback_detached, i.user_other_override, i.user_other_override_group
+                           m.playback_detached, m.detached_displaced, i.user_other_override, i.user_other_override_group
                     FROM media_file m JOIN item i ON i.id = m.item_id WHERE m.id = ?
                     """, arguments: [mediaID]),
                   !Self.isRetiredPath(row["rel_path"]),
+                  allowDisplacedHistory || !(row["detached_displaced"] as Bool),
                   (row["added_at"] as Double) == addedAt,
                   (row["fingerprint"] as Data?) == fingerprint,
                   (row["file_resource_id"] as Data?) == resourceID else { return false }
@@ -478,7 +479,7 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         for (ruleID, entries) in blocks {
             let verified = try entries.filter {
                 guard mediaIDs.contains($0.mediaID) else { return false }
-                return try $0.hasSurvivingEvidence(in: db)
+                return try $0.hasSurvivingEvidence(in: db, allowDisplacedHistory: true)
             }
             if !verified.isEmpty { evidence[ruleID] = verified }
         }
@@ -562,7 +563,8 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
             for id in ids {
                 if try Bool.fetchOne(db, sql: """
                     SELECT EXISTS(SELECT 1 FROM item i JOIN media_file m ON m.item_id = i.id
-                                  WHERE i.show_id = ? AND instr('/' || m.rel_path || '/', '/.vidp-retired/') = 0)
+                                  WHERE i.show_id = ? AND m.detached_displaced = 0
+                                    AND instr('/' || m.rel_path || '/', '/.vidp-retired/') = 0)
                     """, arguments: [id]) == true {
                     retainedEpisode = true
                     break

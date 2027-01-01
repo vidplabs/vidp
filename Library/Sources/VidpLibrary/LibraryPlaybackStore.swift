@@ -599,7 +599,7 @@ struct LibraryPlaybackStore {
             }
 
             if let id = try detachedHistoryID(at: path, fingerprint: fingerprint, volumeScoped: true, volume: volume, in: db) {
-                try db.execute(sql: "UPDATE media_file SET rel_path = ?, playback_detached = 0 WHERE id = ?",
+                try db.execute(sql: "UPDATE media_file SET rel_path = ?, playback_detached = 0, detached_displaced = 0 WHERE id = ?",
                                arguments: [path, id])
                 try claimStandaloneVolume(id, volume: volume, in: db)
                 return id
