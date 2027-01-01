@@ -589,7 +589,7 @@ enum LibraryScanIndex {
         // observed and move reconciliation has finished. A scoped/partial scan
         // or unreachable root cannot distinguish a cross-folder move from
         // genuine absence. Listed but unreadable files also remain indexed.
-        var confirmedPurgedShows: Set<Int64> = []
+        var confirmedPurged = (shows: Set<Int64>(), rules: Set<String>())
         if fullyObserved && !scanned.isEmpty {
             // Recheck the root and the exact old path immediately before the
             // DB purge. A root disappearing after its walk, an unreadable
@@ -653,7 +653,7 @@ enum LibraryScanIndex {
                 }
                 purge.append((row["id"], path, row["fingerprint"], row["item_id"]))
             }
-            confirmedPurgedShows = try purgeMediaRows(purge, in: db, deferSeriesExpiry: true)
+            confirmedPurged = try purgeMediaRows(purge, in: db, deferSeriesExpiry: true)
         }
         var regroupedSiblings = false
         if fullyObserved && !scanned.isEmpty {
@@ -677,7 +677,7 @@ enum LibraryScanIndex {
             DELETE FROM season WHERE show_id IN (SELECT id FROM show WHERE local_group_key IS NOT NULL AND provider IS NULL)
               AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = season.show_id AND season_number = season.number);
             """)
-        try LibraryAutoDeleteState.expireEmptySeriesRules(in: db, affectedShowIDs: confirmedPurgedShows)
+        try LibraryAutoDeleteState.expireEmptySeriesRules(in: db, affectedShowIDs: confirmedPurged.shows, affectedRuleIDs: confirmedPurged.rules)
         try LibraryAutoDeleteState.purgeUnenrolledOrphanLocalShows(in: db)
         let hasVisibilityDecision = try Bool.fetchOne(db, sql: """
             SELECT EXISTS(SELECT 1 FROM media_file WHERE user_visibility_updated_at IS NOT NULL)
@@ -694,8 +694,8 @@ enum LibraryScanIndex {
     /// explicitly trashed files whose Undo opportunity has ended.
     @discardableResult
     static func purgeMediaRows(_ purge: [(id: Int64, path: String?, fingerprint: Data?, item: Int64?)],
-                               in db: Database, deferSeriesExpiry: Bool = false) throws -> Set<Int64> {
-        guard !purge.isEmpty else { return [] }
+                               in db: Database, deferSeriesExpiry: Bool = false) throws -> (shows: Set<Int64>, rules: Set<String>) {
+        guard !purge.isEmpty else { return ([], []) }
         let epoch = try LibraryPlaybackStore.nextObservationRevision(in: db)
         let ids = Set(purge.map { $0.id })
         let items = Set(purge.compactMap { $0.item })
@@ -718,8 +718,9 @@ enum LibraryScanIndex {
                 """, arguments: [row.id])
             try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [row.id])
         }
+        var affectedRules: Set<String> = []
         if var state = try? LibraryAutoDeleteState.load(db) {
-            state.forgetDeleted(mediaIDs: ids, removedRuleIDs: [])
+            affectedRules = state.forgetDeleted(mediaIDs: ids, removedRuleIDs: [])
             state.eligibilityInvalidation = UUID()
             try state.save(db)
         }
@@ -741,12 +742,12 @@ enum LibraryScanIndex {
             DELETE FROM season WHERE show_id IN (SELECT id FROM show WHERE local_group_key IS NOT NULL AND provider IS NULL)
               AND NOT EXISTS (SELECT 1 FROM item WHERE show_id = season.show_id AND season_number = season.number)
             """)
-        if !deferSeriesExpiry { try LibraryAutoDeleteState.expireEmptySeriesRules(in: db, affectedShowIDs: affectedShows) }
+        if !deferSeriesExpiry { try LibraryAutoDeleteState.expireEmptySeriesRules(in: db, affectedShowIDs: affectedShows, affectedRuleIDs: affectedRules) }
         try LibraryAutoDeleteState.purgeUnenrolledOrphanLocalShows(in: db)
         // The external-content FTS projection includes linked filenames and
         // item/show metadata. Synchronize it in the same purge transaction.
         try LibrarySchema.rebuildSearchIndex(in: db)
-        return affectedShows
+        return (affectedShows, affectedRules)
     }
 
     private static func confirmedAbsent(_ path: String, root: String, expectedVolume: String?) -> Bool {

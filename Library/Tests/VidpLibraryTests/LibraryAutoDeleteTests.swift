@@ -518,6 +518,98 @@ final class LibraryAutoDeleteTests: XCTestCase {
         }
     }
 
+    func testLegacyRuleWithoutShowCannotReattachToNewDownloadAfterUpgrade() async throws {
+        let (_, db, store, files) = try await fixture(["Gone Show S01E01.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try FileManager.default.removeItem(at: files[0])
+        try await pool.write { db in
+            // Old orphan cleanup removed the original show but left the rule.
+            try db.execute(sql: "DELETE FROM media_file WHERE id = ?", arguments: [original.proof.mediaID])
+            try db.execute(sql: "DELETE FROM item WHERE show_id = ?", arguments: [original.scope.showID])
+            try db.execute(sql: "DELETE FROM season WHERE show_id = ?", arguments: [original.scope.showID])
+            try db.execute(sql: "DELETE FROM show WHERE id = ?", arguments: [original.scope.showID])
+            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'library-v18-expire-empty-series-rules'")
+        }
+        XCTAssertTrue(try state(db).rules.isEmpty)
+        let new = files[0].deletingLastPathComponent().appendingPathComponent("Gone Show S01E02.mkv")
+        try Data(repeating: 99, count: 1_100_111).write(to: new)
+        let upgraded = LibraryFolderStore(databaseURL: db)
+        _ = try await upgraded.scan()
+        let candidate = try await candidate(upgraded, new)
+        XCTAssertFalse(candidate.enabled)
+        try await mark(upgraded, [new], at: completion.addingTimeInterval(100))
+        XCTAssertTrue(try state(db).pending.isEmpty)
+    }
+
+    func testClassifiedEpisodePreservesRuleWhenOtherEpisodeIsPurged() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show S01E01.mkv", "QA Show S01E02.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let override = try await store.markNotMovieOrShow(.video(original.proof.mediaID))
+        XCTAssertNotNil(override)
+        try FileManager.default.removeItem(at: files[1]); _ = try await store.scan()
+        XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files[0].path))
+        _ = try await store.resetOtherClassification(XCTUnwrap(override).id)
+        let restored = try await candidate(store, files[0])
+        XCTAssertEqual(restored.ruleID, original.ruleID)
+        XCTAssertTrue(restored.enabled)
+        XCTAssertTrue(try state(db).pending.isEmpty)
+    }
+
+    func testRemovingLastClassifiedPhysicalEpisodeExpiresRuleAndAssociation() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show S01E01.mkv", "QA Show S01E02.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        _ = try await store.markNotMovieOrShow(.video(original.proof.mediaID))
+        try FileManager.default.removeItem(at: files[1]); _ = try await store.scan()
+        XCTAssertEqual(try state(db).rules.count, 1)
+        XCTAssertNotNil(try state(db).classificationBlocks)
+        try FileManager.default.removeItem(at: files[0]); _ = try await store.scan()
+        XCTAssertTrue(try state(db).rules.isEmpty)
+        XCTAssertNil(try state(db).classificationBlocks)
+        let new = files[0].deletingLastPathComponent().appendingPathComponent("QA Show S01E03.mkv")
+        try Data(repeating: 90, count: 1_100_111).write(to: new); _ = try await store.scan()
+        let fresh = try await candidate(store, new)
+        XCTAssertFalse(fresh.enabled)
+    }
+
+    func testClassifiedSurvivingEpisodeKeepsEnrollmentAcrossUnregistrationAndReset() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show S01E01.mkv", "QA Show S01E02.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let override = try await store.markNotMovieOrShow(.video(original.proof.mediaID))
+        try FileManager.default.removeItem(at: files[1]); _ = try await store.scan()
+        let folders = try await store.folders()
+        try await store.remove(try XCTUnwrap(folders.first?.id))
+        XCTAssertEqual(try state(db).rules.count, 1)
+        try await store.add(files[0].deletingLastPathComponent()); _ = try await store.scan()
+        _ = try await store.resetOtherClassification(XCTUnwrap(override).id)
+        let restored = try await candidate(store, files[0])
+        XCTAssertEqual(restored.ruleID, original.ruleID)
+        XCTAssertEqual(restored.proof.mediaID, original.proof.mediaID)
+        XCTAssertNil(try state(db).classificationBlocks)
+    }
+
+    func testMissingShowMigrationRetainsOnlyVerifiedClassificationEvidence() async throws {
+        let (_, db, store, files) = try await fixture(["QA Show S01E01.mkv"])
+        try await store.enableAutoDelete(candidate(store, files[0]), now: completion)
+        let original = try await candidate(store, files[0])
+        let override = try await store.markNotMovieOrShow(.video(original.proof.mediaID))
+        let pool = try LibraryDatabase(url: db, migrator: LibrarySchema.migrator).pool
+        try await pool.write { db in
+            try db.execute(sql: "DELETE FROM show WHERE id = ?", arguments: [original.scope.showID])
+            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'library-v18-expire-empty-series-rules'")
+        }
+        XCTAssertEqual(try state(db).rules.map(\.id), [try XCTUnwrap(original.ruleID)])
+        let reopened = LibraryFolderStore(databaseURL: db)
+        _ = try await reopened.resetOtherClassification(XCTUnwrap(override).id)
+        let restored = try await candidate(reopened, files[0])
+        XCTAssertEqual(restored.ruleID, original.ruleID)
+    }
+
     func testUnregisteredUnwatchedEnrolledEpisodeRetainsPhysicalIdentity() async throws {
         let (_, db, store, files) = try await fixture(["Show S01E01.mkv"])
         try await store.enableAutoDelete(candidate(store, files[0]), now: completion)

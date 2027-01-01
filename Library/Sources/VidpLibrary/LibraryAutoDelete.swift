@@ -186,6 +186,28 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         let mediaID: Int64
         let season: Int?
         let episode: Int?
+        // Optional for decoding old records that did not prove an association.
+        var overrideGroup: String? = nil
+        var addedAt: Double? = nil
+        var fingerprint: Data? = nil
+        var resourceID: Data? = nil
+
+        func hasSurvivingEvidence(in db: Database) throws -> Bool {
+            guard let overrideGroup, let addedAt,
+                  let row = try Row.fetchOne(db, sql: """
+                    SELECT m.added_at, m.fingerprint, m.file_resource_id, m.folder_id, m.rel_path,
+                           m.playback_detached, i.user_other_override, i.user_other_override_group
+                    FROM media_file m JOIN item i ON i.id = m.item_id WHERE m.id = ?
+                    """, arguments: [mediaID]),
+                  !(row["rel_path"] as String).hasPrefix(".vidp-retired/"),
+                  (row["added_at"] as Double) == addedAt,
+                  (row["fingerprint"] as Data?) == fingerprint,
+                  (row["file_resource_id"] as Data?) == resourceID else { return false }
+            // A reset performed while unregistered cannot re-infer the
+            // classified item yet. Retain its proven detached identity only.
+            return ((row["user_other_override"] as Bool) && (row["user_other_override_group"] as String?) == overrideGroup)
+                || ((row["folder_id"] as Int64?) == nil && (row["playback_detached"] as Bool))
+        }
     }
     struct Suppression: Codable, Equatable, Sendable {
         let ruleID: String
@@ -324,14 +346,18 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
     /// Local numeric row IDs can be recycled when an older build drops an
     /// orphaned show. Enrollment belongs to the exact stable grouping key or
     /// provider identity, never whichever show now occupies that row ID.
-    private static func stableSeriesRow(_ scope: LibraryAutoDeleteScope, in db: Database) throws -> Row? {
+    private static func stableSeriesRows(_ scope: LibraryAutoDeleteScope, in db: Database) throws -> [Row] {
         guard scope.isSeries,
               scope.localKey.map({ !$0.isEmpty }) == true
-                || (scope.provider.map({ !$0.isEmpty }) == true && scope.providerID.map({ !$0.isEmpty }) == true) else { return nil }
-        let matches = try Row.fetchAll(db, sql: """
+                || (scope.provider.map({ !$0.isEmpty }) == true && scope.providerID.map({ !$0.isEmpty }) == true) else { return [] }
+        return try Row.fetchAll(db, sql: """
             SELECT id, title, local_group_key, provider, provider_id FROM show
             WHERE local_group_key IS ? AND provider IS ? AND provider_id IS ?
             """, arguments: [scope.localKey, scope.provider, scope.providerID])
+    }
+
+    private static func stableSeriesRow(_ scope: LibraryAutoDeleteScope, in db: Database) throws -> Row? {
+        let matches = try stableSeriesRows(scope, in: db)
         return matches.count == 1 ? matches.first : nil
     }
 
@@ -398,28 +424,34 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
     /// empty enrollments). Retain rules while any indexed version survives,
     /// including offline, hidden, ignored and detached rows. A grouping repair
     /// or partial scan alone is not a confirmed deletion.
-    static func expireEmptySeriesRules(in db: Database, affectedShowIDs: Set<Int64>? = nil) throws {
-        if affectedShowIDs?.isEmpty == true { return }
+    static func expireEmptySeriesRules(in db: Database, affectedShowIDs: Set<Int64>? = nil,
+                                       affectedRuleIDs: Set<String> = []) throws {
+        if affectedShowIDs?.isEmpty == true, affectedRuleIDs.isEmpty { return }
         try repairSeriesBindings(in: db)
         guard var state = try? load(db), state.configuration.enabled else { return }
         let previous = state
         for rule in previous.rules where rule.scope.isSeries {
-            guard let row = try stableSeriesRow(rule.scope, in: db) else { continue }
-            let id: Int64 = row["id"]
-            guard affectedShowIDs?.contains(id) != false,
-                  try Bool.fetchOne(db, sql: """
+            let matches = try stableSeriesRows(rule.scope, in: db)
+            let ids = matches.map { $0["id"] as Int64 }
+            guard affectedShowIDs == nil || affectedRuleIDs.contains(rule.id)
+                    || ids.contains(where: { affectedShowIDs?.contains($0) == true }) else { continue }
+            // A missing stable show is not an ambiguous match. In particular
+            // old orphan purges can leave no show at all; never let such an
+            // authorization attach to a newly downloaded episode. If more
+            // than one row matches, preserve existing physical evidence
+            // without reattaching to any one of the ambiguous identities.
+            var retainedEpisode = false
+            for id in ids {
+                if try Bool.fetchOne(db, sql: """
                     SELECT EXISTS(SELECT 1 FROM item i JOIN media_file m ON m.item_id = i.id WHERE i.show_id = ?)
-                    """, arguments: [id]) != true else { continue }
-            // A classified-as-other file is not evidence of a physical removal.
-            let blocks = previous.classificationBlocks?[rule.id] ?? []
-            var retainedClassification = false
-            for block in blocks {
-                if try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM media_file WHERE id = ?)", arguments: [block.mediaID]) == true {
-                    retainedClassification = true
+                    """, arguments: [id]) == true {
+                    retainedEpisode = true
                     break
                 }
             }
-            guard !retainedClassification else { continue }
+            guard !retainedEpisode else { continue }
+            let blocks = previous.classificationBlocks?[rule.id] ?? []
+            guard try !blocks.contains(where: { try $0.hasSurvivingEvidence(in: db) }) else { continue }
             state.disable(rule.id)
         }
         if state != previous {
@@ -441,12 +473,24 @@ struct LibraryAutoDeleteState: Codable, Equatable, Sendable {
         }
     }
 
-    mutating func forgetDeleted(mediaIDs: Set<Int64>, removedRuleIDs: Set<String>) {
+    @discardableResult
+    mutating func forgetDeleted(mediaIDs: Set<Int64>, removedRuleIDs: Set<String>) -> Set<String> {
         for rule in rules.filter({ rule in
             rule.movieProof.map { mediaIDs.contains($0.mediaID) } == true || removedRuleIDs.contains(rule.id)
         }) { disable(rule.id) }
         suppressions.removeAll { mediaIDs.contains($0.proof.mediaID) }
         pending.removeAll { mediaIDs.contains($0.eligibility.proof.mediaID) }
+        var affected: Set<String> = []
+        if let blocks = classificationBlocks {
+            var remaining: [String: Set<ClassificationBlock>] = [:]
+            for (ruleID, entries) in blocks {
+                let retained = entries.filter { !mediaIDs.contains($0.mediaID) }
+                if retained.count != entries.count { affected.insert(ruleID) }
+                if !retained.isEmpty { remaining[ruleID] = retained }
+            }
+            classificationBlocks = remaining.isEmpty ? nil : remaining
+        }
+        return affected
     }
 
     func entries() -> [LibraryAutoDeleteEntry] {
