@@ -404,21 +404,46 @@ struct LibraryPlaybackStore {
     func playerMetadata(for binding: Binding) throws -> ParsedMedia? {
         guard let observation = binding.metadataObservation,
               observation.stillCurrent(at: binding.path) else { return nil }
+        return try playerMetadata(at: binding.path, observation: observation, token: binding.token, volume: binding.volume)
+    }
+
+    /// Queue presentation uses the same verified indexed metadata as a loaded
+    /// player, without creating playback bindings or modifying playback state.
+    func queueMetadata(for paths: [String]) throws -> [String: ParsedMedia] {
+        var result: [String: ParsedMedia] = [:]
+        for path in Set(paths) {
+            let initialVolume = volumeUUID(URL(fileURLWithPath: path))
+            guard let observation = LibraryScanWalk.stablePlaybackObservation(at: path),
+                  initialVolume == volumeUUID(URL(fileURLWithPath: path)) else { continue }
+            if let media = try playerMetadata(at: path, observation: observation, token: nil, volume: initialVolume) {
+                result[path] = media
+            }
+        }
+        return result
+    }
+
+    private func playerMetadata(at path: String, observation: LibraryScanWalk.PlaybackObservation,
+                                token: String?, volume: String?) throws -> ParsedMedia? {
         let metadata: ParsedMedia? = try pool.read { db in
-            guard let row = try Row.fetchOne(db, sql: """
+            let id: Int64?
+            if let token {
+                id = try Int64.fetchOne(db, sql: "SELECT media_file_id FROM media_playback_binding WHERE token = ?", arguments: [token])
+            } else {
+                id = try Int64.fetchOne(db, sql: Self.resolvedPathsSQL(count: 1, requireFingerprint: true, includeUnavailable: true, volumeScoped: true) + "SELECT media_id FROM resolved", arguments: [path, volume, observation.fingerprint])
+            }
+            guard let id, let row = try Row.fetchOne(db, sql: """
                 SELECT i.kind, i.title, i.year, i.season_number, i.episode_number,
                        s.title AS show_title, s.year AS show_year,
                        m.size, m.mtime, m.file_resource_id
-                FROM media_playback_binding b
-                JOIN media_file m ON m.id = b.media_file_id
+                FROM media_file m
                 JOIN library_folder f ON f.id = m.folder_id
                 JOIN item i ON i.id = m.item_id
                 LEFT JOIN show s ON s.id = i.show_id
-                WHERE b.token = ? AND m.fingerprint = ?
+                WHERE m.id = ? AND m.fingerprint = ?
                   AND (rtrim(f.last_known_path, '/') || '/' || m.rel_path) = ?
                   AND f.enabled = 1 AND m.state = 'present' AND m.user_ignored = 0
                   AND i.user_hidden = 0 AND coalesce(s.user_hidden, 0) = 0
-                """, arguments: [binding.token, observation.fingerprint, observation.canonicalPath]),
+                """, arguments: [id, observation.fingerprint, observation.canonicalPath]),
                 (row["size"] as Int64?) == observation.identity.size,
                 let modified: Double = row["mtime"], observation.mtime == modified,
                 (row["file_resource_id"] as Data?).map({ $0 == observation.resourceID }) != false
@@ -430,7 +455,6 @@ struct LibraryPlaybackStore {
                 guard let show: String = row["show_title"],
                       !show.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
                 let showYear: Int? = row["show_year"], itemYear: Int? = row["year"]
-                // Library uses the show title when no named episode exists.
                 return ParsedMedia(title: show, year: showYear ?? itemYear,
                                    season: row["season_number"], episode: row["episode_number"],
                                    episodeTitle: title == show ? nil : title)
@@ -438,7 +462,7 @@ struct LibraryPlaybackStore {
             guard kind == "movie" || kind == "other" else { return nil }
             return ParsedMedia(title: title, year: row["year"], season: nil, episode: nil)
         }
-        return observation.stillCurrent(at: binding.path) ? metadata : nil
+        return observation.stillCurrent(at: path) ? metadata : nil
     }
 
     private static func playbackToken(for id: Int64, in db: Database) throws -> String {

@@ -486,13 +486,13 @@ final class PlayerView: NSView {
         return nil
     }
 
-    func load(path: String) {
+    func load(path: String, continuingQueue: Bool = false) {
+        if volumePolicy.beginPlayback(continuingQueue: continuingQueue) { resetVolumeBoost() }
         try? playbackEngine.load(URL(fileURLWithPath: path))
     }
 
     fileprivate func loadBackend(path: String) {
         guard let mpv else { return }
-        resetVolumeBoost()
         pendingSkipSeconds = nil
         pendingPlaybackCheckpoint = false
         fileLoaded = true
@@ -781,12 +781,18 @@ private final class PlayerViewBackend: PlaybackBackend {
 }
 
 /// Normal volume stays global. Only the range above 100 is opt-in for
-/// this loaded video; neither the switch nor extra gain survives a load.
+/// this playback queue; neither the switch nor extra gain survives a new session.
 struct PlayerVolumePolicy {
     static let normalMaximum = 100
     static let boostedMaximum = 200
     var boostEnabled = false
     var maximum: Int { boostEnabled ? Self.boostedMaximum : Self.normalMaximum }
+    /// New sessions reset opt-in gain; queue transitions retain it.
+    mutating func beginPlayback(continuingQueue: Bool) -> Bool {
+        guard !continuingQueue else { return false }
+        boostEnabled = false
+        return true
+    }
     func clamped(_ level: Int) -> Int { min(maximum, max(0, level)) }
     static func globalLevel(_ level: Int) -> Int { min(normalMaximum, max(0, level)) }
 }

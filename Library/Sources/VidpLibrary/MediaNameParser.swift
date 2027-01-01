@@ -3,7 +3,7 @@
 
 import Foundation
 
-public struct ParsedMedia: Sendable {
+public struct ParsedMedia: Equatable, Sendable {
     public let title: String
     public let year: Int?
     public let season: Int?
@@ -59,7 +59,7 @@ enum LibraryInferenceYear {
 }
 
 public enum MediaNameParser {
-    private static let sxxexx = try! NSRegularExpression(pattern: "^(.+?)[.\\s_\\-]+[Ss](\\d{1,2})[Ee](\\d{1,3})\\b")
+    private static let sxxexx = try! NSRegularExpression(pattern: "^(.+?)[.\\s_\\-]+[Ss](\\d{1,2})[.\\s_\\-]*[Ee](\\d{1,3})\\b")
     private static let nxm = try! NSRegularExpression(pattern: "^(.+?)[.\\s_\\-]+(\\d{1,2})[xX](\\d{1,3})\\b")
     private static let sOnly = try! NSRegularExpression(pattern: "^(.+?)[.\\s_\\-]+[Ss](\\d{1,2})\\b")
     private static let anyYear = try! NSRegularExpression(pattern: "\\b(19\\d{2}|20\\d{2})\\b")

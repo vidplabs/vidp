@@ -37,6 +37,20 @@ public final class LibraryPlaybackSession: @unchecked Sendable {
         }
     }
 
+    public func loadQueueMetadata(paths: [String], completion: @escaping ([String: ParsedMedia]) -> Void) {
+        queue.async {
+            guard let opened = try? self.open() else {
+                DispatchQueue.main.async { completion([:]) }
+                return
+            }
+            // File identity checks must not delay resume or checkpoint writes.
+            DispatchQueue.global(qos: .utility).async {
+                let result = (try? opened.queueMetadata(for: paths)) ?? [:]
+                DispatchQueue.main.async { completion(result) }
+            }
+        }
+    }
+
     public func beginPlayback(path: String, metadata: ((ParsedMedia?) -> Void)? = nil,
                               completion: @escaping ([String: LibraryPlaybackState]?) -> Void) {
         queue.async {

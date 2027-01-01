@@ -18,6 +18,13 @@ final class HUDQueueSnapshotTests: XCTestCase {
         XCTAssertEqual(queue.upcomingCount, 1)
     }
 
+    func testQueueRecognizesSeparatedSeasonAndEpisodeMarkers() {
+        let paths = ["/videos/Example Show 2022 S02 E01 1080p.mp4",
+                     "/videos/Example Show 2022 S02 E02 1080p.mp4"]
+        let queue = HUDQueueSnapshot(paths: paths, currentPath: paths[0])
+        XCTAssertEqual(queue.items.map(\.metadata), ["2022 · S02E01", "2022 · S02E02"])
+    }
+
     func testEquivalentFilePathsStillFindTheCurrentItem() {
         let queue = HUDQueueSnapshot(paths: ["/videos/Clip 1.mp4", "/videos/Clip 2.mp4"],
                                      currentPath: "/videos//Clip 2.mp4")

@@ -15,10 +15,11 @@ struct HUDQueueSnapshot: Equatable {
         let status: Status
         let progress: Double?
         let savedPosition: Double?
+        let indexedMedia: ParsedMedia?
         var isPlaying: Bool { status == .playing }
 
         private var name: String { URL(fileURLWithPath: path).lastPathComponent }
-        private var media: ParsedMedia { MediaNameParser.parse(filename: name) }
+        private var media: ParsedMedia { indexedMedia ?? MediaNameParser.parse(filename: name) }
 
         var title: String {
             let title = media.title
@@ -35,18 +36,18 @@ struct HUDQueueSnapshot: Equatable {
     let items: [Item]
 
     init(paths: [String], currentPath: String, progress: [String: Double] = [:],
-         savedPositions: [String: Double] = [:]) {
+         savedPositions: [String: Double] = [:], indexedMetadata: [String: ParsedMedia] = [:]) {
         let key = Self.pathIdentity(currentPath)
         if let index = paths.firstIndex(where: { Self.pathIdentity($0) == key }) {
             items = paths.enumerated().map { position, path in
                 let status: Status = position == index ? .playing
                     : position < index ? .earlier : .upcoming
                 return Item(path: path, status: status, progress: progress[Self.pathIdentity(path)],
-                            savedPosition: savedPositions[path])
+                            savedPosition: savedPositions[path], indexedMedia: indexedMetadata[Self.pathIdentity(path)])
             }
         } else {
             items = [Item(path: currentPath, status: .playing, progress: progress[key],
-                          savedPosition: savedPositions[currentPath])]
+                          savedPosition: savedPositions[currentPath], indexedMedia: indexedMetadata[key])]
         }
     }
 

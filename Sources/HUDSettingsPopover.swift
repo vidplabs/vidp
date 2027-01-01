@@ -114,8 +114,8 @@ final class HUDSettingsPopover: NSView {
         volumeBoostSwitch.target = self
         volumeBoostSwitch.action = #selector(volumeBoostChanged)
         volumeBoostSwitch.setAccessibilityLabel("Volume Boost")
-        volumeBoostSwitch.setAccessibilityHelp("Allows volume up to 200 percent for this video only. Higher levels may distort audio.")
-        volumeBoostSwitch.toolTip = "Allow volume up to 200% for this video only"
+        volumeBoostSwitch.setAccessibilityHelp("Allows volume up to 200 percent for this playback queue. Higher levels may distort audio.")
+        volumeBoostSwitch.toolTip = "Allow volume up to 200% for this playback queue"
         volumeBoostSwitch.setContentHuggingPriority(.required, for: .horizontal)
         let boostLabel = NSTextField(labelWithString: "Volume Boost")
         boostLabel.setAccessibilityHidden(true)
